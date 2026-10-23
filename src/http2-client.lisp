@@ -15,6 +15,25 @@
                      (if (string= scheme "https") 443 80))))
       (values scheme host port (if (string= path "") "/" path)))))
 
+
+;;; ---- connection pool (H2 sequential reuse) ----
+
+(defstruct h2-pooled
+  (tcp-conn nil)
+  (conn-state nil))
+
+(defparameter *h2-pool* (make-hash-table :test 'equal))
+
+(defun %h2-pool-key (host port) (format nil "~A:~A" host port))
+
+(defun %h2-pool-get (host port)
+  (let ((key (%h2-pool-key host port)))
+    (pop (gethash key *h2-pool*))))
+
+(defun %h2-pool-put (host port conn)
+  (let ((key (%h2-pool-key host port)))
+    (push conn (gethash key *h2-pool*))))
+
 (defun %send-preface (method body conn-state sender target host path use-tls cookies)
   (funcall sender target (map '(vector (unsigned-byte 8)) #'char-code (concatenate 'string "PRI * HTTP/2.0" (string #\Return) (string #\Newline) (string #\Return) (string #\Newline) "SM" (string #\Return) (string #\Newline) (string #\Return) (string #\Newline))))
   (let ((sf (pesekey.http2:encode-settings (pesekey.h2stream:http2-connection-local-settings conn-state))))
