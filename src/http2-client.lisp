@@ -15,7 +15,7 @@
                        (if (string= scheme "https") 443 80))))
       (values scheme host port (if (string= path "") "/" path)))))
 
-(defun %send-preface (method conn-state sender target host path use-tls)
+(defun %send-preface (method body conn-state sender target host path use-tls)
   (funcall sender target (map '(vector (unsigned-byte 8)) #'char-code (concatenate 'string "PRI * HTTP/2.0" (string #\Return) (string #\Newline) (string #\Return) (string #\Newline) "SM" (string #\Return) (string #\Newline) (string #\Return) (string #\Newline))))
   (let ((sf (pesekey.http2:encode-settings (pesekey.h2stream:http2-connection-local-settings conn-state))))
     (funcall sender target (pesekey.http2:encode-frame (pesekey.http2:make-frame pesekey.http2:+frame-settings+ 0 sf))))
@@ -26,7 +26,12 @@
          (hpack-ctx (pesekey.h2stream:http2-connection-hpack-encode-context conn-state))
          (header-block (pesekey.hpack:encode-headers hpack-ctx req-headers)))
     (funcall sender target (pesekey.http2:encode-frame (pesekey.http2:make-frame pesekey.http2:+frame-headers+ 1 header-block
-                                                         (logior pesekey.http2:+flag-end-headers+ pesekey.http2:+flag-end-stream+))))))
+                                                         (if body pesekey.http2:+flag-end-headers+
+                                                             (logior pesekey.http2:+flag-end-headers+ pesekey.http2:+flag-end-stream+)))))
+    (when body
+      (let ((body-bytes (if (stringp body) (map '(vector (unsigned-byte 8)) #'char-code body) body)))
+        (funcall sender target (pesekey.http2:encode-frame (pesekey.http2:make-frame pesekey.http2:+frame-data+ 1 body-bytes
+                                                             pesekey.http2:+flag-end-stream+)))))
 
 (defun %handle-data (buf data conn-state response-headers response-body status on-response)
   (if (null data)
@@ -56,7 +61,7 @@
                          (incf pos (+ 9 flen))))))))))
 
 (defun http2-request (method url &key headers body on-response on-error (tls nil))
-  (declare (ignore headers body))
+  (declare (ignore headers))
   (multiple-value-bind (scheme host port path) (%parse-url url)
     (let ((use-tls (or tls (string= scheme "https")))
           (conn-state (pesekey.h2stream:make-http2-connection))
@@ -70,7 +75,7 @@
                                :alpn (list "h2")
                                :on-open (lambda (c alpn)
                                           (declare (ignore alpn))
-                                          (%send-preface method conn-state (lambda (target data) (cl-pnet-tls-client:tls-client-send c data)) c host path use-tls))
+                                          (%send-preface method body conn-state (lambda (target data) (cl-pnet-tls-client:tls-client-send c data)) c host path use-tls))
                                :on-data (lambda (c data)
                                           (%handle-data buf data conn-state response-headers response-body status on-response)
                                           nil)
@@ -79,12 +84,12 @@
             (declare (ignore tls-client)))
           (cl-pnet:tcp-connect host port
             :on-connect (lambda (tcp-conn)
-                          (%send-preface method conn-state (lambda (target data) (cl-pnet:send-data target data)) tcp-conn host path use-tls)
+                          (%send-preface method body conn-state (lambda (target data) (cl-pnet:send-data target data)) tcp-conn host path use-tls)
                           (cl-pnet:tcp-read tcp-conn
                             (lambda (data)
                               (%handle-data buf data conn-state response-headers response-body status on-response))))
             :on-error (lambda (e)
-                        (when on-error (funcall on-error e))))))))
+                        (when on-error (funcall on-error e))))))))))
 
 (defun http2-get (url &key headers on-response on-error)
   (declare (ignore headers))
