@@ -12,4 +12,5 @@
                 :serial t
                 :components ((:file "packages")
                              (:file "http1-client")
+                             (:file "http2-client")
                              (:file "client")))))
