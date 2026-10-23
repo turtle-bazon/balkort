@@ -123,7 +123,7 @@
                 :on-close (lambda (c r) (declare (ignore c r)) (when timer (cl-pnet:timer-stop timer)))))
             (cl-pnet:tcp-connect host port
               :on-connect (lambda (tcp-conn)
-                            (setf timer (when timeout (cl-pnet:timer-start timeout 0 (lambda () (unless (car delivered) (cl-pnet:close-connection tcp-conn) (when on-error (funcall on-error (make-condition 'error :format-control "request timeout"))))))))
+                            (setf timer (when timeout (cl-pnet:timer-start timeout 0 (lambda () (unless (car delivered) (cl-pnet:close-connection tcp-conn) (if (and retries (plusp retries)) (http2-request method url :headers headers :body body :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy :keep-alive keep-alive :tls tls :follow-redirects follow-redirects :max-redirects max-redirects :retries (1- retries)) (when on-error (funcall on-error (make-condition 'error :format-control "request timeout")))))))))
                             (%send-preface method body conn-state (lambda (target data) (cl-pnet:send-data target data)) tcp-conn host path use-tls cookie-str)
                             (cl-pnet:tcp-read tcp-conn
                               (lambda (data)
