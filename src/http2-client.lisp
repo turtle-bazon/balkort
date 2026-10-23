@@ -65,7 +65,7 @@
                                   (funcall on-response (car status) (nreverse (copy-list response-headers)) (map 'string #'code-char response-body))))))
                          (incf pos (+ 9 flen))))))))))
 
-(defun http2-request (method url &key headers body on-response on-error timeout cookie-jar verify on-data proxy (keep-alive t) (tls nil) (follow-redirects t) (max-redirects 5))
+(defun http2-request (method url &key headers body on-response on-error timeout cookie-jar verify on-data proxy (keep-alive t) (tls nil) (follow-redirects t) (max-redirects 5) (retries 0))
   (declare (ignore headers proxy keep-alive))
   (multiple-value-bind (scheme host port path) (%parse-url url)
     (let ((use-tls (or tls (string= scheme "https")))
@@ -114,12 +114,12 @@
                 :alpn (list "h2")
                 :on-open (lambda (c alpn)
                            (declare (ignore alpn))
-                           (setf timer (when timeout (cl-pnet:timer-start timeout 0 (lambda () (unless (car delivered) (cl-pnet-tls-client:tls-client-close c) (when on-error (funcall on-error (make-condition 'error :format-control "request timeout"))))))))
+                           (setf timer (when timeout (cl-pnet:timer-start timeout 0 (lambda () (unless (car delivered) (cl-pnet-tls-client:tls-client-close c) (if (and retries (plusp retries)) (http2-request method url :headers headers :body body :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy :keep-alive keep-alive :tls tls :follow-redirects follow-redirects :max-redirects max-redirects :retries (1- retries)) (when on-error (funcall on-error (make-condition 'error :format-control "request timeout")))))))))
                            (%send-preface method body conn-state (lambda (target data) (cl-pnet-tls-client:tls-client-send c data)) c host path use-tls cookie-str))
                 :on-data (lambda (c data)
                            (%handle-data buf data conn-state response-headers response-body status wrapped-on-response on-data delivered)
                            nil)
-                :on-error (lambda (c e) (declare (ignore c)) (when on-error (funcall on-error e)))
+                :on-error (lambda (c e) (declare (ignore c)) (if (and retries (plusp retries)) (cl-pnet:timer-start 1 0 (lambda () (http2-request method url :headers headers :body body :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy :keep-alive keep-alive :tls tls :follow-redirects follow-redirects :max-redirects max-redirects :retries (1- retries)))) (when on-error (funcall on-error e))))
                 :on-close (lambda (c r) (declare (ignore c r)) (when timer (cl-pnet:timer-stop timer)))))
             (cl-pnet:tcp-connect host port
               :on-connect (lambda (tcp-conn)
@@ -130,11 +130,14 @@
                                 (%handle-data buf data conn-state response-headers response-body status wrapped-on-response on-data delivered))))
               :on-error (lambda (e)
                           (when timer (cl-pnet:timer-stop timer))
-                          (when on-error (funcall on-error e)))))))))
+                          (if (and retries (plusp retries))
+                              (cl-pnet:timer-start 1 0 (lambda ()
+                                (http2-request method url :headers headers :body body :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy :keep-alive keep-alive :tls tls :follow-redirects follow-redirects :max-redirects max-redirects :retries (1- retries))))
+                              (when on-error (funcall on-error e))))))))))
 
-(defun http2-get (url &key headers on-response on-error timeout cookie-jar verify on-data proxy (follow-redirects t) (max-redirects 5))
-  (http2-request "GET" url :headers headers :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy :follow-redirects follow-redirects :max-redirects max-redirects))
+(defun http2-get (url &key headers on-response on-error timeout cookie-jar verify on-data proxy (follow-redirects t) (max-redirects 5) (retries 0))
+  (http2-request "GET" url :headers headers :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy :follow-redirects follow-redirects :max-redirects max-redirects :retries retries))
 
-(defun http2-post (url &key headers body on-response on-error timeout cookie-jar verify on-data proxy (follow-redirects t) (max-redirects 5))
-  (http2-request "POST" url :headers headers :body body :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy :follow-redirects follow-redirects :max-redirects max-redirects))
+(defun http2-post (url &key headers body on-response on-error timeout cookie-jar verify on-data proxy (follow-redirects t) (max-redirects 5) (retries 0))
+  (http2-request "POST" url :headers headers :body body :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy :follow-redirects follow-redirects :max-redirects max-redirects :retries retries))
 
