@@ -236,9 +236,9 @@
                           (when on-error (funcall on-error e)))))))
 ))
 (defun http1-request (method url &key headers body on-response on-error
-                      (follow-redirects t) (max-redirects 5) timeout cookie-jar verify on-data proxy (keep-alive t))
+                      (follow-redirects t) (max-redirects 5) timeout cookie-jar verify on-data proxy (keep-alive t) (retries 0))
   "Async HTTP/1.1 request, following redirects when FOLLOW-REDIRECTS."
-  (labels ((do-req (m u hdrs bd depth)
+  (labels ((do-req (m u hdrs bd depth attempt)
              (%http1-request-raw m u
                :headers hdrs :body bd :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy :keep-alive keep-alive
                :on-response (lambda (status resp-headers body)
@@ -255,11 +255,16 @@
                                                     loc)
                                                 (if (= status 303) nil hdrs)
                                                 (if (= status 303) nil bd)
-                                                (1- depth))
+                                                (1- depth)
+                                                attempt)
                                         (when on-response (funcall on-response status resp-headers body))))
                                   (when on-response (funcall on-response status resp-headers body))))
-               :on-error on-error)))
-    (do-req method url headers body max-redirects)))
+               :on-error (lambda (e)
+                           (if (< attempt retries)
+                               (cl-pnet:timer-start 1 0 (lambda ()
+                                 (do-req m u hdrs bd depth (1+ attempt))))
+                               (when on-error (funcall on-error e)))))))
+    (do-req method url headers body max-redirects 0)))
 
 (defun %http1-request-https (method url &key headers body on-response on-error timeout cookie-jar verify)
   "HTTPS variant of %http1-request-raw using cl-pnet-tls client."
