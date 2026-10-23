@@ -225,7 +225,7 @@
       (declare (ignore scheme))
       (when (string= scheme "https")
         (return-from %http1-request-raw
-          (%http1-request-https method url :headers headers :body body :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify)))
+          (%http1-request-https method url :headers headers :body body :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :proxy proxy)))
       (let ((pooled (when keep-alive (%pool-get host port))))
         (if pooled
             (%http1-do-request pooled host port method path headers body on-response on-error timeout cookie-jar verify on-data keep-alive)
@@ -266,7 +266,7 @@
                                (when on-error (funcall on-error e)))))))
     (do-req method url headers body max-redirects 0)))
 
-(defun %http1-request-https (method url &key headers body on-response on-error timeout cookie-jar verify)
+(defun %http1-request-https (method url &key headers body on-response on-error timeout cookie-jar verify proxy)
   "HTTPS variant of %http1-request-raw using cl-pnet-tls client."
   (multiple-value-bind (scheme host port path) (%parse-url url)
     (declare (ignore scheme))
