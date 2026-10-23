@@ -34,7 +34,7 @@
     (concatenate 'string (format nil "~{~A~%~}~%" lines)
                  (if body (if (stringp body) body (map 'string #'code-char body)) ""))))
 
-(defun http1-request (method url &key headers body on-response on-error)
+(defun %http1-request-raw (method url &key headers body on-response on-error)
   (multiple-value-bind (scheme host port path) (%parse-url url)
     (declare (ignore scheme))
     (cl-pnet:tcp-connect host port
@@ -98,3 +98,30 @@
                                            (funcall on-response status (nreverse resp-headers) body-str)))))))))))))
       :on-error (lambda (e)
                   (when on-error (funcall on-error e)))))))
+
+
+(defun http1-request (method url &key headers body on-response on-error
+                      (follow-redirects t) (max-redirects 5))
+  "Async HTTP/1.1 request, following redirects when FOLLOW-REDIRECTS."
+  (labels ((do-req (m u hdrs bd depth)
+             (%http1-request-raw m u
+               :headers hdrs :body bd
+               :on-response (lambda (status resp-headers body)
+                              (if (and follow-redirects
+                                       (member status '(301 302 303 307 308))
+                                       (plusp depth))
+                                  (let ((loc (cdr (assoc "location" resp-headers :test #'string-equal))))
+                                    (if loc
+                                        (do-req (if (= status 303) "GET" m)
+                                                (if (and (> (length loc) 0) (char= (aref loc 0) #\/))
+                                                    (multiple-value-bind (sc h p pa) (%parse-url u)
+                                                      (declare (ignore sc pa))
+                                                      (format nil "http://~A:~A~A" h p loc))
+                                                    loc)
+                                                (if (= status 303) nil hdrs)
+                                                (if (= status 303) nil bd)
+                                                (1- depth))
+                                        (when on-response (funcall on-response status resp-headers body))))
+                                  (when on-response (funcall on-response status resp-headers body))))
+               :on-error on-error)))
+    (do-req method url headers body max-redirects)))
