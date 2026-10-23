@@ -169,7 +169,7 @@
                                  (declare (ignore alpn))
                                  (setf tcp-conn c
                                        (h2-pooled-tcp-conn (make-h2-pooled :tcp-conn c :conn-state conn-state)) c)
-                                 (setf timer (when timeout (cl-pnet:timer-start timeout 0 (lambda () (unless (car delivered) (cl-pnet-tls-client:tls-client-close c) (when on-error (funcall on-error (make-condition 'error :format-control "request timeout"))))))))
+                                 (setf timer (when timeout (cl-pnet:timer-start timeout 0 (lambda () (unless (car delivered) (setf (car delivered) t) (when (and on-response (car status)) (funcall on-response (car status) (nreverse (copy-list response-headers)) (map 'string #'code-char response-body))) (cl-pnet-tls-client:tls-client-close c) (when on-error (funcall on-error (make-condition 'error :format-control "request timeout"))))))))
                                  (%send-preface method body conn-state (lambda (target data) (cl-pnet-tls-client:tls-client-send c data)) c host path use-tls cookie-str))
                       :on-data (lambda (c data)
                                  (%handle-data buf data conn-state response-headers response-body status wrapped-on-response on-data delivered pool-return-fn)
@@ -190,7 +190,7 @@
                                 (when on-error (funcall on-error e))))
                   (progn
                     ;; Reuse pooled connection - send only request (no preface/settings)
-                    (setf timer (when timeout (cl-pnet:timer-start timeout 0 (lambda () (unless (car delivered) (cl-pnet:close-connection tcp-conn) (when on-error (funcall on-error (make-condition 'error :format-control "request timeout"))))))))
+                    (setf timer (when timeout (cl-pnet:timer-start timeout 0 (lambda () (unless (car delivered) (setf (car delivered) t) (when (and on-response (car status)) (funcall on-response (car status) (nreverse (copy-list response-headers)) (map 'string #'code-char response-body))) (cl-pnet:close-connection tcp-conn) (when on-error (funcall on-error (make-condition 'error :format-control "request timeout"))))))))
                     (let* ((req-headers (append (list (list ":method" method)
                                                       (list ":path" path)
                                                       (list ":scheme" (if use-tls "https" "http"))
