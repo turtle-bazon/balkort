@@ -40,13 +40,20 @@
       (when body
         (write-string (if (stringp body) body (map 'string #'code-char body)) out)))))
 
-(defun %http1-request-raw (method url &key headers body on-response on-error timeout cookie-jar verify on-data)
-  (multiple-value-bind (scheme host port path) (%parse-url url)
-    (declare (ignore host port path))
-    (when (string= scheme "https")
-      (return-from %http1-request-raw
-        (%http1-request-https method url :headers headers :body body :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify)))
-    (cl-pnet:tcp-connect host port
+(defun %http1-request-raw (method url &key headers body on-response on-error timeout cookie-jar verify on-data proxy)
+  (multiple-value-bind (scheme host0 port0 path0) (%parse-url url)
+    (let* ((px (or proxy (uiop:getenv "HTTP_PROXY") (uiop:getenv "http_proxy")))
+           (use-px (and px (string= scheme "http")))
+           (phost (if use-px (nth-value 1 (%parse-url px)) host0))
+           (pport (if use-px (nth-value 2 (%parse-url px)) port0))
+           (host (if use-px phost host0))
+           (port (if use-px pport port0))
+           (path (if use-px url path0)))
+      (declare (ignore scheme))
+      (when (string= scheme "https")
+        (return-from %http1-request-raw
+          (%http1-request-https method url :headers headers :body body :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify)))
+      (cl-pnet:tcp-connect host port
       :on-connect (lambda (conn)
                     (let* ((jar-cookies (when cookie-jar (gethash host cookie-jar)))
                            (cookie-header (when jar-cookies
@@ -161,15 +168,15 @@
                                          (when on-response
                                            (funcall on-response status (nreverse resp-headers) body-str)))))))))))))
       :on-error (lambda (e)
-                  (when on-error (funcall on-error e))))))))
+                  (when on-error (funcall on-error e)))))))))
 
 
 (defun http1-request (method url &key headers body on-response on-error
-                      (follow-redirects t) (max-redirects 5) timeout cookie-jar verify on-data)
+                      (follow-redirects t) (max-redirects 5) timeout cookie-jar verify on-data proxy)
   "Async HTTP/1.1 request, following redirects when FOLLOW-REDIRECTS."
   (labels ((do-req (m u hdrs bd depth)
              (%http1-request-raw m u
-               :headers hdrs :body bd :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data
+               :headers hdrs :body bd :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy
                :on-response (lambda (status resp-headers body)
                               (if (and follow-redirects
                                        (member status '(301 302 303 307 308))
