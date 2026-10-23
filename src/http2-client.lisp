@@ -65,7 +65,7 @@
                                   (funcall on-response (car status) (nreverse (copy-list response-headers)) (map 'string #'code-char response-body))))))
                          (incf pos (+ 9 flen)))))))))
 
-(defun http2-request (method url &key headers body on-response on-error timeout cookie-jar verify on-data proxy (keep-alive t) (tls nil))
+(defun http2-request (method url &key headers body on-response on-error timeout cookie-jar verify on-data proxy (keep-alive t) (tls nil) (follow-redirects t) (max-redirects 5))
   (declare (ignore headers proxy keep-alive))
   (multiple-value-bind (scheme host port path) (%parse-url url)
     (let ((use-tls (or tls (string= scheme "https")))
@@ -76,7 +76,33 @@
           (status (list nil))
           (delivered (list nil))
           (timer nil))
-      (let ((cookie-str (when cookie-jar
+      (let ((wrapped-on-response
+             (lambda (st rh bd)
+               (if (and follow-redirects (member st '(301 302 303 307 308)) (plusp max-redirects))
+                   (let ((loc (cdr (assoc "location" rh :test #'string-equal))))
+                     (if loc
+                         (http2-request (if (= st 303) "GET" method)
+                                       (if (and (> (length loc) 0) (char= (aref loc 0) #\/))
+                                           (multiple-value-bind (sc h p pa) (%parse-url url)
+                                             (declare (ignore sc pa))
+                                             (format nil "http://~A:~A~A" h p loc))
+                                           loc)
+                                       :headers (if (= st 303) nil headers)
+                                       :body (if (= st 303) nil body)
+                                       :on-response on-response
+                                       :on-error on-error
+                                       :timeout timeout
+                                       :cookie-jar cookie-jar
+                                       :verify verify
+                                       :on-data on-data
+                                       :proxy proxy
+                                       :keep-alive keep-alive
+                                       :tls tls
+                                       :follow-redirects follow-redirects
+                                       :max-redirects (1- max-redirects))
+                         (when on-response (funcall on-response st rh bd))))
+                   (when on-response (funcall on-response st rh bd)))))
+            (cookie-str (when cookie-jar
                           (let ((jc (gethash host cookie-jar)))
                             (when jc
                               (format nil "~{~A=~A~^; ~}" (mapcar (lambda (c) (list (first c) (second c))) jc)))))))
@@ -91,7 +117,7 @@
                            (setf timer (when timeout (cl-pnet:timer-start timeout 0 (lambda () (unless (car delivered) (cl-pnet-tls-client:tls-client-close c) (when on-error (funcall on-error (make-condition 'error :format-control "request timeout"))))))))
                            (%send-preface method body conn-state (lambda (target data) (cl-pnet-tls-client:tls-client-send c data)) c host path use-tls cookie-str))
                 :on-data (lambda (c data)
-                           (%handle-data buf data conn-state response-headers response-body status on-response on-data delivered)
+                           (%handle-data buf data conn-state response-headers response-body status wrapped-on-response on-data delivered)
                            nil)
                 :on-error (lambda (c e) (declare (ignore c)) (when on-error (funcall on-error e)))
                 :on-close (lambda (c r) (declare (ignore c r)) (when timer (cl-pnet:timer-stop timer)))))
@@ -101,14 +127,14 @@
                             (%send-preface method body conn-state (lambda (target data) (cl-pnet:send-data target data)) tcp-conn host path use-tls cookie-str)
                             (cl-pnet:tcp-read tcp-conn
                               (lambda (data)
-                                (%handle-data buf data conn-state response-headers response-body status on-response on-data delivered))))
+                                (%handle-data buf data conn-state response-headers response-body status wrapped-on-response on-data delivered))))
               :on-error (lambda (e)
                           (when timer (cl-pnet:timer-stop timer))
                           (when on-error (funcall on-error e)))))))))
 
-(defun http2-get (url &key headers on-response on-error timeout cookie-jar verify on-data proxy)
-  (http2-request "GET" url :headers headers :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy))
+(defun http2-get (url &key headers on-response on-error timeout cookie-jar verify on-data proxy (follow-redirects t) (max-redirects 5))
+  (http2-request "GET" url :headers headers :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy :follow-redirects follow-redirects :max-redirects max-redirects))
 
-(defun http2-post (url &key headers body on-response on-error timeout cookie-jar verify on-data proxy)
-  (http2-request "POST" url :headers headers :body body :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy))
+(defun http2-post (url &key headers body on-response on-error timeout cookie-jar verify on-data proxy (follow-redirects t) (max-redirects 5))
+  (http2-request "POST" url :headers headers :body body :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy :follow-redirects follow-redirects :max-redirects max-redirects))
 )
