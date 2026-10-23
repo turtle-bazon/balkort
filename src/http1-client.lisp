@@ -169,7 +169,7 @@
   "Async HTTP/1.1 request, following redirects when FOLLOW-REDIRECTS."
   (labels ((do-req (m u hdrs bd depth)
              (%http1-request-raw m u
-               :headers hdrs :body bd :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :on-data on-data
+               :headers hdrs :body bd :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data
                :on-response (lambda (status resp-headers body)
                               (if (and follow-redirects
                                        (member status '(301 302 303 307 308))
