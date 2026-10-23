@@ -34,12 +34,17 @@
     (concatenate 'string (format nil "~{~A~%~}~%" lines)
                  (if body (if (stringp body) body (map 'string #'code-char body)) ""))))
 
-(defun %http1-request-raw (method url &key headers body on-response on-error timeout)
+(defun %http1-request-raw (method url &key headers body on-response on-error timeout cookie-jar)
   (multiple-value-bind (scheme host port path) (%parse-url url)
     (declare (ignore scheme))
     (cl-pnet:tcp-connect host port
       :on-connect (lambda (conn)
-                    (let ((req (%build-request method path headers host body)))
+                    (let* ((jar-cookies (when cookie-jar (gethash host cookie-jar)))
+                           (cookie-header (when jar-cookies
+                                            (cons "Cookie" (format nil "~{~A=~A~^; ~}"
+                                                                  (loop for (n v) in jar-cookies collect (list n v))))))
+                           (all-headers (if cookie-header (append headers (list cookie-header)) headers))
+                           (req (%build-request method path all-headers host body)))
                       (cl-pnet:send-data conn (map '(vector (unsigned-byte 8)) #'char-code req))
                       (let ((buf (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
                             (delivered nil)
@@ -72,6 +77,19 @@
                                          (push (cons (string-trim " " (subseq l 0 colon))
                                                      (string-trim " " (subseq l (1+ colon))))
                                                resp-headers))))
+                                   (when (and cookie-jar resp-headers)
+                                     (dolist (h resp-headers)
+                                       (when (string-equal (car h) "set-cookie")
+                                         (let* ((val (cdr h))
+                                                (eq (position #\= val))
+                                                (semi (position #\; val)))
+                                           (when eq
+                                             (let ((name (subseq val 0 eq))
+                                                   (value (subseq val (1+ eq) (or semi (length val)))))
+                                               (let ((existing (gethash host cookie-jar)))
+                                                 (setf (gethash host cookie-jar)
+                                                       (cons (list name (string-trim " " value))
+                                                             (remove name existing :key #'first :test #'string=))))))))))
                                    (when on-response
                                      (funcall on-response status (nreverse resp-headers) body-str)))))
                               (t
@@ -101,6 +119,19 @@
                                                (push (cons (string-trim " " (subseq l 0 colon))
                                                            (string-trim " " (subseq l (1+ colon))))
                                                      resp-headers))))
+                                         (when (and cookie-jar resp-headers)
+                                           (dolist (h resp-headers)
+                                             (when (string-equal (car h) "set-cookie")
+                                               (let* ((val (cdr h))
+                                                      (eq (position #\= val))
+                                                      (semi (position #\; val)))
+                                                 (when eq
+                                                   (let ((name (subseq val 0 eq))
+                                                         (value (subseq val (1+ eq) (or semi (length val)))))
+                                                     (let ((existing (gethash host cookie-jar)))
+                                                       (setf (gethash host cookie-jar)
+                                                             (cons (list name (string-trim " " value))
+                                                                   (remove name existing :key #'first :test #'string=))))))))))
                                          (when on-response
                                            (funcall on-response status (nreverse resp-headers) body-str)))))))))))))
       :on-error (lambda (e)
@@ -108,11 +139,11 @@
 
 
 (defun http1-request (method url &key headers body on-response on-error
-                      (follow-redirects t) (max-redirects 5) timeout)
+                      (follow-redirects t) (max-redirects 5) timeout cookie-jar)
   "Async HTTP/1.1 request, following redirects when FOLLOW-REDIRECTS."
   (labels ((do-req (m u hdrs bd depth)
              (%http1-request-raw m u
-               :headers hdrs :body bd :timeout timeout
+               :headers hdrs :body bd :timeout timeout :cookie-jar cookie-jar
                :on-response (lambda (status resp-headers body)
                               (if (and follow-redirects
                                        (member status '(301 302 303 307 308))
