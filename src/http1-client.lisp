@@ -34,7 +34,7 @@
     (concatenate 'string (format nil "~{~A~%~}~%" lines)
                  (if body (if (stringp body) body (map 'string #'code-char body)) ""))))
 
-(defun %http1-request-raw (method url &key headers body on-response on-error)
+(defun %http1-request-raw (method url &key headers body on-response on-error timeout)
   (multiple-value-bind (scheme host port path) (%parse-url url)
     (declare (ignore scheme))
     (cl-pnet:tcp-connect host port
@@ -42,7 +42,14 @@
                     (let ((req (%build-request method path headers host body)))
                       (cl-pnet:send-data conn (map '(vector (unsigned-byte 8)) #'char-code req))
                       (let ((buf (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
-                            (delivered nil))
+                            (delivered nil)
+                            (timer (when timeout (cl-pnet:timer-start timeout 0
+                                                  (lambda ()
+                                                    (unless delivered
+                                                      (setf delivered t)
+                                                      (cl-pnet:close-connection conn)
+                                                      (when on-error (funcall on-error (make-condition 'error :format-control "request timeout")))))))))
+                        (declare (ignore timer))
                         (cl-pnet:tcp-read conn
                           (lambda (data)
                             (cond
@@ -101,11 +108,11 @@
 
 
 (defun http1-request (method url &key headers body on-response on-error
-                      (follow-redirects t) (max-redirects 5))
+                      (follow-redirects t) (max-redirects 5) timeout)
   "Async HTTP/1.1 request, following redirects when FOLLOW-REDIRECTS."
   (labels ((do-req (m u hdrs bd depth)
              (%http1-request-raw m u
-               :headers hdrs :body bd
+               :headers hdrs :body bd :timeout timeout
                :on-response (lambda (status resp-headers body)
                               (if (and follow-redirects
                                        (member status '(301 302 303 307 308))
