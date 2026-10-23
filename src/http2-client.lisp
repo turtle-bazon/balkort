@@ -207,7 +207,13 @@
                           (funcall sender tcp-conn (pesekey.http2:encode-frame (pesekey.http2:make-frame pesekey.http2:+frame-data+ 1 body-bytes
                                                                pesekey.http2:+flag-end-stream+))))))
                     (cl-pnet:tcp-read tcp-conn (lambda (data)
-                                                (%handle-data buf data conn-state response-headers response-body status wrapped-on-response on-data delivered pool-return-fn)))))))))))
+                                                (if (null data)
+                                                    (progn
+                                                      (%h2-pool-remove host port tcp-conn)
+                                                      (if (and retries (plusp retries))
+                                                          (http2-request method url :headers headers :body body :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy :tls tls :follow-redirects follow-redirects :max-redirects max-redirects :retries (1- retries))
+                                                          (when on-error (funcall on-error (make-condition 'error :format-control "connection closed")))))
+                                                    (%handle-data buf data conn-state response-headers response-body status wrapped-on-response on-data delivered pool-return-fn))))))))))))
 
 (defun http2-get (url &key headers on-response on-error timeout cookie-jar verify on-data proxy (follow-redirects t) (max-redirects 5) (retries 0))
   (http2-request "GET" url :headers headers :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy :follow-redirects follow-redirects :max-redirects max-redirects :retries retries))
