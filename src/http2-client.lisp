@@ -12,17 +12,18 @@
            (colon (position #\: hostport))
            (host (if colon (subseq hostport 0 colon) hostport))
            (port (if colon (parse-integer (subseq hostport (1+ colon)))
-                       (if (string= scheme "https") 443 80))))
+                     (if (string= scheme "https") 443 80))))
       (values scheme host port (if (string= path "") "/" path)))))
 
-(defun %send-preface (method body conn-state sender target host path use-tls)
+(defun %send-preface (method body conn-state sender target host path use-tls cookies)
   (funcall sender target (map '(vector (unsigned-byte 8)) #'char-code (concatenate 'string "PRI * HTTP/2.0" (string #\Return) (string #\Newline) (string #\Return) (string #\Newline) "SM" (string #\Return) (string #\Newline) (string #\Return) (string #\Newline))))
   (let ((sf (pesekey.http2:encode-settings (pesekey.h2stream:http2-connection-local-settings conn-state))))
     (funcall sender target (pesekey.http2:encode-frame (pesekey.http2:make-frame pesekey.http2:+frame-settings+ 0 sf))))
-  (let* ((req-headers (list (list ":method" method)
-                            (list ":path" path)
-                            (list ":scheme" (if use-tls "https" "http"))
-                            (list ":authority" host)))
+  (let* ((req-headers (append (list (list ":method" method)
+                                    (list ":path" path)
+                                    (list ":scheme" (if use-tls "https" "http"))
+                                    (list ":authority" host))
+                              (when cookies (list (list "cookie" cookies)))))
          (hpack-ctx (pesekey.h2stream:http2-connection-hpack-encode-context conn-state))
          (header-block (pesekey.hpack:encode-headers hpack-ctx req-headers)))
     (funcall sender target (pesekey.http2:encode-frame (pesekey.http2:make-frame pesekey.http2:+frame-headers+ 1 header-block
@@ -31,12 +32,13 @@
     (when body
       (let ((body-bytes (if (stringp body) (map '(vector (unsigned-byte 8)) #'char-code body) body)))
         (funcall sender target (pesekey.http2:encode-frame (pesekey.http2:make-frame pesekey.http2:+frame-data+ 1 body-bytes
-                                                             pesekey.http2:+flag-end-stream+)))))
+                                                             pesekey.http2:+flag-end-stream+)))))))
 
-(defun %handle-data (buf data conn-state response-headers response-body status on-response)
+(defun %handle-data (buf data conn-state response-headers response-body status on-response on-data delivered)
   (if (null data)
-      (when (and on-response (car status))
-        (funcall on-response (car status) (nreverse response-headers) (map 'string #'code-char response-body)))
+      (when (and on-response (car status) (not (car delivered)))
+        (setf (car delivered) t)
+        (funcall on-response (car status) (nreverse (copy-list response-headers)) (map 'string #'code-char response-body)))
       (progn
         (loop for b across data do (vector-push-extend b buf))
         (let ((pos 0) (len (length buf)))
@@ -56,47 +58,57 @@
                                       (push (cons (first h) (second h)) response-headers)))))
                            (0 (loop for b across payload do (vector-push-extend b response-body))
                               (when (logtest (getf hdr :flags) pesekey.http2:+flag-end-stream+)
-                                (when (and on-response (car status))
-                                  (funcall on-response (car status) (nreverse response-headers) (map 'string #'code-char response-body))))))
-                         (incf pos (+ 9 flen))))))))))
+                                (when (and on-response (car status) (not (car delivered)))
+                                  (setf (car delivered) t)
+                                  (when on-data
+                                    (funcall on-data (subseq response-body 0 (length response-body))))
+                                  (funcall on-response (car status) (nreverse (copy-list response-headers)) (map 'string #'code-char response-body))))))
+                         (incf pos (+ 9 flen)))))))))
 
-(defun http2-request (method url &key headers body on-response on-error (tls nil))
-  (declare (ignore headers))
+(defun http2-request (method url &key headers body on-response on-error timeout cookie-jar verify on-data proxy (keep-alive t) (tls nil))
+  (declare (ignore headers proxy keep-alive))
   (multiple-value-bind (scheme host port path) (%parse-url url)
     (let ((use-tls (or tls (string= scheme "https")))
           (conn-state (pesekey.h2stream:make-http2-connection))
           (buf (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
           (response-headers nil)
           (response-body (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
-          (status (list nil)))
-      (if use-tls
-          (let ((tls-client (cl-pnet-tls-client:make-tls-client host port
-                               :verify-mode :none
-                               :alpn (list "h2")
-                               :on-open (lambda (c alpn)
-                                          (declare (ignore alpn))
-                                          (%send-preface method body conn-state (lambda (target data) (cl-pnet-tls-client:tls-client-send c data)) c host path use-tls))
-                               :on-data (lambda (c data)
-                                          (%handle-data buf data conn-state response-headers response-body status on-response)
-                                          nil)
-                               :on-error (lambda (c e) (declare (ignore c)) (when on-error (funcall on-error e)))
-                               :on-close (lambda (c r) (declare (ignore c r)) nil))))
-            (declare (ignore tls-client)))
-          (cl-pnet:tcp-connect host port
-            :on-connect (lambda (tcp-conn)
-                          (%send-preface method body conn-state (lambda (target data) (cl-pnet:send-data target data)) tcp-conn host path use-tls)
-                          (cl-pnet:tcp-read tcp-conn
-                            (lambda (data)
-                              (%handle-data buf data conn-state response-headers response-body status on-response))))
-            :on-error (lambda (e)
-                        (when on-error (funcall on-error e))))))))))
+          (status (list nil))
+          (delivered (list nil))
+          (timer nil))
+      (let ((cookie-str (when cookie-jar
+                          (let ((jc (gethash host cookie-jar)))
+                            (when jc
+                              (format nil "~{~A=~A~^; ~}" (mapcar (lambda (c) (list (first c) (second c))) jc)))))))
+        (if use-tls
+            (progn
+              (cl-pnet-tls-client:make-tls-client host port
+                :verify-mode (if verify :peer :none)
+                :ca-certificates (when verify (or (probe-file "/etc/ssl/certs/ca-certificates.crt") (probe-file "/etc/pki/tls/certs/ca-bundle.crt")))
+                :alpn (list "h2")
+                :on-open (lambda (c alpn)
+                           (declare (ignore alpn))
+                           (setf timer (when timeout (cl-pnet:timer-start timeout 0 (lambda () (unless (car delivered) (cl-pnet-tls-client:tls-client-close c) (when on-error (funcall on-error (make-condition 'error :format-control "request timeout"))))))))
+                           (%send-preface method body conn-state (lambda (target data) (cl-pnet-tls-client:tls-client-send c data)) c host path use-tls cookie-str))
+                :on-data (lambda (c data)
+                           (%handle-data buf data conn-state response-headers response-body status on-response on-data delivered)
+                           nil)
+                :on-error (lambda (c e) (declare (ignore c)) (when on-error (funcall on-error e)))
+                :on-close (lambda (c r) (declare (ignore c r)) (when timer (cl-pnet:timer-stop timer)))))
+            (cl-pnet:tcp-connect host port
+              :on-connect (lambda (tcp-conn)
+                            (setf timer (when timeout (cl-pnet:timer-start timeout 0 (lambda () (unless (car delivered) (cl-pnet:close-connection tcp-conn) (when on-error (funcall on-error (make-condition 'error :format-control "request timeout"))))))))
+                            (%send-preface method body conn-state (lambda (target data) (cl-pnet:send-data target data)) tcp-conn host path use-tls cookie-str)
+                            (cl-pnet:tcp-read tcp-conn
+                              (lambda (data)
+                                (%handle-data buf data conn-state response-headers response-body status on-response on-data delivered))))
+              :on-error (lambda (e)
+                          (when timer (cl-pnet:timer-stop timer))
+                          (when on-error (funcall on-error e)))))))))
 
-(defun http2-get (url &key headers on-response on-error)
-  (declare (ignore headers))
-  (http2-request "GET" url :on-response on-response :on-error on-error))
+(defun http2-get (url &key headers on-response on-error timeout cookie-jar verify on-data proxy)
+  (http2-request "GET" url :headers headers :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy))
 
-(defun http2-post (url &key headers body on-response on-error)
-  (declare (ignore headers body))
-  (http2-request "POST" url :on-response on-response :on-error on-error))
-EOF
-echo done
+(defun http2-post (url &key headers body on-response on-error timeout cookie-jar verify on-data proxy)
+  (http2-request "POST" url :headers headers :body body :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy))
+)
