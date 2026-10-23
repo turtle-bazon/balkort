@@ -40,12 +40,12 @@
       (when body
         (write-string (if (stringp body) body (map 'string #'code-char body)) out)))))
 
-(defun %http1-request-raw (method url &key headers body on-response on-error timeout cookie-jar)
+(defun %http1-request-raw (method url &key headers body on-response on-error timeout cookie-jar verify)
   (multiple-value-bind (scheme host port path) (%parse-url url)
     (declare (ignore host port path))
     (when (string= scheme "https")
       (return-from %http1-request-raw
-        (%http1-request-https method url :headers headers :body body :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar)))
+        (%http1-request-https method url :headers headers :body body :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify)))
     (cl-pnet:tcp-connect host port
       :on-connect (lambda (conn)
                     (let* ((jar-cookies (when cookie-jar (gethash host cookie-jar)))
@@ -148,11 +148,11 @@
 
 
 (defun http1-request (method url &key headers body on-response on-error
-                      (follow-redirects t) (max-redirects 5) timeout cookie-jar)
+                      (follow-redirects t) (max-redirects 5) timeout cookie-jar verify)
   "Async HTTP/1.1 request, following redirects when FOLLOW-REDIRECTS."
   (labels ((do-req (m u hdrs bd depth)
              (%http1-request-raw m u
-               :headers hdrs :body bd :timeout timeout :cookie-jar cookie-jar
+               :headers hdrs :body bd :timeout timeout :cookie-jar cookie-jar :verify verify
                :on-response (lambda (status resp-headers body)
                               (if (and follow-redirects
                                        (member status '(301 302 303 307 308))
@@ -173,7 +173,7 @@
                :on-error on-error)))
     (do-req method url headers body max-redirects)))
 
-(defun %http1-request-https (method url &key headers body on-response on-error timeout cookie-jar)
+(defun %http1-request-https (method url &key headers body on-response on-error timeout cookie-jar verify)
   "HTTPS variant of %http1-request-raw using cl-pnet-tls client."
   (multiple-value-bind (scheme host port path) (%parse-url url)
     (declare (ignore scheme))
@@ -187,7 +187,8 @@
            (buf (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
            (delivered nil))
       (cl-pnet-tls-client:make-tls-client host port
-        :verify-mode :none
+        :verify-mode (if verify :peer :none)
+        :ca-certificates (when verify (or (probe-file "/etc/ssl/certs/ca-certificates.crt") (probe-file "/etc/pki/tls/certs/ca-bundle.crt")))
         :on-open (lambda (c alpn)
                    (declare (ignore alpn))
                    (cl-pnet-tls-client:tls-client-send c req-bytes))
