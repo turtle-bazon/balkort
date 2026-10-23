@@ -40,7 +40,7 @@
       (when body
         (write-string (if (stringp body) body (map 'string #'code-char body)) out)))))
 
-(defun %http1-request-raw (method url &key headers body on-response on-error timeout cookie-jar verify)
+(defun %http1-request-raw (method url &key headers body on-response on-error timeout cookie-jar verify on-data)
   (multiple-value-bind (scheme host port path) (%parse-url url)
     (declare (ignore host port path))
     (when (string= scheme "https")
@@ -57,6 +57,9 @@
                       (cl-pnet:send-data conn (map '(vector (unsigned-byte 8)) #'char-code req))
                       (let ((buf (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
                             (delivered nil)
+                            (headers-done nil)
+                            (body-start 0)
+                            (delivered-body 0)
                             (timer (when timeout (cl-pnet:timer-start timeout 0
                                                   (lambda ()
                                                     (unless delivered
@@ -102,9 +105,23 @@
                                    (when on-response
                                      (funcall on-response status (nreverse resp-headers) body-str)))))
                               (t
-                               (loop for b across data do (vector-push-extend b buf))
-                               ;; try to deliver when headers complete and body fully received
-                               (let* ((str (map 'string #'code-char buf))
+                               (let ((old-len (length buf)))
+                                 (loop for b across data do (vector-push-extend b buf))
+                                 ;; streaming: call on-data with new body bytes
+                                 (when on-data
+                                   (let* ((str (map 'string #'code-char buf))
+                                          (sep (search (format nil "~C~C~C~C" #\Return #\Newline #\Return #\Newline) str)))
+                                     (when sep
+                                       (unless headers-done
+                                         (setf headers-done t
+                                               body-start (+ sep 4)
+                                               delivered-body body-start))
+                                       (when (and headers-done (> (length buf) delivered-body))
+                                         (let ((chunk (subseq buf delivered-body (length buf))))
+                                           (funcall on-data chunk))
+                                         (setf delivered-body (length buf))))))
+                                 ;; try to deliver when headers complete and body fully received
+                                 (let* ((str (map 'string #'code-char buf))
                                       (sep (search (format nil "~C~C~C~C" #\Return #\Newline #\Return #\Newline) str)))
                                  (when (and sep (not delivered))
                                    (let* ((header-block (subseq str 0 sep))
@@ -144,15 +161,15 @@
                                          (when on-response
                                            (funcall on-response status (nreverse resp-headers) body-str)))))))))))))
       :on-error (lambda (e)
-                  (when on-error (funcall on-error e)))))))
+                  (when on-error (funcall on-error e))))))))
 
 
 (defun http1-request (method url &key headers body on-response on-error
-                      (follow-redirects t) (max-redirects 5) timeout cookie-jar verify)
+                      (follow-redirects t) (max-redirects 5) timeout cookie-jar verify on-data)
   "Async HTTP/1.1 request, following redirects when FOLLOW-REDIRECTS."
   (labels ((do-req (m u hdrs bd depth)
              (%http1-request-raw m u
-               :headers hdrs :body bd :timeout timeout :cookie-jar cookie-jar :verify verify
+               :headers hdrs :body bd :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :on-data on-data
                :on-response (lambda (status resp-headers body)
                               (if (and follow-redirects
                                        (member status '(301 302 303 307 308))
