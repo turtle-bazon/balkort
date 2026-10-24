@@ -6,6 +6,7 @@
   (stream-id 0)
   (status (list nil))
   (response-headers nil)
+  (response-trailers nil)
   (response-body (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
   (delivered (list nil))
   (on-response nil)
@@ -141,7 +142,8 @@
       (funcall on-resp
                (car (h2-stream-status stream))
                (nreverse (copy-list (h2-stream-response-headers stream)))
-               (map 'string #'code-char (h2-stream-response-body stream)))))
+               (map 'string #'code-char (h2-stream-response-body stream))
+               nil)))
   (let ((status (car (h2-stream-status stream))))
     (when (and (h2-stream-follow-redirects stream)
                (member status '(301 302 303 307 308))
