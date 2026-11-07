@@ -88,53 +88,74 @@
 (defun %process-frames (conn)
   (let ((buf (h2-conn-buf conn))
         (conn-state (h2-conn-conn-state conn)))
-    (let ((pos 0) (len (length buf)))
+    (let ((pos 0)
+          (len (length buf)))
       (loop while (< pos len)
             do (let ((hdr (cl-http2.http2:decode-frame-header buf pos)))
-                 (when (null hdr) (return))
+                 (when (null hdr)
+                   (return))
                  (let* ((flen (getf hdr :length))
                         (frame-end (+ pos 9 flen)))
-                   (when (> frame-end len) (return))
+                   (when (> frame-end len)
+                     (return))
                    (let ((payload (subseq buf (+ pos 9) frame-end))
                          (stream-id (getf hdr :stream-id))
                          (ftype (getf hdr :type))
                          (flags (getf hdr :flags)))
                      (cond
-                       ((= ftype 4) nil)   ; SETTINGS
-                       ((= ftype 8) nil)   ; WINDOW_UPDATE
-                       ((= ftype 6) nil)   ; PING
-                       ((= ftype 7)        ; GOAWAY
-                        (setf (h2-conn-closed conn) t))
-                       ((= ftype 3)        ; RST_STREAM
+                       ((= ftype 4) nil)
+                       ((= ftype 8) nil)
+                       ((= ftype 6) nil)
+                       ((= ftype 7) (setf (h2-conn-closed conn) t))
+                       ((= ftype 3)
                         (let ((stream (gethash stream-id (h2-conn-streams conn))))
                           (when stream
                             (unless (car (h2-stream-delivered stream))
                               (setf (car (h2-stream-delivered stream)) t)
                               (let ((oe (h2-stream-on-error stream)))
-                                (when oe (funcall oe (make-condition 'error :format-control "stream reset")))))
+                                (when oe
+                                  (funcall oe (make-condition 'error
+                                                              :format-control "stream reset")))))
                             (remhash stream-id (h2-conn-streams conn)))))
-                       ((= ftype 1)        ; HEADERS
+                       ((= ftype 1)
                         (let ((stream (gethash stream-id (h2-conn-streams conn))))
                           (when stream
-                            (let* ((hpack-ctx (cl-http2.h2stream:http2-connection-hpack-decode-context conn-state))
+                            (let* ((hpack-ctx
+                                     (cl-http2.h2stream:http2-connection-hpack-decode-context
+                                      conn-state))
                                    (decoded (cl-http2.hpack:decode-headers hpack-ctx payload)))
                               (dolist (h decoded)
                                 (if (string-equal (car h) ":status")
-                                    (setf (car (h2-stream-status stream)) (parse-integer (second h)))
-                                    (push (cons (first h) (second h)) (h2-stream-response-headers stream))))))))
-                       ((= ftype 0)        ; DATA
+                                    (setf (car (h2-stream-status stream))
+                                          (parse-integer (second h)))
+                                    (push (cons (first h) (second h))
+                                          (h2-stream-response-headers stream))))))))
+                       ((= ftype 0)
                         (let ((stream (gethash stream-id (h2-conn-streams conn))))
                           (when stream
-                            (loop for b across payload do (vector-push-extend b (h2-stream-response-body stream)))
+                            (loop for b across payload
+                                  do (vector-push-extend b (h2-stream-response-body stream)))
                             (when (logtest flags cl-http2.http2:+flag-end-stream+)
                               (unless (car (h2-stream-delivered stream))
                                 (setf (car (h2-stream-delivered stream)) t)
                                 (let ((on-data-cb (h2-stream-on-data stream)))
                                   (when on-data-cb
-                                    (funcall on-data-cb (subseq (h2-stream-response-body stream) 0 (length (h2-stream-response-body stream))))))
+                                    (funcall on-data-cb
+                                             (subseq (h2-stream-response-body stream)
+                                                     0
+                                                     (length (h2-stream-response-body stream))))))
                                 (%stream-complete stream conn))))))
                        (t nil))
-                     (incf pos (+ 9 flen)))))))))
+                     (incf pos (+ 9 flen)))))
+      ;; Drop what was consumed. Without this the next read re-parses every
+      ;; earlier frame: HPACK blocks are decoded again against a table they
+      ;; already updated, and DATA is appended twice.
+      (let ((remaining (- (length buf) pos)))
+        (if (zerop remaining)
+            (setf (fill-pointer buf) 0)
+            (let ((tail (subseq buf pos)))
+              (setf (fill-pointer buf) 0)
+              (loop for b across tail do (vector-push-extend b buf)))))))))
 
 (defun %stream-complete (stream conn)
   (let ((on-resp (h2-stream-on-response stream)))
@@ -203,11 +224,21 @@
                      (lambda (target data) (cl-pnet-tls-client:tls-client-send (h2-conn-tcp-conn conn) data))
                      (lambda (target data) (cl-pnet:send-data (h2-conn-tcp-conn conn) data))))
          (target (h2-conn-tcp-conn conn)))
-    (let* ((req-headers (append (list (list ":method" method)
-                                      (list ":path" path)
-                                      (list ":scheme" (if use-tls "https" "http"))
-                                      (list ":authority" host))
-                                (when cookie-str (list (list "cookie" cookie-str)))))
+    (let* ((req-headers
+             (append (list (list ":method" method)
+                           (list ":path" path)
+                           (list ":scheme" (if use-tls "https" "http"))
+                           (list ":authority" host))
+                     ;; Caller headers were accepted by HTTP2-REQUEST and then
+                     ;; ignored, so a request that needed Content-Type (DoH, for
+                     ;; one) went out without it. Normalise both shapes: a cons
+                     ;; (name . value) and a two-element list (name value).
+                     (mapcar (lambda (h)
+                               (if (consp (cdr h))
+                                   (list (car h) (second h))
+                                   (list (car h) (cdr h))))
+                             (h2-stream-headers stream))
+                     (when cookie-str (list (list "cookie" cookie-str)))))
            (hpack-ctx (cl-http2.h2stream:http2-connection-hpack-encode-context conn-state))
            (header-block (cl-http2.hpack:encode-headers hpack-ctx req-headers)))
       (funcall sender target (cl-http2.http2:encode-frame
@@ -221,7 +252,7 @@
                                                          cl-http2.http2:+flag-end-stream+)))))))
 
 (defun http2-request (method url &key headers body on-response on-error timeout cookie-jar verify on-data proxy (keep-alive t) (tls nil) (follow-redirects t) (max-redirects 5) (retries 0))
-  (declare (ignore headers keep-alive))
+  (declare (ignore keep-alive))
   (multiple-value-bind (scheme host port path) (%parse-url url)
     (let ((use-tls (or tls (string= scheme "https")))
           (cookie-str (when cookie-jar
