@@ -90,7 +90,7 @@
         (conn-state (h2-conn-conn-state conn)))
     (let ((pos 0) (len (length buf)))
       (loop while (< pos len)
-            do (let ((hdr (pesekey.http2:decode-frame-header buf pos)))
+            do (let ((hdr (cl-http2.http2:decode-frame-header buf pos)))
                  (when (null hdr) (return))
                  (let* ((flen (getf hdr :length))
                         (frame-end (+ pos 9 flen)))
@@ -116,8 +116,8 @@
                        ((= ftype 1)        ; HEADERS
                         (let ((stream (gethash stream-id (h2-conn-streams conn))))
                           (when stream
-                            (let* ((hpack-ctx (pesekey.h2stream:http2-connection-hpack-decode-context conn-state))
-                                   (decoded (pesekey.hpack:decode-headers hpack-ctx payload)))
+                            (let* ((hpack-ctx (cl-http2.h2stream:http2-connection-hpack-decode-context conn-state))
+                                   (decoded (cl-http2.hpack:decode-headers hpack-ctx payload)))
                               (dolist (h decoded)
                                 (if (string-equal (car h) ":status")
                                     (setf (car (h2-stream-status stream)) (parse-integer (second h)))
@@ -126,7 +126,7 @@
                         (let ((stream (gethash stream-id (h2-conn-streams conn))))
                           (when stream
                             (loop for b across payload do (vector-push-extend b (h2-stream-response-body stream)))
-                            (when (logtest flags pesekey.http2:+flag-end-stream+)
+                            (when (logtest flags cl-http2.http2:+flag-end-stream+)
                               (unless (car (h2-stream-delivered stream))
                                 (setf (car (h2-stream-delivered stream)) t)
                                 (let ((on-data-cb (h2-stream-on-data stream)))
@@ -208,17 +208,17 @@
                                       (list ":scheme" (if use-tls "https" "http"))
                                       (list ":authority" host))
                                 (when cookie-str (list (list "cookie" cookie-str)))))
-           (hpack-ctx (pesekey.h2stream:http2-connection-hpack-encode-context conn-state))
-           (header-block (pesekey.hpack:encode-headers hpack-ctx req-headers)))
-      (funcall sender target (pesekey.http2:encode-frame
-                              (pesekey.http2:make-frame pesekey.http2:+frame-headers+ stream-id header-block
-                                                       (if body pesekey.http2:+flag-end-headers+
-                                                           (logior pesekey.http2:+flag-end-headers+ pesekey.http2:+flag-end-stream+))))))
+           (hpack-ctx (cl-http2.h2stream:http2-connection-hpack-encode-context conn-state))
+           (header-block (cl-http2.hpack:encode-headers hpack-ctx req-headers)))
+      (funcall sender target (cl-http2.http2:encode-frame
+                              (cl-http2.http2:make-frame cl-http2.http2:+frame-headers+ stream-id header-block
+                                                       (if body cl-http2.http2:+flag-end-headers+
+                                                           (logior cl-http2.http2:+flag-end-headers+ cl-http2.http2:+flag-end-stream+))))))
     (when body
       (let ((body-bytes (if (stringp body) (map '(vector (unsigned-byte 8)) #'char-code body) body)))
-        (funcall sender target (pesekey.http2:encode-frame
-                                (pesekey.http2:make-frame pesekey.http2:+frame-data+ stream-id body-bytes
-                                                         pesekey.http2:+flag-end-stream+)))))))
+        (funcall sender target (cl-http2.http2:encode-frame
+                                (cl-http2.http2:make-frame cl-http2.http2:+frame-data+ stream-id body-bytes
+                                                         cl-http2.http2:+flag-end-stream+)))))))
 
 (defun http2-request (method url &key headers body on-response on-error timeout cookie-jar verify on-data proxy (keep-alive t) (tls nil) (follow-redirects t) (max-redirects 5) (retries 0))
   (declare (ignore headers keep-alive))
@@ -232,7 +232,7 @@
           (pooled (%h2-pool-get host port))
           (is-new (null pooled)))
       (setf conn (or pooled (make-h2-conn :host host :port port :use-tls use-tls
-                                          :conn-state (pesekey.h2stream:make-http2-connection))))
+                                          :conn-state (cl-http2.h2stream:make-http2-connection))))
       (let ((stream (make-h2-stream
                      :stream-id (%alloc-stream-id conn)
                      :status (list nil)
@@ -294,8 +294,8 @@
                             (setf (h2-conn-tcp-conn conn) c)
                             (let ((sender (lambda (target data) (cl-pnet-tls-client:tls-client-send c data))))
                               (funcall sender c (map '(vector (unsigned-byte 8)) #'char-code (concatenate 'string "PRI * HTTP/2.0" (string #\Return) (string #\Newline) (string #\Return) (string #\Newline) "SM" (string #\Return) (string #\Newline) (string #\Return) (string #\Newline))))
-                              (let ((sf (pesekey.http2:encode-settings (pesekey.h2stream:http2-connection-local-settings (h2-conn-conn-state conn)))))
-                                (funcall sender c (pesekey.http2:encode-frame (pesekey.http2:make-frame pesekey.http2:+frame-settings+ 0 sf))))
+                              (let ((sf (cl-http2.http2:encode-settings (cl-http2.h2stream:http2-connection-local-settings (h2-conn-conn-state conn)))))
+                                (funcall sender c (cl-http2.http2:encode-frame (cl-http2.http2:make-frame cl-http2.http2:+frame-settings+ 0 sf))))
                               (%send-request conn stream))
                  :on-data (lambda (c data)
                             (%conn-read-data conn data)
@@ -321,8 +321,8 @@
                                (setf (h2-conn-tcp-conn conn) c)
                                (let ((sender (lambda (target data) (cl-pnet:send-data target data))))
                                  (funcall sender c (map '(vector (unsigned-byte 8)) #'char-code (concatenate 'string "PRI * HTTP/2.0" (string #\Return) (string #\Newline) (string #\Return) (string #\Newline) "SM" (string #\Return) (string #\Newline) (string #\Return) (string #\Newline))))
-                                 (let ((sf (pesekey.http2:encode-settings (pesekey.h2stream:http2-connection-local-settings (h2-conn-conn-state conn)))))
-                                   (funcall sender c (pesekey.http2:encode-frame (pesekey.http2:make-frame pesekey.http2:+frame-settings+ 0 sf))))
+                                 (let ((sf (cl-http2.http2:encode-settings (cl-http2.h2stream:http2-connection-local-settings (h2-conn-conn-state conn)))))
+                                   (funcall sender c (cl-http2.http2:encode-frame (cl-http2.http2:make-frame cl-http2.http2:+frame-settings+ 0 sf))))
                                  (%send-request conn stream)
                                  (cl-pnet:tcp-read c (lambda (data) (%conn-read-data conn data))))
                  :on-error (lambda (e)

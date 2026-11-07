@@ -5,8 +5,9 @@
   :license "GPL-3.0"
   :depends-on ("cl-pnet"
                "cl-pnet-sockets"
-               "bordeaux-threads"
-               "pesekey")
+               "cl-pnet-tls"
+               "cl-http2"
+               "bordeaux-threads")
   :serial t
   :components ((:module "src"
                 :serial t

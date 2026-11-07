@@ -1,6 +1,6 @@
 (defpackage #:balkort.http2
   (:use #:cl)
-  (:import-from #:pesekey.http2)
+  (:import-from #:cl-http2.http2)
   (:export #:http2-request #:http2-get #:http2-post))
 
 (defpackage #:balkort.http1
