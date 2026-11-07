@@ -26,6 +26,7 @@
            #:+frame-window-update+
            #:+frame-goaway+
            #:+frame-ping+
+           #:+frame-continuation+
            #:+frame-rst-stream+
            #:+flag-end-stream+
            #:+flag-end-headers+

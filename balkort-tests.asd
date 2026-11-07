@@ -7,4 +7,5 @@
   :components ((:module "tests"
                 :serial t
                 :components ((:file "packages")
-                             (:file "balkort-test")))))
+                             (:file "balkort-test")
+                             (:file "repro-test")))))

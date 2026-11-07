@@ -10,37 +10,33 @@
 
 (defun %pool-get (host port)
   "Get an idle connection from the pool, or NIL."
-  (let ((key (%pool-key host port)))
-    (let ((conn (pop (gethash key *http1-connection-pool*))))
-      (when conn
-        (if (cl-pnet:connection-closed conn)
-            (progn (remhash key *http1-connection-pool*) nil)
-            conn)))))
+  (let* ((key (%pool-key host port))
+         (conn (pop (gethash key *http1-connection-pool*))))
+    (when conn
+      (if (cl-pnet:connection-closed conn)
+          (progn (remhash key *http1-connection-pool*) nil)
+          conn))))
 
 (defun %pool-put (host port conn)
-  "Return CONN to the pool."
   (let ((key (%pool-key host port)))
     (push conn (gethash key *http1-connection-pool*))))
 
 (defun %pool-remove (host port conn)
-  "Remove CONN from the pool."
   (let ((key (%pool-key host port)))
     (setf (gethash key *http1-connection-pool*)
           (remove conn (gethash key *http1-connection-pool*) :test #'eq))))
 
 (defun %keep-alive-p (resp-headers keep-alive)
-  "Determine if connection should be kept alive based on response headers."
+  "True when the connection may carry another request."
   (and keep-alive
        (let ((ka (cdr (assoc "connection" resp-headers :test #'string-equal))))
          (cond
            ((null ka) t)
            ((string-equal ka "keep-alive") t)
-           ((string-equal ka "close") nil)
            (t nil)))))
 
-
 (defun %process-response-headers (resp-headers cookie-jar host)
-  "Update cookie jar from response headers."
+  "Update the cookie jar from response headers."
   (when (and cookie-jar resp-headers)
     (dolist (h resp-headers)
       (when (string-equal (car h) "set-cookie")
@@ -56,18 +52,38 @@
                             (remove name existing :key #'first :test #'string=)))))))))))
 
 (defun %parse-url (url)
-  (let* ((scheme "http")
-         (rest url))
+  (let ((scheme "http")
+        (rest url))
     (when (search "://" url)
-      (setf scheme (subseq url 0 (search "://" url))
+      (setf scheme (string-downcase (subseq url 0 (search "://" url)))
             rest (subseq url (+ (search "://" url) 3))))
     (let* ((slash (position #\/ rest))
            (hostport (if slash (subseq rest 0 slash) rest))
            (path (if slash (subseq rest slash) "/"))
            (colon (position #\: hostport))
            (host (if colon (subseq hostport 0 colon) hostport))
-           (port (if colon (parse-integer (subseq hostport (1+ colon))) (if (string= scheme "https") 443 80))))
+           (port (if colon (parse-integer (subseq hostport (1+ colon)))
+                     (if (string= scheme "https") 443 80))))
       (values scheme host port (if (string= path "") "/" path)))))
+
+(defun %resolve-location (base location)
+  "LOCATION from a redirect, as an absolute URL, using BASE for the origin
+and for the directory of a path-relative target."
+  (cond
+    ((search "://" location) location)
+    (t
+     (multiple-value-bind (scheme host port path) (%parse-url base)
+       (cond
+         ((and (>= (length location) 2)
+               (char= (aref location 0) #\/)
+               (char= (aref location 1) #\/))
+          (format nil "~A:~A" scheme location))
+         ((and (plusp (length location)) (char= (aref location 0) #\/))
+          (format nil "~A://~A:~A~A" scheme host port location))
+         (t
+          (let* ((slash (position #\/ path :from-end t))
+                 (dir (if slash (subseq path 0 (1+ slash)) "/")))
+            (format nil "~A://~A:~A~A~A" scheme host port dir location))))))))
 
 (defun %split (delim seq)
   (let ((result nil) (start 0))
@@ -76,24 +92,6 @@
                (push (subseq seq start i) result)
                (setf start (1+ i))))
     (nreverse result)))
-
-(defun %parse-http1-response (str)
-  "Parse an HTTP/1 response string. Returns (values status headers body-str)."
-  (let* ((sep (search (format nil "~C~C~C~C" #\Return #\Newline #\Return #\Newline) str))
-         (header-block (if sep (subseq str 0 sep) ""))
-         (body-str (if sep (subseq str (+ sep 4)) ""))
-         (lines (%split #\Newline header-block))
-         (status-line (first lines))
-         (parts (%split #\Space status-line))
-         (status (handler-case (parse-integer (second parts)) (error () 0)))
-         (resp-headers nil))
-    (dolist (l (rest lines))
-      (let ((colon (position #\: l)))
-        (when colon
-          (push (cons (string-trim " " (subseq l 0 colon))
-                      (string-trim " " (subseq l (1+ colon))))
-                resp-headers))))
-    (values status (nreverse resp-headers) body-str)))
 
 (defun %build-request (method path headers host body &key keep-alive)
   (let ((lines (list (format nil "~A ~A HTTP/1.1" method path)
@@ -111,128 +109,230 @@
       (write-char #\Return out)
       (write-char #\Newline out)
       (when body
-        (write-string (if (stringp body) body (map 'string #'code-char body)) out)))))
+        (write-string (if (stringp body) body (map 'string #'char-code body)) out)))))
 
-(defun %http1-do-request (conn host port method path headers body on-response on-error timeout cookie-jar verify on-data keep-alive)
-  "Send request on CONN and register read callback. Returns nothing (async)."
-  (declare (ignore verify port))
-  (let* ((jar-cookies (when cookie-jar (gethash host cookie-jar)))
-         (cookie-header (when jar-cookies
-                          (cons "Cookie" (format nil "~{~A=~A~^; ~}"
-                                                (loop for (n v) in jar-cookies collect (list n v))))))
+;;; ---- response framing ----
+
+(defparameter +crlf+ (vector 13 10))
+(defparameter +crlfcrlf+ (vector 13 10 13 10))
+
+(defun %octets-string (octets)
+  (map 'string #'code-char octets))
+
+(defun make-http1-response-parser (method &key on-head on-body on-complete on-error)
+  "Return (lambda (octets eof-p)) that parses one HTTP/1.1 response.
+
+ON-BODY gets decoded entity octets as they arrive. ON-COMPLETE gets (status
+headers body-string) once the framing says the message is whole, without
+waiting for the peer to close. ON-ERROR gets a reason for a malformed
+message. HEAD, 1xx, 204 and 304 carry no body regardless of Content-Length;
+chunked and close-delimited bodies are handled."
+  (let ((state :head)
+        (buf (make-array 0 :element-type '(unsigned-byte 8)
+                           :adjustable t :fill-pointer 0))
+        (status nil)
+        (headers nil)
+        (remaining 0)
+        (body (make-array 0 :element-type '(unsigned-byte 8)
+                            :adjustable t :fill-pointer 0))
+        (done nil))
+    (labels ((fail (reason)
+               (unless done
+                 (setf done t)
+                 (when on-error (funcall on-error reason))))
+             (append-body (octets)
+               (loop for b across octets do (vector-push-extend b body))
+               (when (and on-body (plusp (length octets)))
+                 (funcall on-body octets)))
+             (complete ()
+               (unless done
+                 (setf done t)
+                 (when on-complete
+                   (funcall on-complete status headers (%octets-string body)))))
+             (consume (n)
+               (let ((rest (subseq buf n)))
+                 (setf (fill-pointer buf) 0)
+                 (loop for b across rest do (vector-push-extend b buf))))
+             (feed-length ()
+               (when (and (not done) (plusp remaining) (plusp (length buf)))
+                 (let ((n (min remaining (length buf))))
+                   (append-body (subseq buf 0 n))
+                   (consume n)
+                   (decf remaining n)
+                   (when (zerop remaining) (complete)))))
+             (feed-close ()
+               (when (and (not done) (plusp (length buf)))
+                 (let ((n (length buf)))
+                   (append-body (subseq buf 0 n))
+                   (consume n))))
+             (feed-chunks ()
+               (loop while (not done)
+                     do (case state
+                          (:chunk-size
+                           (let ((line-end (search +crlf+ buf)))
+                             (unless line-end (return))
+                             (let* ((line (%octets-string (subseq buf 0 line-end)))
+                                    (semi (position #\; line))
+                                    (size (parse-integer line :end semi :radix 16
+                                                              :junk-allowed t)))
+                               (unless size (fail "bad chunk size") (return))
+                               (consume (+ line-end 2))
+                               (if (zerop size)
+                                   (setf state :trailer)
+                                   (setf state :chunk-data remaining size)))))
+                          (:chunk-data
+                           (unless (plusp (length buf)) (return))
+                           (let ((n (min remaining (length buf))))
+                             (append-body (subseq buf 0 n))
+                             (consume n)
+                             (decf remaining n)
+                             (when (zerop remaining) (setf state :chunk-crlf))))
+                          (:chunk-crlf
+                           (when (< (length buf) 2) (return))
+                           (consume 2)
+                           (setf state :chunk-size))
+                          (:trailer
+                           (cond
+                             ((and (>= (length buf) 2)
+                                   (= (aref buf 0) 13) (= (aref buf 1) 10))
+                              (consume 2) (complete))
+                             (t
+                              (let ((end (search +crlfcrlf+ buf)))
+                                (if end
+                                    (progn (consume (+ end 4)) (complete))
+                                    (return))))))
+                          (t (return)))))
+             (feed-head ()
+               (let ((sep (search +crlfcrlf+ buf)))
+                 (when sep
+                   (let* ((head (%octets-string (subseq buf 0 sep)))
+                          (lines (mapcar (lambda (line)
+                                           (string-right-trim '(#\Return) line))
+                                         (%split #\Newline head)))
+                          (parts (%split #\Space (first lines)))
+                          (code (handler-case (parse-integer (second parts))
+                                  (error () nil))))
+                     (unless code
+                       (fail "bad status line")
+                       (return-from feed-head))
+                     (setf status code
+                           headers (loop for line in (rest lines)
+                                         for colon = (position #\: line)
+                                         when colon
+                                           collect (cons (string-trim " " (subseq line 0 colon))
+                                                         (string-trim " " (subseq line (1+ colon))))))
+                     (consume (+ sep 4))
+                     (let* ((content-length (cdr (assoc "content-length" headers
+                                                        :test #'string-equal)))
+                            (transfer-encoding (cdr (assoc "transfer-encoding" headers
+                                                           :test #'string-equal)))
+                            (no-body (or (string-equal method "HEAD")
+                                         (and (>= code 100) (< code 200))
+                                         (= code 204)
+                                         (= code 304))))
+                       (cond
+                         (no-body (setf state :none))
+                         ((and transfer-encoding
+                               (search "chunked" transfer-encoding :test #'char-equal))
+                          (setf state :chunk-size))
+                         (content-length
+                          (setf state :length
+                                remaining (or (parse-integer content-length
+                                                             :junk-allowed t)
+                                              0)))
+                         (t (setf state :close)))
+                       (when on-head (funcall on-head status headers))
+                       (case state
+                         (:none (complete))
+                         (:length (when (zerop remaining) (complete))
+                                  (feed-length))
+                         (:chunk-size (feed-chunks))
+                         (:close (feed-close))))))))
+             (feed (octets eof)
+               (unless done
+                 (when octets
+                   (loop for b across octets do (vector-push-extend b buf)))
+                 (case state
+                   (:head (feed-head))
+                   (:length (feed-length))
+                   (:none nil)
+                   (:close (feed-close)
+                           (when (and eof (not done)) (complete)))
+                   ((:chunk-size :chunk-data :chunk-crlf :trailer)
+                    (feed-chunks)
+                    (when (and eof (not done)) (fail "truncated chunked body")))))))
+      #'feed)))
+
+;;; ---- request paths ----
+
+(defun %request-cookie-header (cookie-jar host)
+  (let ((jar-cookies (when cookie-jar (gethash host cookie-jar))))
+    (when jar-cookies
+      (cons "Cookie" (format nil "~{~A=~A~^; ~}"
+                             (loop for (n v) in jar-cookies
+                                   collect (list n v)))))))
+
+(defun %http1-do-request (conn host port method path headers body
+                          on-response on-error timeout cookie-jar verify
+                          on-data keep-alive)
+  "Send a request on CONN and feed the response through the framing parser."
+  (declare (ignore verify))
+  (let* ((cookie-header (%request-cookie-header cookie-jar host))
          (all-headers (if cookie-header (append headers (list cookie-header)) headers))
          (req (%build-request method path all-headers host body :keep-alive keep-alive))
-         (buf (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
          (delivered nil)
-         (headers-done nil)
-         (body-start 0)
-         (delivered-body 0)
-         (timer (when timeout (cl-pnet:timer-start timeout 0
-                               (lambda ()
-                                 (unless delivered
-                                   (setf delivered t)
-                                   (%pool-remove host port conn)
-                                   (cl-pnet:close-connection conn)
-                                   ;; Deliver partial response if headers received
-                                   (let* ((str (map 'string #'code-char buf))
-                                          (sep (search (format nil "~C~C~C~C" #\Return #\Newline #\Return #\Newline) str)))
-                                     (when (and sep on-response)
-                                       (let* ((header-block (subseq str 0 sep))
-                                              (lines (%split #\Newline header-block))
-                                              (status-line (first lines))
-                                              (parts (%split #\Space status-line))
-                                              (status (handler-case (parse-integer (second parts)) (error () 0)))
-                                              (resp-headers nil)
-                                              (body-str (subseq str (+ sep 4))))
-                                         (dolist (l (rest lines))
-                                           (let ((colon (position #\: l)))
-                                             (when colon
-                                               (push (cons (string-trim " " (subseq l 0 colon))
-                                                           (string-trim " " (subseq l (1+ colon))))
-                                                     resp-headers))))
-                                         (setf resp-headers (nreverse resp-headers))
-                                         (funcall on-response status resp-headers body-str))))
-                                   (when on-error (funcall on-error (make-condition 'error :format-control "request timeout")))))))))
-    (declare (ignore timer))
+         (timer nil)
+         (parser (make-http1-response-parser
+                  method
+                  :on-body (lambda (octets)
+                             (when on-data (funcall on-data octets)))
+                  :on-complete
+                  (lambda (status resp-headers body-str)
+                    (unless delivered
+                      (setf delivered t)
+                      (when timer (ignore-errors (cl-pnet:timer-stop timer)))
+                      (%process-response-headers resp-headers cookie-jar host)
+                      (if (%keep-alive-p resp-headers keep-alive)
+                          (%pool-put host port conn)
+                          (cl-pnet:close-connection conn))
+                      (when on-response
+                        (funcall on-response status resp-headers body-str))))
+                  :on-error
+                  (lambda (reason)
+                    (unless delivered
+                      (setf delivered t)
+                      (when timer (ignore-errors (cl-pnet:timer-stop timer)))
+                      (%pool-remove host port conn)
+                      (cl-pnet:close-connection conn)
+                      (when on-error (funcall on-error reason)))))))
+    (setf timer
+          (when timeout
+            (cl-pnet:timer-start
+             timeout 0
+             (lambda ()
+               (unless delivered
+                 (setf delivered t)
+                 (%pool-remove host port conn)
+                 (cl-pnet:close-connection conn)
+                 (when on-error
+                   (funcall on-error
+                            (make-condition 'error
+                                            :format-control "request timeout"))))))))
     (cl-pnet:send-data conn (map '(vector (unsigned-byte 8)) #'char-code req)
                        :on-error (lambda (e)
                                    (%pool-remove host port conn)
                                    (cl-pnet:close-connection conn)
                                    (when on-error (funcall on-error e))))
     (cl-pnet:tcp-read conn
-      (lambda (data)
-        (cond
-          ((null data)
-           (cl-pnet:close-connection conn)
-           (unless delivered
-             (setf delivered t)
-             (let* ((str (map 'string #'code-char buf))
-                    (sep (search (format nil "~C~C~C~C" #\Return #\Newline #\Return #\Newline) str))
-                    (header-block (if sep (subseq str 0 sep) ""))
-                    (body-str (if sep (subseq str (+ sep 4)) ""))
-                    (lines (%split #\Newline header-block))
-                    (status-line (first lines))
-                    (parts (%split #\Space status-line))
-                    (status (handler-case (parse-integer (second parts)) (error () 0)))
-                    (resp-headers nil))
-               (dolist (l (rest lines))
-                 (let ((colon (position #\: l)))
-                   (when colon
-                     (push (cons (string-trim " " (subseq l 0 colon))
-                                 (string-trim " " (subseq l (1+ colon))))
-                           resp-headers))))
-               (setf resp-headers (nreverse resp-headers))
-               (%process-response-headers resp-headers cookie-jar host)
-               (when on-response
-                 (funcall on-response status resp-headers body-str)))))
-          (t
-           (loop for b across data do (vector-push-extend b buf))
-           (when on-data
-             (let* ((str (map 'string #'code-char buf))
-                    (sep (search (format nil "~C~C~C~C" #\Return #\Newline #\Return #\Newline) str)))
-               (when sep
-                 (unless headers-done
-                   (setf headers-done t
-                         body-start (+ sep 4)
-                         delivered-body body-start))
-                 (when (and headers-done (> (length buf) delivered-body))
-                   (let ((chunk (subseq buf delivered-body (length buf))))
-                     (funcall on-data chunk))
-                   (setf delivered-body (length buf))))))
-           (let* ((str (map 'string #'code-char buf))
-                  (sep (search (format nil "~C~C~C~C" #\Return #\Newline #\Return #\Newline) str)))
-             (when (and sep (not delivered))
-               (let* ((header-block (subseq str 0 sep))
-                      (lines (%split #\Newline header-block))
-                      (cl (find "content-length" lines :test (lambda (a b) (search a b :test #'char-equal))))
-                      (content-length (when cl
-                                       (let ((colon (position #\: cl)))
-                                         (when colon (parse-integer (string-trim " " (subseq cl (1+ colon))) :junk-allowed t)))))
-                      (body-received (- (length str) sep 4)))
-                 (when (and content-length (>= body-received content-length))
-                   (setf delivered t)
-                   (let* ((body-str (subseq str (+ sep 4) (+ sep 4 content-length)))
-                          (status-line (first lines))
-                          (parts (%split #\Space status-line))
-                          (status (handler-case (parse-integer (second parts)) (error () 0)))
-                          (resp-headers nil))
-                     (dolist (l (rest lines))
-                       (let ((colon (position #\: l)))
-                         (when colon
-                           (push (cons (string-trim " " (subseq l 0 colon))
-                                       (string-trim " " (subseq l (1+ colon))))
-                                 resp-headers))))
-                     (setf resp-headers (nreverse resp-headers))
-                     (%process-response-headers resp-headers cookie-jar host)
-                     (if (%keep-alive-p resp-headers keep-alive)
-                         (%pool-put host port conn)
-                         (cl-pnet:close-connection conn))
-                     (when on-response
-                       (funcall on-response status resp-headers body-str)))))))))))))
+                      (lambda (data)
+                        (if (null data)
+                            (progn (funcall parser nil t)
+                                   (cl-pnet:close-connection conn))
+                            (funcall parser data nil))))))
 
-
-
-(defun %http1-request-raw (method url &key headers body on-response on-error timeout cookie-jar verify on-data proxy (keep-alive t))
+(defun %http1-request-raw (method url &key headers body on-response on-error
+                                      timeout cookie-jar verify on-data proxy
+                                      (keep-alive t) ca-certificates server-name)
   (multiple-value-bind (scheme host0 port0 path0) (%parse-url url)
     (let* ((px (or proxy (uiop:getenv "HTTP_PROXY") (uiop:getenv "http_proxy")))
            (use-px (and px (string= scheme "http")))
@@ -241,149 +341,128 @@
            (host (if use-px phost host0))
            (port (if use-px pport port0))
            (path (if use-px url path0)))
-      (declare (ignore scheme))
       (when (string= scheme "https")
         (return-from %http1-request-raw
-          (%http1-request-https method url :headers headers :body body :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :proxy proxy)))
+          (%http1-request-https method url
+                                :headers headers :body body
+                                :on-response on-response :on-error on-error
+                                :timeout timeout :cookie-jar cookie-jar
+                                :verify verify :proxy proxy :on-data on-data
+                                :ca-certificates ca-certificates
+                                :server-name server-name)))
       (let ((pooled (when keep-alive (%pool-get host port))))
         (if pooled
-            (%http1-do-request pooled host port method path headers body on-response on-error timeout cookie-jar verify on-data keep-alive)
+            (%http1-do-request pooled host port method path headers body
+                               on-response on-error timeout cookie-jar verify
+                               on-data keep-alive)
             (cl-pnet:tcp-connect host port
               :on-connect (lambda (conn)
-                            (%http1-do-request conn host port method path headers body on-response on-error timeout cookie-jar verify on-data keep-alive))
+                            (%http1-do-request conn host port method path headers body
+                                               on-response on-error timeout cookie-jar
+                                               verify on-data keep-alive))
               :on-error (lambda (e)
-                          (when on-error (funcall on-error e)))))))
-))
+                          (when on-error (funcall on-error e)))))))))
+
+(defun %retryable-method-p (method)
+  "Requests safe to resend after a failure: methods with no side effects."
+  (member (string-upcase method) '("GET" "HEAD" "OPTIONS" "TRACE")
+          :test #'string=))
+
 (defun http1-request (method url &key headers body on-response on-error
-                      (follow-redirects t) (max-redirects 5) timeout cookie-jar verify on-data proxy (keep-alive t) (retries 0))
+                                 (follow-redirects t) (max-redirects 5)
+                                 timeout cookie-jar verify on-data proxy
+                                 (keep-alive t) (retries 0) ca-certificates
+                                 server-name)
   "Async HTTP/1.1 request, following redirects when FOLLOW-REDIRECTS."
   (labels ((do-req (m u hdrs bd depth attempt)
              (%http1-request-raw m u
-               :headers hdrs :body bd :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy :keep-alive keep-alive
-               :on-response (lambda (status resp-headers body)
-                              (if (and follow-redirects
-                                       (member status '(301 302 303 307 308))
-                                       (plusp depth))
-                                  (let ((loc (cdr (assoc "location" resp-headers :test #'string-equal))))
-                                    (if loc
-                                        (do-req (if (= status 303) "GET" m)
-                                                (if (and (> (length loc) 0) (char= (aref loc 0) #\/))
-                                                    (multiple-value-bind (sc h p pa) (%parse-url u)
-                                                      (declare (ignore sc pa))
-                                                      (format nil "http://~A:~A~A" h p loc))
-                                                    loc)
-                                                (if (= status 303) nil hdrs)
-                                                (if (= status 303) nil bd)
-                                                (1- depth)
-                                                attempt)
-                                        (when on-response (funcall on-response status resp-headers body))))
-                                  (when on-response (funcall on-response status resp-headers body))))
-               :on-error (lambda (e)
-                           (if (< attempt retries)
-                               (cl-pnet:timer-start 1 0 (lambda ()
-                                 (do-req m u hdrs bd depth (1+ attempt))))
-                               (when on-error (funcall on-error e)))))))
+               :headers hdrs :body bd :timeout timeout :cookie-jar cookie-jar
+               :verify verify :on-data on-data :proxy proxy
+               :keep-alive keep-alive
+               :ca-certificates ca-certificates :server-name server-name
+               :on-response
+               (lambda (status resp-headers body)
+                 (if (and follow-redirects
+                          (member status '(301 302 303 307 308))
+                          (plusp depth))
+                     (let ((loc (cdr (assoc "location" resp-headers
+                                            :test #'string-equal))))
+                       (if loc
+                           (do-req (if (= status 303) "GET" m)
+                                   (%resolve-location u loc)
+                                   (if (= status 303) nil hdrs)
+                                   (if (= status 303) nil bd)
+                                   (1- depth)
+                                   attempt)
+                           (when on-response
+                             (funcall on-response status resp-headers body))))
+                     (when on-response
+                       (funcall on-response status resp-headers body))))
+               :on-error
+               (lambda (e)
+                 (if (and (< attempt retries) (%retryable-method-p m))
+                     (cl-pnet:timer-start 1 0 (lambda ()
+                                                (do-req m u hdrs bd depth (1+ attempt))))
+                     (when on-error (funcall on-error e)))))))
     (do-req method url headers body max-redirects 0)))
 
 (defun http1-request-on-client (client method host port path
                                 &key headers body on-response on-error on-data
                                      timeout cookie-jar verify keep-alive)
-  "Send METHOD PATH to HOST:PORT over the already-open TLS CLIENT whose ALPN
-negotiated http/1.1, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR
-and :CLOSE. The caller owns the connection's callbacks; redirects and pooling
-are its business."
+  "Send METHOD PATH over the already-open TLS CLIENT (ALPN http/1.1) and
+return a handler (EVENT ARGUMENT) for :DATA, :ERROR and :CLOSE. The caller
+owns redirects and pooling."
   (declare (ignore verify keep-alive))
-  (let* ((jar-cookies (when cookie-jar (gethash host cookie-jar)))
-         (cookie-header (when jar-cookies
-                          (cons "Cookie"
-                                (format nil "~{~A=~A~^; ~}"
-                                        (loop for (n v) in jar-cookies
-                                              collect (list n v))))))
+  (let* ((cookie-header (%request-cookie-header cookie-jar host))
          (all-headers (if cookie-header (append headers (list cookie-header)) headers))
          (req (map '(vector (unsigned-byte 8)) #'char-code
                    (%build-request method path all-headers host body)))
-         (buf (make-array 0 :element-type '(unsigned-byte 8)
-                            :adjustable t :fill-pointer 0))
          (delivered nil)
-         (headers-done nil)
-         (body-start 0)
-         (delivered-body 0)
-         (timer (when timeout
-                  (cl-pnet:timer-start
-                   timeout 0
-                   (lambda ()
-                     (unless delivered
-                       (setf delivered t)
-                       (ignore-errors (cl-pnet-tls-client:tls-client-close client))
-                       (when on-error
-                         (funcall on-error
-                                  (make-condition 'error
-                                                  :format-control "request timeout")))))))))
-    (labels ((deliver (status resp-headers body-str)
+         (timer nil)
+         (parser (make-http1-response-parser
+                  method
+                  :on-body (lambda (octets)
+                             (when on-data (funcall on-data octets)))
+                  :on-complete
+                  (lambda (status resp-headers body-str)
+                    (unless delivered
+                      (setf delivered t)
+                      (when timer (ignore-errors (cl-pnet:timer-stop timer)))
+                      (%process-response-headers resp-headers cookie-jar host)
+                      (when on-response
+                        (funcall on-response status resp-headers body-str))))
+                  :on-error
+                  (lambda (reason)
+                    (unless delivered
+                      (setf delivered t)
+                      (when timer (ignore-errors (cl-pnet:timer-stop timer)))
+                      (when on-error (funcall on-error reason)))))))
+    (setf timer
+          (when timeout
+            (cl-pnet:timer-start
+             timeout 0
+             (lambda ()
                (unless delivered
                  (setf delivered t)
-                 (when timer (ignore-errors (cl-pnet:timer-stop timer)))
-                 (%process-response-headers resp-headers cookie-jar host)
-                 (when on-response
-                   (funcall on-response status resp-headers body-str))))
-             (try-buffer ()
-               (let* ((str (map 'string #'code-char buf))
-                      (sep (search (format nil "~C~C~C~C"
-                                           #\Return #\Newline #\Return #\Newline)
-                                   str)))
-                 (when sep
-                   (let* ((header-block (subseq str 0 sep))
-                          (lines (%split #\Newline header-block))
-                          (cl (find "content-length" lines
-                                    :test (lambda (a b)
-                                            (search a b :test #'char-equal))))
-                          (content-length
-                            (when cl
-                              (let ((colon (position #\: cl)))
-                                (when colon
-                                  (parse-integer (string-trim " " (subseq cl (1+ colon)))
-                                                 :junk-allowed t))))))
-                     (when (and content-length
-                                (>= (- (length str) sep 4) content-length))
-                       (multiple-value-bind (status resp-headers ignored-body)
-                           (%parse-http1-response str)
-                         (declare (ignore ignored-body))
-                         (deliver status resp-headers
-                                  (subseq str (+ sep 4)
-                                          (+ sep 4 content-length)))))))))
-             (handler (event argument)
-               (case event
-                 (:data
-                  (when argument
-                    (loop for b across argument do (vector-push-extend b buf))
-                    (when on-data
-                      (let* ((str (map 'string #'code-char buf))
-                             (sep (search (format nil "~C~C~C~C"
-                                                  #\Return #\Newline #\Return #\Newline)
-                                          str)))
-                        (when sep
-                          (unless headers-done
-                            (setf headers-done t
-                                  body-start (+ sep 4)
-                                  delivered-body body-start))
-                          (when (> (length buf) delivered-body)
-                            (funcall on-data
-                                     (subseq buf delivered-body (length buf)))
-                            (setf delivered-body (length buf))))))
-                    (try-buffer)))
-                 (:error
-                  (setf delivered t)
-                  (when timer (ignore-errors (cl-pnet:timer-stop timer)))
-                  (when on-error (funcall on-error argument)))
-                 (:close
-                  (unless delivered
-                    (multiple-value-bind (status resp-headers body-str)
-                        (%parse-http1-response (map 'string #'code-char buf))
-                      (deliver status resp-headers body-str)))))))
-      (cl-pnet-tls-client:tls-client-send client req)
-      #'handler)))
+                 (ignore-errors (cl-pnet-tls-client:tls-client-close client))
+                 (when on-error
+                   (funcall on-error
+                            (make-condition 'error
+                                            :format-control "request timeout"))))))))
+    (cl-pnet-tls-client:tls-client-send client req)
+    (lambda (event argument)
+      (case event
+        (:data (funcall parser argument nil))
+        (:error
+         (unless delivered
+           (setf delivered t)
+           (when timer (ignore-errors (cl-pnet:timer-stop timer)))
+           (when on-error (funcall on-error argument))))
+        (:close (funcall parser nil t))))))
 
-(defun %http1-request-https (method url &key headers body on-response on-error timeout cookie-jar verify proxy)
+(defun %http1-request-https (method url &key headers body on-response on-error
+                                        timeout cookie-jar verify proxy on-data
+                                        ca-certificates server-name)
   "HTTPS/1.1 variant of %http1-request-raw: negotiate http/1.1 explicitly."
   (declare (ignore proxy))
   (multiple-value-bind (scheme host port path) (%parse-url url)
@@ -392,8 +471,12 @@ are its business."
       (cl-pnet-tls-client:make-tls-client
        host port
        :verify-mode (if verify :peer :none)
-       :ca-certificates (when verify (or (probe-file "/etc/ssl/certs/ca-certificates.crt")
-                                         (probe-file "/etc/pki/tls/certs/ca-bundle.crt")))
+       :ca-certificates
+       (when verify
+         (or ca-certificates
+             (probe-file "/etc/ssl/certs/ca-certificates.crt")
+             (probe-file "/etc/pki/tls/certs/ca-bundle.crt")))
+       :hostname (or server-name host)
        :alpn '("http/1.1")
        :on-open (lambda (c alpn)
                   (declare (ignore alpn))
@@ -402,7 +485,8 @@ are its business."
                          c method host port path
                          :headers headers :body body
                          :on-response on-response :on-error on-error
-                         :timeout timeout :cookie-jar cookie-jar :verify verify)))
+                         :on-data on-data :timeout timeout
+                         :cookie-jar cookie-jar :verify verify)))
        :on-data (lambda (c data)
                   (declare (ignore c))
                   (when handler (funcall handler :data data)))
