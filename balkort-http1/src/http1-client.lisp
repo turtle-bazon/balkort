@@ -268,7 +268,7 @@ chunked and close-delimited bodies are handled."
 (defun %request-cookie-header (cookie-jar host)
   (let ((jar-cookies (when cookie-jar (gethash host cookie-jar))))
     (when jar-cookies
-      (cons "Cookie" (format nil "~{~A=~A~^; ~}"
+      (cons "Cookie" (format nil "~:{~A=~A~^; ~}"
                              (loop for (n v) in jar-cookies
                                    collect (list n v)))))))
 
