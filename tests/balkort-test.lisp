@@ -83,7 +83,39 @@ the response is delivered (the :ON-OPEN lambda used to swallow :ON-DATA)."
       (is (eql 200 status))
       (is (string= "ok" body)))))
 
+(test http3-roundtrip
+  "HTTP/3 over QUIC reaches a pesekey H3 server and returns the body."
+  (let ((sock nil) (port nil))
+    (multiple-value-setq (sock port)
+      (pesekey:start-quic-server
+       :address "127.0.0.1" :port 0
+       :cert-path (cert "server-cert.pem")
+       :key-path (cert "server-key.pem")
+       :app (lambda (env)
+              (declare (ignore env))
+              '(200 (:content-type "text/plain") ("ok")))))
+    (let ((loop-thread (bt:make-thread (lambda () (cl-pnet:event-loop-run))
+                                       :name "balkort-h3-loop")))
+      (unwind-protect
+           (let ((status nil) (body nil) (error nil)
+                 (url (format nil "https://127.0.0.1:~A/" port)))
+             (balkort.http3:http3-request
+              "GET" url
+              :verify nil :timeout 5
+              :on-response (lambda (s h b &optional tr)
+                             (declare (ignore h tr))
+                             (setf status s body b))
+              :on-error (lambda (e) (setf error e)))
+             (is (wait-until (lambda () (or status error)) 8))
+             (is (null error))
+             (is (eql 200 status))
+             (is (string= "ok" body)))
+        (ignore-errors (cl-quic:quic-server-stop sock))
+        (ignore-errors (cl-pnet:event-loop-stop))
+        (ignore-errors (bt:join-thread loop-thread))))))
+
 (defun run-tests ()
+
   (let ((result (run 'balkort-suite)))
     (explain! result)
     (if (results-status result) 0 1)))

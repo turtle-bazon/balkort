@@ -1,0 +1,89 @@
+(in-package #:balkort.http3)
+
+;;; HTTP/3 over QUIC for balkort. The QUIC transport is balkort-quic; the
+;;; request/response framing is cl-quic's H3 client. One connection serves one
+;;; request here, which keeps the response callback unambiguous.
+
+(defun %parse-url (url)
+  (let* ((scheme "http")
+         (rest url))
+    (when (search "://" url)
+      (setf scheme (subseq url 0 (search "://" url))
+            rest (subseq url (+ (search "://" url) 3))))
+    (let* ((slash (position #\/ rest))
+           (hostport (if slash (subseq rest 0 slash) rest))
+           (path (if slash (subseq rest slash) "/"))
+           (colon (position #\: hostport))
+           (host (if colon (subseq hostport 0 colon) hostport))
+           (port (if colon (parse-integer (subseq hostport (1+ colon)))
+                     (if (string= scheme "https") 443 80))))
+      (values scheme host port (if (string= path "") "/" path)))))
+
+(defun %headers (headers)
+  "Normalise (name . value) and (name value) to (name . value) pairs: QPACK
+reads the value from the CDR, so a two-element list would hand it a list."
+  (mapcar (lambda (h)
+            (if (consp (cdr h))
+                (cons (car h) (second h))
+                h))
+          headers))
+
+(defun http3-request (method url &key headers body on-response on-error
+                                 (timeout 5) (verify nil))
+  "Send an HTTP/3 request asynchronously.
+
+ON-RESPONSE is called as (STATUS HEADERS BODY-STRING TRAILERS); ON-ERROR with
+a reason. Returns T when the request was started, NIL when the connection
+could not be made. The QUIC handshake is polled on a short repeating timer, so
+the event loop must be running."
+  (multiple-value-bind (scheme host port path) (%parse-url url)
+    (declare (ignore scheme))
+    (let ((connection (handler-case
+                          (balkort.quic:connect host port
+                                                :alpn '("h3")
+                                                :server-name host
+                                                :verify verify)
+                        (error () nil))))
+      (if (null connection)
+          (progn (when on-error (funcall on-error :connect-failed)) nil)
+          (let ((finished nil)
+                (poll-timer nil)
+                (timeout-timer nil))
+            (labels ((stop-timers ()
+                       (when poll-timer
+                         (ignore-errors (cl-pnet:timer-stop poll-timer)))
+                       (when timeout-timer
+                         (ignore-errors (cl-pnet:timer-stop timeout-timer))))
+                     (finish (callback &rest arguments)
+                       (unless finished
+                         (setf finished t)
+                         (stop-timers)
+                         (balkort.quic:close-connection connection)
+                         (when callback (apply callback arguments))))
+                     (send ()
+                       (unless finished
+                         (stop-timers)
+                         (let ((stream-id
+                                 (cl-quic:h3-client-request
+                                  connection method path
+                                  :headers (%headers headers)
+                                  :body body
+                                  :callback
+                                  (lambda (sid status response-headers response-body)
+                                    (declare (ignore sid))
+                                    (finish on-response status response-headers
+                                            (map 'string #'code-char response-body)
+                                            nil)))))
+                           (unless stream-id
+                             (finish on-error :stream-limit)))))
+                     (poll ()
+                       (cond (finished nil)
+                             ((balkort.quic:ready-p connection) (send))
+                             (t nil))))
+              (setf poll-timer (cl-pnet:timer-start 0.01 0.01 #'poll))
+              (when (and timeout (plusp timeout))
+                (setf timeout-timer
+                      (cl-pnet:timer-start
+                       timeout 0
+                       (lambda () (finish on-error :timeout)))))
+              t))))))
