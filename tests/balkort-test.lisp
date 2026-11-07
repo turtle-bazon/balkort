@@ -83,8 +83,26 @@ the response is delivered (the :ON-OPEN lambda used to swallow :ON-DATA)."
       (is (eql 200 status))
       (is (string= "ok" body)))))
 
+(test http2-via-facade
+  "The unified entry point dispatches to HTTP/2 when asked with :VERSION :2."
+  (with-server-and-loop (server :alpn '("h2"))
+    (let ((status nil) (body nil) (error nil)
+          (url (format nil "https://127.0.0.1:~A/" port)))
+      (balkort:http-get url
+                        :version :2 :verify nil :timeout 3
+                        :follow-redirects nil
+                        :on-response (lambda (s h b &optional tr)
+                                       (declare (ignore h tr))
+                                       (setf status s body b))
+                        :on-error (lambda (e) (setf error e)))
+      (is (wait-until (lambda () (or status error))))
+      (is (null error))
+      (is (eql 200 status))
+      (is (string= "ok" body)))))
+
 (test http3-roundtrip
-  "HTTP/3 over QUIC reaches a pesekey H3 server and returns the body."
+  "HTTP/3 over QUIC reaches a pesekey H3 server and returns the body. The
+unified entry point is used, so this also checks the :VERSION :3 dispatch."
   (let ((sock nil) (port nil))
     (multiple-value-setq (sock port)
       (pesekey:start-quic-server
@@ -99,9 +117,9 @@ the response is delivered (the :ON-OPEN lambda used to swallow :ON-DATA)."
       (unwind-protect
            (let ((status nil) (body nil) (error nil)
                  (url (format nil "https://127.0.0.1:~A/" port)))
-             (balkort.http3:http3-request
-              "GET" url
-              :verify nil :timeout 5
+             (balkort:http-get
+              url
+              :version :3 :verify nil :timeout 5
               :on-response (lambda (s h b &optional tr)
                              (declare (ignore h tr))
                              (setf status s body b))
