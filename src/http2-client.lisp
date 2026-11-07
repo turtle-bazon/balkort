@@ -327,7 +327,7 @@
                               (funcall sender c (map '(vector (unsigned-byte 8)) #'char-code (concatenate 'string "PRI * HTTP/2.0" (string #\Return) (string #\Newline) (string #\Return) (string #\Newline) "SM" (string #\Return) (string #\Newline) (string #\Return) (string #\Newline))))
                               (let ((sf (cl-http2.http2:encode-settings (cl-http2.h2stream:http2-connection-local-settings (h2-conn-conn-state conn)))))
                                 (funcall sender c (cl-http2.http2:encode-frame (cl-http2.http2:make-frame cl-http2.http2:+frame-settings+ 0 sf))))
-                              (%send-request conn stream))
+                              (%send-request conn stream)))
                  :on-data (lambda (c data)
                             (%conn-read-data conn data)
                             nil)
@@ -346,7 +346,7 @@
                  :on-close (lambda (c r)
                              (declare (ignore c r))
                              (setf (h2-conn-closed conn) t)
-                             (when (h2-stream-timer stream) (cl-pnet:timer-stop (h2-stream-timer stream))))))
+                             (when (h2-stream-timer stream) (cl-pnet:timer-stop (h2-stream-timer stream)))))
                (cl-pnet:tcp-connect host port
                  :on-connect (lambda (c)
                                (setf (h2-conn-tcp-conn conn) c)
