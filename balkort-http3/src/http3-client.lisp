@@ -29,7 +29,8 @@ reads the value from the CDR, so a two-element list would hand it a list."
           headers))
 
 (defun http3-request (method url &key headers body on-response on-error
-                                 (timeout 5) (verify nil))
+                                 (timeout 5) (verify nil) server-name
+                                 ca-certificates connect-address)
   "Send an HTTP/3 request asynchronously.
 
 ON-RESPONSE is called as (STATUS HEADERS BODY-STRING TRAILERS); ON-ERROR with
@@ -38,11 +39,26 @@ could not be made. The QUIC handshake is polled on a short repeating timer, so
 the event loop must be running."
   (multiple-value-bind (scheme host port path) (%parse-url url)
     (declare (ignore scheme))
+    (when (and (null connect-address)
+               (not (balkort.resolve:numeric-address-p host)))
+      (return-from http3-request
+        (balkort.resolve:resolve-host
+         host
+         (lambda (address)
+           (http3-request method url
+                          :headers headers :body body
+                          :on-response on-response :on-error on-error
+                          :timeout timeout :verify verify
+                          :server-name server-name
+                          :ca-certificates ca-certificates
+                          :connect-address address))
+         (lambda (e) (when on-error (funcall on-error e))))))
     (let ((connection (handler-case
-                          (balkort.quic:connect host port
+                          (balkort.quic:connect (or connect-address host) port
                                                 :alpn '("h3")
-                                                :server-name host
-                                                :verify verify)
+                                                :server-name (or server-name host)
+                                                :verify verify
+                                                :ca-certificates ca-certificates)
                         (error () nil))))
       (if (null connection)
           (progn (when on-error (funcall on-error :connect-failed)) nil)

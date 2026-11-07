@@ -505,9 +505,28 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                                    timeout cookie-jar verify on-data proxy
                                    (keep-alive t) (tls nil)
                                    (follow-redirects t) (max-redirects 5)
-                                   (retries 0) ca-certificates server-name)
+                                   (retries 0) ca-certificates server-name
+                                   connect-address)
   (declare (ignore keep-alive))
   (multiple-value-bind (scheme host port path) (%parse-url url)
+    (when (and (null connect-address)
+               (not (balkort.resolve:numeric-address-p host)))
+      (return-from http2-request
+        (balkort.resolve:resolve-host
+         host
+         (lambda (address)
+           (http2-request method url
+                          :headers headers :body body
+                          :on-response on-response :on-error on-error
+                          :timeout timeout :cookie-jar cookie-jar
+                          :verify verify :on-data on-data :proxy proxy
+                          :keep-alive keep-alive :tls tls
+                          :follow-redirects follow-redirects
+                          :max-redirects max-redirects :retries retries
+                          :ca-certificates ca-certificates
+                          :server-name server-name
+                          :connect-address address))
+         (lambda (e) (when on-error (funcall on-error e))))))
     (let* ((use-tls (or tls (string= scheme "https")))
            (conn (or (%h2-pool-get host port)
                      (make-h2-conn
@@ -598,7 +617,7 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
            (%send-request conn stream))
           (use-tls
            (cl-pnet-tls-client:make-tls-client
-            host port
+            (or connect-address host) port
             :verify-mode (if verify :peer :none)
             :ca-certificates
             (when verify
@@ -628,7 +647,7 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                                  :format-control "connection closed"))))))
           (t
            (cl-pnet:tcp-connect
-            host port
+            (or connect-address host) port
             :on-connect (lambda (c)
                           (setf (h2-conn-tcp-conn conn) c)
                           (%h2-send-preface conn)

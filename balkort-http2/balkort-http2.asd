@@ -4,7 +4,7 @@ async HTTP/2 client over CL-PNET. The primitives are shared with the pesekey
 server; the client is the balkort request path."
   :version "0.0.1.0"
   :license "GPL-3.0"
-  :depends-on ("flexi-streams" "cl-pnet" "cl-pnet-tls")
+  :depends-on ("flexi-streams" "cl-pnet" "cl-pnet-tls" "balkort-resolve")
   :serial t
   :components ((:module "src"
                 :serial t

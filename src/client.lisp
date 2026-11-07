@@ -108,7 +108,7 @@
 (defun %dispatch (version method url &key headers body on-response on-error
                                    timeout cookie-jar verify on-data proxy
                                    keep-alive follow-redirects max-redirects
-                                   retries)
+                                   retries ca-certificates server-name)
   (ecase version
     (:1.1
      (balkort.http1:http1-request method url
@@ -119,7 +119,9 @@
                                   :keep-alive keep-alive
                                   :follow-redirects follow-redirects
                                   :max-redirects max-redirects
-                                  :retries retries))
+                                  :retries retries
+                                  :ca-certificates ca-certificates
+                                  :server-name server-name))
     (:2
      (balkort.http2:http2-request method url
                                   :headers headers :body body
@@ -129,22 +131,44 @@
                                   :keep-alive keep-alive
                                   :follow-redirects follow-redirects
                                   :max-redirects max-redirects
-                                  :retries retries))
+                                  :retries retries
+                                  :ca-certificates ca-certificates
+                                  :server-name server-name))
     (:3
      (balkort.http3:http3-request method url
                                   :headers headers :body body
                                   :on-response on-response :on-error on-error
-                                  :timeout timeout :verify verify))))
+                                  :timeout timeout :verify verify
+                                  :ca-certificates ca-certificates
+                                  :server-name server-name))))
 
 (defun %auto-https (method url &key headers body on-response on-error timeout
                                 cookie-jar verify on-data proxy keep-alive
-                                follow-redirects max-redirects retries)
+                                follow-redirects max-redirects retries
+                                ca-certificates server-name connect-address)
   "Negotiate the protocol, then run the request on the result.
 
 An Alt-Svc h3 alternative is tried first when fresh; if the QUIC connection
 cannot be made at all, drop the alternative and fall back to ALPN."
   (multiple-value-bind (scheme host port path) (%url-parts url)
     (declare (ignore scheme))
+    (when (and (null connect-address)
+               (not (balkort.resolve:numeric-address-p host)))
+      (return-from %auto-https
+        (balkort.resolve:resolve-host
+         host
+         (lambda (address)
+           (%auto-https method url
+                        :headers headers :body body
+                        :on-response on-response :on-error on-error
+                        :timeout timeout :cookie-jar cookie-jar :verify verify
+                        :on-data on-data :proxy proxy :keep-alive keep-alive
+                        :follow-redirects follow-redirects
+                        :max-redirects max-redirects :retries retries
+                        :ca-certificates ca-certificates
+                        :server-name server-name
+                        :connect-address address))
+         (lambda (e) (when on-error (funcall on-error e))))))
     (let* ((origin (%origin-key host port))
            (alt (%alt-svc-fresh origin)))
       (labels ((note-response (status resp-headers resp-body)
@@ -173,7 +197,9 @@ cannot be made at all, drop the alternative and fall back to ALPN."
                                        :proxy proxy :keep-alive keep-alive
                                        :follow-redirects follow-redirects
                                        :max-redirects (1- max-redirects)
-                                       :retries retries :version :auto))
+                                       :retries retries :version :auto
+                                       :ca-certificates ca-certificates
+                                       :server-name server-name))
                        (note-response status resp-headers resp-body))))
                (alpn-path ()
                  (let ((cached (gethash origin *negotiated-version*)))
@@ -191,7 +217,9 @@ cannot be made at all, drop the alternative and fall back to ALPN."
                                   :keep-alive keep-alive
                                   :follow-redirects follow-redirects
                                   :max-redirects max-redirects
-                                  :retries retries)
+                                  :retries retries
+                                  :ca-certificates ca-certificates
+                                  :server-name server-name)
                        (let ((handler nil))
                          (cl-pnet-tls-client:make-tls-client
                           host port
@@ -240,6 +268,8 @@ cannot be made at all, drop the alternative and fall back to ALPN."
               (balkort.http3:http3-request
                method (%alt-url path alt)
                :headers headers :body body :timeout timeout :verify verify
+               :ca-certificates ca-certificates
+               :server-name (or server-name host)
                :on-response
                (lambda (status resp-headers resp-body &optional trailers)
                  (declare (ignore trailers))
@@ -263,7 +293,7 @@ cannot be made at all, drop the alternative and fall back to ALPN."
                                    timeout cookie-jar verify on-data proxy
                                    (keep-alive t) (follow-redirects t)
                                    (max-redirects 5) (retries 0)
-                                   (version :auto))
+                                   (version :auto) ca-certificates server-name)
   "Unified async HTTP request.
 
 VERSION is :AUTO (default), :1.1, :2 or :3. :AUTO offers \"h2\" and
@@ -283,21 +313,27 @@ this client; only the connection-level keywords (:TIMEOUT, :VERIFY) apply."
                          :timeout timeout :cookie-jar cookie-jar :verify verify
                          :on-data on-data :proxy proxy :keep-alive keep-alive
                          :follow-redirects follow-redirects
-                         :max-redirects max-redirects :retries retries)
+                         :max-redirects max-redirects :retries retries
+                         :ca-certificates ca-certificates
+                         :server-name server-name)
             (%dispatch :1.1 method url
                        :headers headers :body body
                        :on-response on-response :on-error on-error
                        :timeout timeout :cookie-jar cookie-jar :verify verify
                        :on-data on-data :proxy proxy :keep-alive keep-alive
                        :follow-redirects follow-redirects
-                       :max-redirects max-redirects :retries retries)))
+                       :max-redirects max-redirects :retries retries
+                       :ca-certificates ca-certificates
+                       :server-name server-name)))
       (%dispatch version method url
                  :headers headers :body body
                  :on-response on-response :on-error on-error
                  :timeout timeout :cookie-jar cookie-jar :verify verify
                  :on-data on-data :proxy proxy :keep-alive keep-alive
                  :follow-redirects follow-redirects
-                 :max-redirects max-redirects :retries retries)))
+                 :max-redirects max-redirects :retries retries
+                 :ca-certificates ca-certificates
+                 :server-name server-name)))
 
 (defun http-request-async (method url &rest args)
   "Alias for HTTP-REQUEST. Every balkort request is asynchronous: the call
@@ -306,48 +342,48 @@ starts the exchange and returns; the callback delivers the response."
 
 (defun http-get (url &key headers on-response on-error timeout cookie-jar verify
                          on-data proxy (keep-alive t) (follow-redirects t)
-                         (max-redirects 5) (version :auto))
+                         (max-redirects 5) (version :auto) ca-certificates server-name)
   (http-request "GET" url :headers headers :on-response on-response
                 :on-error on-error :timeout timeout :cookie-jar cookie-jar
                 :verify verify :on-data on-data :proxy proxy
                 :keep-alive keep-alive :follow-redirects follow-redirects
-                :max-redirects max-redirects :version version))
+                :max-redirects max-redirects :version version :ca-certificates ca-certificates :server-name server-name))
 
 (defun http-post (url &key headers body on-response on-error timeout cookie-jar
                           verify on-data proxy (keep-alive t) (follow-redirects t)
-                          (max-redirects 5) (version :auto))
+                          (max-redirects 5) (version :auto) ca-certificates server-name)
   (http-request "POST" url :headers headers :body body
                 :on-response on-response :on-error on-error
                 :timeout timeout :cookie-jar cookie-jar :verify verify
                 :on-data on-data :proxy proxy :keep-alive keep-alive
                 :follow-redirects follow-redirects
-                :max-redirects max-redirects :version version))
+                :max-redirects max-redirects :version version :ca-certificates ca-certificates :server-name server-name))
 
 (defun http-head (url &key headers on-response on-error timeout cookie-jar verify
                           on-data proxy (keep-alive t) (follow-redirects t)
-                          (max-redirects 5) (version :auto))
+                          (max-redirects 5) (version :auto) ca-certificates server-name)
   (http-request "HEAD" url :headers headers :on-response on-response
                 :on-error on-error :timeout timeout :cookie-jar cookie-jar
                 :verify verify :on-data on-data :proxy proxy
                 :keep-alive keep-alive :follow-redirects follow-redirects
-                :max-redirects max-redirects :version version))
+                :max-redirects max-redirects :version version :ca-certificates ca-certificates :server-name server-name))
 
 (defun http-put (url &key headers body on-response on-error timeout cookie-jar
                          verify on-data proxy (keep-alive t) (follow-redirects t)
-                         (max-redirects 5) (version :auto))
+                         (max-redirects 5) (version :auto) ca-certificates server-name)
   (http-request "PUT" url :headers headers :body body
                 :on-response on-response :on-error on-error
                 :timeout timeout :cookie-jar cookie-jar :verify verify
                 :on-data on-data :proxy proxy :keep-alive keep-alive
                 :follow-redirects follow-redirects
-                :max-redirects max-redirects :version version))
+                :max-redirects max-redirects :version version :ca-certificates ca-certificates :server-name server-name))
 
 (defun http-delete (url &key headers body on-response on-error timeout cookie-jar
                             verify on-data proxy (keep-alive t) (follow-redirects t)
-                            (max-redirects 5) (version :auto))
+                            (max-redirects 5) (version :auto) ca-certificates server-name)
   (http-request "DELETE" url :headers headers :body body
                 :on-response on-response :on-error on-error
                 :timeout timeout :cookie-jar cookie-jar :verify verify
                 :on-data on-data :proxy proxy :keep-alive keep-alive
                 :follow-redirects follow-redirects
-                :max-redirects max-redirects :version version))
+                :max-redirects max-redirects :version version :ca-certificates ca-certificates :server-name server-name))

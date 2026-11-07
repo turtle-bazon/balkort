@@ -3,18 +3,25 @@
 ;;; A thin QUIC client transport over cl-quic. The HTTP/3 layer and anything
 ;;; else that wants a QUIC connection can share this.
 
-(defun connect (address port &key (alpn '("h3")) server-name (verify nil))
+(defun connect (address port &key (alpn '("h3")) server-name (verify nil)
+                               ca-certificates)
   "Open a QUIC connection to ADDRESS:PORT and return the cl-quic connection.
 
 The handshake runs on the event loop; use READY-P (or a timer) before sending.
-VERIFY NIL sets CL-QUIC:*QUIC-CLIENT-ALLOW-UNTRUSTED*, which is process-wide
-because cl-quic reads it during the asynchronous handshake; a deployment with
-mixed trust settings would need a per-connection flag there."
-  (unless verify
-    (setf cl-quic:*quic-client-allow-untrusted* t))
-  (cl-quic:quic-client-connect address port
-                               :alpn alpn
-                               :server-name (or server-name address)))
+Trust is per connection: cl-quic consults the connection's own policy during
+the asynchronous handshake, so an unverified test connection no longer leaks
+into a verified one. CA-CERTIFICATES is a PEM file or a list of them."
+  (let ((connection (cl-quic:quic-client-connect
+                     address port
+                     :alpn alpn
+                     :server-name (or server-name address))))
+    (setf (cl-quic:quic-connection-allow-untrusted connection) (not verify))
+    (when ca-certificates
+      (setf (cl-quic:quic-connection-trust-store connection)
+            (if (listp ca-certificates)
+                ca-certificates
+                (list ca-certificates))))
+    connection))
 
 (defun ready-p (connection)
   "True once the QUIC handshake has reached 1-RTT."

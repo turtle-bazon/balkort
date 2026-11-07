@@ -571,3 +571,50 @@ final response."
   (is (not (balkort.http1::%retryable-method-p "POST")))
   (is (not (balkort.http1::%retryable-method-p "PUT")))
   (is (not (balkort.http1::%retryable-method-p "DELETE"))))
+
+;;; ---- resolution and QUIC trust ----
+
+(test resolves-hostnames
+  "A hostname is resolved off the loop and the request reaches the server."
+  (with-raw-loop
+    (let* ((response (bytes (http1-response
+                             "200 OK"
+                             (list (cons "Content-Length" "2")
+                                   (cons "Connection" "close"))
+                             "ok")))
+           (port (raw-h1-server (raw-h1-responder response)))
+           (status nil) (body nil) (error nil))
+      (balkort:http-get (format nil "http://localhost:~A/" port)
+                        :version :1.1 :keep-alive nil :timeout 5
+                        :on-response (lambda (s h b &optional tr)
+                                       (declare (ignore h tr))
+                                       (setf status s body b))
+                        :on-error (lambda (e) (setf error e)))
+      (is (wait-until (lambda () (or status error)) 6))
+      (is (null error))
+      (is (eql 200 status))
+      (is (equal "ok" body)))))
+
+(test quic-trust-is-per-connection
+  "A :VERIFY NIL QUIC connection must not disable verification for a later
+one; trust is a property of the connection."
+  (with-raw-loop
+    (let ((a nil) (b nil))
+      (unwind-protect
+           (progn
+             (setf a (balkort.quic:connect "127.0.0.1" 1 :verify nil))
+             (is (eq t (cl-quic:quic-connection-allow-untrusted a)))
+             (is (null cl-quic:*quic-client-allow-untrusted*))
+             (setf b (balkort.quic:connect
+                      "127.0.0.1" 1 :verify t
+                      :ca-certificates (cert "server-cert.pem")))
+             (is (eq nil (cl-quic:quic-connection-allow-untrusted b)))
+             (is (not (eq :inherit
+                          (cl-quic:quic-connection-trust-store b)))))
+        (ignore-errors (balkort.quic:close-connection a))
+        (ignore-errors (balkort.quic:close-connection b))))))
+
+(test h2-retry-policy
+  "HTTP/2 uses the same idempotence rule as HTTP/1.1."
+  (is (balkort.http2::%retryable-method-p "GET"))
+  (is (not (balkort.http2::%retryable-method-p "POST"))))
