@@ -251,6 +251,100 @@
                                 (balkort.h2:make-frame balkort.h2:+frame-data+ stream-id body-bytes
                                                          balkort.h2:+flag-end-stream+)))))))
 
+(defun %h2-send-preface (conn)
+  "Send the client connection preface and our SETTINGS on CONN's TLS client."
+  (let ((client (h2-conn-tcp-conn conn)))
+    (flet ((send (bytes)
+             (cl-pnet-tls-client:tls-client-send client bytes)))
+      (send (map '(vector (unsigned-byte 8)) #'char-code
+                 (concatenate 'string
+                              "PRI * HTTP/2.0" (string #\Return) (string #\Newline)
+                              (string #\Return) (string #\Newline) "SM"
+                              (string #\Return) (string #\Newline)
+                              (string #\Return) (string #\Newline))))
+      (send (balkort.h2:encode-frame
+             (balkort.h2:make-frame
+              balkort.h2:+frame-settings+ 0
+              (balkort.h2:encode-settings
+               (balkort.h2stream:http2-connection-local-settings
+                (h2-conn-conn-state conn)))))))))
+
+(defun http2-request-on-client (client method host port path
+                                &key headers body on-response on-error on-data
+                                     timeout cookie-jar verify
+                                     (follow-redirects nil) (max-redirects 0)
+                                     (retries 0))
+  "Send METHOD PATH to HOST:PORT over the already-open TLS CLIENT whose ALPN
+negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
+:CLOSE. The connection is fresh; the caller owns redirects and pooling."
+  (declare (ignore verify retries))
+  (let* ((conn (make-h2-conn :host host :port port :use-tls t
+                             :tcp-conn client
+                             :conn-state (balkort.h2stream:make-http2-connection)))
+         (cookie-str (when cookie-jar
+                       (let ((jc (gethash host cookie-jar)))
+                         (when jc
+                           (format nil "~{~A=~A~^; ~}"
+                                   (mapcar (lambda (c) (list (first c) (second c)))
+                                           jc))))))
+         (stream (make-h2-stream
+                  :stream-id 1
+                  :status (list nil)
+                  :response-headers nil
+                  :response-body (make-array 0 :element-type '(unsigned-byte 8)
+                                               :adjustable t :fill-pointer 0)
+                  :delivered (list nil)
+                  :on-response on-response
+                  :on-data on-data
+                  :on-error on-error
+                  :method method
+                  :path path
+                  :host host
+                  :use-tls t
+                  :cookie-str cookie-str
+                  :body body
+                  :conn conn
+                  :follow-redirects follow-redirects
+                  :max-redirects max-redirects
+                  :retries retries
+                  :headers headers
+                  :timeout timeout
+                  :verify t)))
+    (setf (gethash 1 (h2-conn-streams conn)) stream)
+    (when timeout
+      (setf (h2-stream-timer stream)
+            (cl-pnet:timer-start
+             timeout 0
+             (lambda ()
+               (unless (car (h2-stream-delivered stream))
+                 (setf (car (h2-stream-delivered stream)) t)
+                 (setf (h2-conn-closed conn) t)
+                 (remhash 1 (h2-conn-streams conn))
+                 (ignore-errors (cl-pnet-tls-client:tls-client-close client))
+                 (when on-error
+                   (funcall on-error
+                            (make-condition 'error
+                                            :format-control "request timeout"))))))))
+    (%h2-send-preface conn)
+    (%send-request conn stream)
+    (lambda (event argument)
+      (case event
+        (:data (%conn-read-data conn argument))
+        (:error
+         (setf (h2-conn-closed conn) t)
+         (maphash (lambda (sid s)
+                    (declare (ignore sid))
+                    (unless (car (h2-stream-delivered s))
+                      (setf (car (h2-stream-delivered s)) t)
+                      (let ((oe (h2-stream-on-error s)))
+                        (when oe (funcall oe argument)))))
+                  (h2-conn-streams conn))
+         (clrhash (h2-conn-streams conn)))
+        (:close
+         (setf (h2-conn-closed conn) t)
+         (when (h2-stream-timer stream)
+           (cl-pnet:timer-stop (h2-stream-timer stream))))))))
+
 (defun http2-request (method url &key headers body on-response on-error timeout cookie-jar verify on-data proxy (keep-alive t) (tls nil) (follow-redirects t) (max-redirects 5) (retries 0))
   (declare (ignore keep-alive))
   (multiple-value-bind (scheme host port path) (%parse-url url)
@@ -323,11 +417,8 @@
                  :on-open (lambda (c alpn)
                             (declare (ignore alpn))
                             (setf (h2-conn-tcp-conn conn) c)
-                            (let ((sender (lambda (target data) (cl-pnet-tls-client:tls-client-send c data))))
-                              (funcall sender c (map '(vector (unsigned-byte 8)) #'char-code (concatenate 'string "PRI * HTTP/2.0" (string #\Return) (string #\Newline) (string #\Return) (string #\Newline) "SM" (string #\Return) (string #\Newline) (string #\Return) (string #\Newline))))
-                              (let ((sf (balkort.h2:encode-settings (balkort.h2stream:http2-connection-local-settings (h2-conn-conn-state conn)))))
-                                (funcall sender c (balkort.h2:encode-frame (balkort.h2:make-frame balkort.h2:+frame-settings+ 0 sf))))
-                              (%send-request conn stream)))
+                            (%h2-send-preface conn)
+                            (%send-request conn stream))
                  :on-data (lambda (c data)
                             (%conn-read-data conn data)
                             nil)

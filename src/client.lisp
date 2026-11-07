@@ -1,27 +1,114 @@
 (in-package #:balkort)
 
-;;; The unified entry points take a :VERSION argument. There is no ALPN
-;;; negotiation here: an HTTP/2-only client and an HTTP/3 client speak
-;;; different transports, and quietly falling back would mean sending the
-;;; request twice. The caller states which protocol the server speaks:
+;;; Protocol selection
 ;;;
-;;;   :1.1  HTTP/1.1 over TCP or TLS (the default)
-;;;   :2    HTTP/2 over TLS, or h2c (prior knowledge) for http:// URLs
-;;;   :3    HTTP/3 over QUIC
+;;; :AUTO (the default) behaves the way a browser does over TLS:
 ;;;
-;;; The per-protocol entry points (BALKORT.HTTP1:HTTP1-REQUEST,
-;;; BALKORT.HTTP2:HTTP2-REQUEST, BALKORT.HTTP3:HTTP3-REQUEST) remain available
-;;; when a caller wants the protocol-specific keywords.
+;;;   * offer "h2" and "http/1.1" through ALPN and speak whichever the server
+;;;     selected, remembering the answer per origin;
+;;;   * learn an HTTP/3 alternative from an Alt-Svc response header and, on a
+;;;     later request to that origin, try QUIC first;
+;;;   * over cleartext use HTTP/1.1 - browsers do not negotiate h2c.
+;;;
+;;; There is no silent retry after a request has been sent: a fallback could
+;;; duplicate a request the server already acted on. The only fallback is from
+;;; a QUIC connection that could not be established at all (:connect-failed).
 
-(defun http-request (method url &key headers body on-response on-error
+(defparameter *negotiated-version* (make-hash-table :test 'equal)
+  "Origin (\"host:port\") -> :2 or :1.1, learned through TLS ALPN in :AUTO.")
+
+(defparameter *alt-svc* (make-hash-table :test 'equal)
+  "Origin (\"host:port\") -> (ALT-HOST ALT-PORT EXPIRY) from Alt-Svc.")
+
+(defun %origin-key (host port)
+  (format nil "~A:~A" host port))
+
+(defun %url-parts (url)
+  "Return (values SCHEME HOST PORT PATH), PATH including any query string."
+  (let ((scheme "http")
+        (rest url))
+    (when (search "://" url)
+      (setf scheme (string-downcase (subseq url 0 (search "://" url)))
+            rest (subseq url (+ (search "://" url) 3))))
+    (let* ((slash (position #\/ rest))
+           (hostport (if slash (subseq rest 0 slash) rest))
+           (path (if slash (subseq rest slash) "/"))
+           (colon (position #\: hostport))
+           (host (if colon (subseq hostport 0 colon) hostport))
+           (port (if colon
+                     (parse-integer (subseq hostport (1+ colon)))
+                     (if (string= scheme "https") 443 80))))
+      (values scheme host port (if (string= path "") "/" path)))))
+
+(defun %absolute-url (base location)
+  (multiple-value-bind (scheme host port path) (%url-parts base)
+    (declare (ignore path))
+    (format nil "~A://~A:~A~A" scheme host port location)))
+
+(defun %trim-space (string)
+  (string-trim '(#\Space #\Tab) string))
+
+(defun %split-commas (string)
+  (let ((parts nil) (start 0))
+    (loop for i from 0 below (length string)
+          when (char= (char string i) #\,)
+            do (push (subseq string start i) parts)
+               (setf start (1+ i)))
+    (push (subseq string start) parts)
+    (nreverse parts)))
+
+(defun %note-alt-svc (origin origin-host headers)
+  "Remember (or forget) the HTTP/3 alternative HEADERS advertise for ORIGIN."
+  (let ((value (cdr (assoc "alt-svc" headers :test #'string-equal))))
+    (when value
+      (if (search "clear" value :test #'char-equal)
+          (remhash origin *alt-svc*)
+          (dolist (alternative (%split-commas value))
+            (let* ((alt (%trim-space alternative))
+                   (semi (position #\; alt))
+                   (pair (%trim-space (if semi (subseq alt 0 semi) alt))))
+              ;; "h3=..." but not "h3-29=...": the version is the whole token.
+              (when (and (> (length pair) 3)
+                         (string-equal (subseq pair 0 2) "h3")
+                         (char= (char pair 2) #\=))
+                (let* ((quoted (subseq pair 3))
+                       (q1 (position #\" quoted))
+                       (q2 (and q1 (position #\" quoted :start (1+ q1))))
+                       (authority (and q1 q2 (subseq quoted (1+ q1) q2)))
+                       (ma-pos (search "ma=" alt :test #'char-equal))
+                       (ma (if ma-pos
+                               (or (parse-integer alt :start (+ ma-pos 3)
+                                                  :junk-allowed t)
+                                   86400)
+                               86400)))
+                  (when authority
+                    (multiple-value-bind (alt-host alt-port)
+                        (if (and (plusp (length authority))
+                                 (char= (aref authority 0) #\:))
+                            (values origin-host
+                                    (parse-integer authority :start 1))
+                            (let ((colon (position #\: authority :from-end t)))
+                              (if colon
+                                  (values (subseq authority 0 colon)
+                                          (parse-integer authority
+                                                         :start (1+ colon)))
+                                  (values authority 443))))
+                      (setf (gethash origin *alt-svc*)
+                            (list alt-host alt-port
+                                  (+ (get-universal-time) ma)))))))))))))
+
+(defun %alt-svc-fresh (origin)
+  (let ((entry (gethash origin *alt-svc*)))
+    (when (and entry (> (third entry) (get-universal-time)))
+      entry)))
+
+(defun %alt-url (path alt)
+  (format nil "https://~A:~A~A" (first alt) (second alt) path))
+
+(defun %dispatch (version method url &key headers body on-response on-error
                                    timeout cookie-jar verify on-data proxy
-                                   (keep-alive t) (follow-redirects t)
-                                   (max-redirects 5) (retries 0)
-                                   (version :1.1))
-  "Unified async HTTP request. VERSION is :1.1 (default), :2 or :3.
-
-HTTP/3 does not take a cookie jar, proxy, redirect or keep-alive policy in
-this client; only the connection-level keywords (:TIMEOUT, :VERIFY) apply."
+                                   keep-alive follow-redirects max-redirects
+                                   retries)
   (ecase version
     (:1.1
      (balkort.http1:http1-request method url
@@ -49,6 +136,169 @@ this client; only the connection-level keywords (:TIMEOUT, :VERIFY) apply."
                                   :on-response on-response :on-error on-error
                                   :timeout timeout :verify verify))))
 
+(defun %auto-https (method url &key headers body on-response on-error timeout
+                                cookie-jar verify on-data proxy keep-alive
+                                follow-redirects max-redirects retries)
+  "Negotiate the protocol, then run the request on the result.
+
+An Alt-Svc h3 alternative is tried first when fresh; if the QUIC connection
+cannot be made at all, drop the alternative and fall back to ALPN."
+  (multiple-value-bind (scheme host port path) (%url-parts url)
+    (declare (ignore scheme))
+    (let* ((origin (%origin-key host port))
+           (alt (%alt-svc-fresh origin)))
+      (labels ((note-response (status resp-headers resp-body)
+                 (%note-alt-svc origin host resp-headers)
+                 (when on-response
+                   (funcall on-response status resp-headers resp-body)))
+               (wrap-response (status resp-headers resp-body &optional trailers)
+                 (declare (ignore trailers))
+                 (let ((location (and follow-redirects
+                                      (member status '(301 302 303 307 308))
+                                      (cdr (assoc "location" resp-headers
+                                                  :test #'string-equal)))))
+                   (if (and location (plusp max-redirects))
+                       (let ((next-url (if (and (plusp (length location))
+                                                (char= (aref location 0) #\/))
+                                           (%absolute-url url location)
+                                           location))
+                             (next-method (if (= status 303) "GET" method))
+                             (next-headers (if (= status 303) nil headers))
+                             (next-body (if (= status 303) nil body)))
+                         (http-request next-method next-url
+                                       :headers next-headers :body next-body
+                                       :on-response on-response :on-error on-error
+                                       :timeout timeout :cookie-jar cookie-jar
+                                       :verify verify :on-data on-data
+                                       :proxy proxy :keep-alive keep-alive
+                                       :follow-redirects follow-redirects
+                                       :max-redirects (1- max-redirects)
+                                       :retries retries :version :auto))
+                       (note-response status resp-headers resp-body))))
+               (alpn-path ()
+                 (let ((cached (gethash origin *negotiated-version*)))
+                   (if cached
+                       (%dispatch (if (eq cached :2) :2 :1.1) method url
+                                  :headers headers :body body
+                                  :on-response
+                                  (lambda (status resp-headers resp-body
+                                           &optional trailers)
+                                    (declare (ignore trailers))
+                                    (note-response status resp-headers resp-body))
+                                  :on-error on-error :timeout timeout
+                                  :cookie-jar cookie-jar :verify verify
+                                  :on-data on-data :proxy proxy
+                                  :keep-alive keep-alive
+                                  :follow-redirects follow-redirects
+                                  :max-redirects max-redirects
+                                  :retries retries)
+                       (let ((handler nil))
+                         (cl-pnet-tls-client:make-tls-client
+                          host port
+                          :verify-mode (if verify :peer :none)
+                          :ca-certificates
+                          (when verify
+                            (or (probe-file "/etc/ssl/certs/ca-certificates.crt")
+                                (probe-file "/etc/pki/tls/certs/ca-bundle.crt")))
+                          :alpn '("h2" "http/1.1")
+                          :timeout timeout
+                          :on-open
+                          (lambda (client alpn)
+                            (let ((version (if (string= alpn "h2") :2 :1.1)))
+                              (setf (gethash origin *negotiated-version*) version)
+                              (setf handler
+                                    (if (eq version :2)
+                                        (balkort.http2:http2-request-on-client
+                                         client method host port path
+                                         :headers headers :body body
+                                         :on-response #'wrap-response
+                                         :on-error on-error :on-data on-data
+                                         :timeout timeout :cookie-jar cookie-jar
+                                         :verify verify
+                                         :follow-redirects nil :max-redirects 0)
+                                        (balkort.http1:http1-request-on-client
+                                         client method host port path
+                                         :headers headers :body body
+                                         :on-response #'wrap-response
+                                         :on-error on-error :on-data on-data
+                                         :timeout timeout :cookie-jar cookie-jar
+                                         :verify verify)))))
+                          :on-data (lambda (client data)
+                                     (declare (ignore client))
+                                     (when handler (funcall handler :data data)))
+                          :on-error (lambda (client e)
+                                      (declare (ignore client))
+                                      (if handler
+                                          (funcall handler :error e)
+                                          (when on-error (funcall on-error e))))
+                          :on-close (lambda (client reason)
+                                      (declare (ignore client reason))
+                                      (when handler (funcall handler :close nil))))
+                         t)))))
+        (if alt
+            (let ((done nil))
+              (balkort.http3:http3-request
+               method (%alt-url path alt)
+               :headers headers :body body :timeout timeout :verify verify
+               :on-response
+               (lambda (status resp-headers resp-body &optional trailers)
+                 (declare (ignore trailers))
+                 (unless done
+                   (setf done t)
+                   (note-response status resp-headers resp-body)))
+               :on-error
+               (lambda (reason)
+                 (unless done
+                   (setf done t)
+                   ;; The advertisement is not paying off; forget it. Only a
+                   ;; connection that never opened is safe to retry, because
+                   ;; nothing reached the server.
+                   (remhash origin *alt-svc*)
+                   (if (eq reason :connect-failed)
+                       (alpn-path)
+                       (when on-error (funcall on-error reason)))))))
+            (alpn-path))))))
+
+(defun http-request (method url &key headers body on-response on-error
+                                   timeout cookie-jar verify on-data proxy
+                                   (keep-alive t) (follow-redirects t)
+                                   (max-redirects 5) (retries 0)
+                                   (version :auto))
+  "Unified async HTTP request.
+
+VERSION is :AUTO (default), :1.1, :2 or :3. :AUTO offers \"h2\" and
+\"http/1.1\" through TLS ALPN over HTTPS, speaks the result, and follows an
+Alt-Svc HTTP/3 advertisement on later requests; over HTTP it uses HTTP/1.1.
+:1.1, :2 and :3 pin the protocol.
+
+HTTP/3 does not take a cookie jar, proxy, redirect or keep-alive policy in
+this client; only the connection-level keywords (:TIMEOUT, :VERIFY) apply."
+  (if (eq version :auto)
+      (multiple-value-bind (scheme host port path) (%url-parts url)
+        (declare (ignore host port path))
+        (if (string= scheme "https")
+            (%auto-https method url
+                         :headers headers :body body
+                         :on-response on-response :on-error on-error
+                         :timeout timeout :cookie-jar cookie-jar :verify verify
+                         :on-data on-data :proxy proxy :keep-alive keep-alive
+                         :follow-redirects follow-redirects
+                         :max-redirects max-redirects :retries retries)
+            (%dispatch :1.1 method url
+                       :headers headers :body body
+                       :on-response on-response :on-error on-error
+                       :timeout timeout :cookie-jar cookie-jar :verify verify
+                       :on-data on-data :proxy proxy :keep-alive keep-alive
+                       :follow-redirects follow-redirects
+                       :max-redirects max-redirects :retries retries)))
+      (%dispatch version method url
+                 :headers headers :body body
+                 :on-response on-response :on-error on-error
+                 :timeout timeout :cookie-jar cookie-jar :verify verify
+                 :on-data on-data :proxy proxy :keep-alive keep-alive
+                 :follow-redirects follow-redirects
+                 :max-redirects max-redirects :retries retries)))
+
 (defun http-request-async (method url &rest args)
   "Alias for HTTP-REQUEST. Every balkort request is asynchronous: the call
 starts the exchange and returns; the callback delivers the response."
@@ -56,7 +306,7 @@ starts the exchange and returns; the callback delivers the response."
 
 (defun http-get (url &key headers on-response on-error timeout cookie-jar verify
                          on-data proxy (keep-alive t) (follow-redirects t)
-                         (max-redirects 5) (version :1.1))
+                         (max-redirects 5) (version :auto))
   (http-request "GET" url :headers headers :on-response on-response
                 :on-error on-error :timeout timeout :cookie-jar cookie-jar
                 :verify verify :on-data on-data :proxy proxy
@@ -65,7 +315,7 @@ starts the exchange and returns; the callback delivers the response."
 
 (defun http-post (url &key headers body on-response on-error timeout cookie-jar
                           verify on-data proxy (keep-alive t) (follow-redirects t)
-                          (max-redirects 5) (version :1.1))
+                          (max-redirects 5) (version :auto))
   (http-request "POST" url :headers headers :body body
                 :on-response on-response :on-error on-error
                 :timeout timeout :cookie-jar cookie-jar :verify verify
@@ -75,7 +325,7 @@ starts the exchange and returns; the callback delivers the response."
 
 (defun http-head (url &key headers on-response on-error timeout cookie-jar verify
                           on-data proxy (keep-alive t) (follow-redirects t)
-                          (max-redirects 5) (version :1.1))
+                          (max-redirects 5) (version :auto))
   (http-request "HEAD" url :headers headers :on-response on-response
                 :on-error on-error :timeout timeout :cookie-jar cookie-jar
                 :verify verify :on-data on-data :proxy proxy
@@ -84,7 +334,7 @@ starts the exchange and returns; the callback delivers the response."
 
 (defun http-put (url &key headers body on-response on-error timeout cookie-jar
                          verify on-data proxy (keep-alive t) (follow-redirects t)
-                         (max-redirects 5) (version :1.1))
+                         (max-redirects 5) (version :auto))
   (http-request "PUT" url :headers headers :body body
                 :on-response on-response :on-error on-error
                 :timeout timeout :cookie-jar cookie-jar :verify verify
@@ -94,7 +344,7 @@ starts the exchange and returns; the callback delivers the response."
 
 (defun http-delete (url &key headers body on-response on-error timeout cookie-jar
                             verify on-data proxy (keep-alive t) (follow-redirects t)
-                            (max-redirects 5) (version :1.1))
+                            (max-redirects 5) (version :auto))
   (http-request "DELETE" url :headers headers :body body
                 :on-response on-response :on-error on-error
                 :timeout timeout :cookie-jar cookie-jar :verify verify

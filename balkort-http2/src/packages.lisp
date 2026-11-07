@@ -127,5 +127,6 @@
 (defpackage #:balkort.http2
   (:use #:cl)
   (:import-from #:balkort.h2)
-  (:export #:http2-request #:http2-get #:http2-post))
+  (:export #:http2-request #:http2-request-on-client
+           #:http2-get #:http2-post))
 

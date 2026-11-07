@@ -33,21 +33,44 @@
 (defmacro with-server-and-loop ((server &key (alpn '("h2"))) &body body)
   "Start SERVER, run the loop in its own thread, run BODY with the port, then
 stop both. A fresh loop per test keeps one test's connection state out of the
-next one's."
+next one's; the ALPN cache is cleared for the same reason."
   `(let ((,server (start-ok-server :alpn ,alpn)))
      (let ((loop-thread (bt:make-thread (lambda () (cl-pnet:event-loop-run))
                                         :name "balkort-test-loop")))
        (sleep 0.3)
        (unwind-protect
-            (let ((port (cl-pnet-tls-server:tls-server-port ,server)))
-              (declare (ignorable port))
-              ,@body)
-         (ignore-errors (pesekey.server:stop-tls-server ,server))
-         (ignore-errors (cl-pnet:event-loop-stop))
-         (ignore-errors (bt:join-thread loop-thread))))))
+            (progn
+              (clrhash balkort::*negotiated-version*)
+              (let ((port (cl-pnet-tls-server:tls-server-port ,server)))
+                (declare (ignorable port))
+                ,@body))
+          (ignore-errors (pesekey.server:stop-tls-server ,server))
+          (ignore-errors (cl-pnet:event-loop-stop))
+          (ignore-errors (bt:join-thread loop-thread))))))
+
+(test auto-negotiates-http2
+  "The default :AUTO offers h2 and http/1.1 through ALPN, speaks h2 when the
+server selects it, and remembers the choice for the origin."
+  (with-server-and-loop (server :alpn '("h2" "http/1.1"))
+    (let ((status nil) (body nil) (error nil)
+          (url (format nil "https://127.0.0.1:~A/" port)))
+      (balkort:http-get url
+                        :verify nil :timeout 3
+                        :follow-redirects nil
+                        :on-response (lambda (s h b &optional tr)
+                                       (declare (ignore h tr))
+                                       (setf status s body b))
+                        :on-error (lambda (e) (setf error e)))
+      (is (wait-until (lambda () (or status error))))
+      (is (null error))
+      (is (eql 200 status))
+      (is (string= "ok" body))
+      (is (eql :2 (gethash (format nil "127.0.0.1:~A" port)
+                           balkort::*negotiated-version*))))))
 
 (test http1-tls-roundtrip
-  "HTTP/1.1 over TLS reaches a pesekey listener and returns the body."
+  "HTTP/1.1 over TLS reaches a pesekey listener and returns the body. The
+default :AUTO negotiates http/1.1 because that is all the server offers."
   (with-server-and-loop (server :alpn '("http/1.1"))
     (let ((status nil) (body nil) (error nil)
           (url (format nil "https://127.0.0.1:~A/" port)))
@@ -61,7 +84,9 @@ next one's."
       (is (wait-until (lambda () (or status error))))
       (is (null error))
       (is (eql 200 status))
-      (is (string= "ok" body)))))
+      (is (string= "ok" body))
+      (is (eql :1.1 (gethash (format nil "127.0.0.1:~A" port)
+                             balkort::*negotiated-version*))))))
 
 (test http2-tls-roundtrip
   "HTTP/2 over TLS: headers, request body and response are all carried, and
@@ -131,6 +156,84 @@ unified entry point is used, so this also checks the :VERSION :3 dispatch."
         (ignore-errors (cl-quic:quic-server-stop sock))
         (ignore-errors (cl-pnet:event-loop-stop))
         (ignore-errors (bt:join-thread loop-thread))))))
+
+(test auto-upgrades-to-http3-via-alt-svc
+  "A response carrying Alt-Svc is remembered, and the next :AUTO request to
+that origin is sent over QUIC. Bodies name the server that answered."
+  (let ((sock nil) (h3-port nil))
+    (multiple-value-setq (sock h3-port)
+      (pesekey:start-quic-server
+       :address "127.0.0.1" :port 0
+       :cert-path (cert "server-cert.pem")
+       :key-path (cert "server-key.pem")
+       :app (lambda (env)
+              (declare (ignore env))
+              '(200 (:content-type "text/plain") ("h3")))))
+    (let* ((alt (format nil "h3=\":~A\"" h3-port))
+           (server (pesekey.server:start-tls-server
+                    :address "127.0.0.1" :port 0
+                    :cert-path (cert "server-cert.pem")
+                    :key-path (cert "server-key.pem")
+                    :alpn '("http/1.1")
+                    :app (lambda (env)
+                           (declare (ignore env))
+                           (list 200
+                                 (list :content-type "text/plain"
+                                       :alt-svc alt)
+                                 (list "tcp")))))
+           (loop-thread (bt:make-thread (lambda () (cl-pnet:event-loop-run))
+                                        :name "balkort-alt-svc-loop")))
+      (sleep 0.3)
+      (unwind-protect
+           (let* ((url (format nil "https://127.0.0.1:~A/"
+                               (cl-pnet-tls-server:tls-server-port server)))
+                  (first-body nil) (second-body nil) (error nil))
+             (clrhash balkort::*negotiated-version*)
+             (clrhash balkort::*alt-svc*)
+             (balkort:http-get url
+                               :verify nil :timeout 5 :follow-redirects nil
+                               :on-response (lambda (s h b &optional tr)
+                                              (declare (ignore s h tr))
+                                              (setf first-body b))
+                               :on-error (lambda (e) (setf error e)))
+             (is (wait-until (lambda () (or first-body error))))
+             (is (null error))
+             (is (string= "tcp" first-body))
+             (setf error nil)
+             (balkort:http-get url
+                               :verify nil :timeout 8 :follow-redirects nil
+                               :on-response (lambda (s h b &optional tr)
+                                              (declare (ignore s h tr))
+                                              (setf second-body b))
+                               :on-error (lambda (e) (setf error e)))
+             (is (wait-until (lambda () (or second-body error)) 10))
+             (is (null error))
+             (is (string= "h3" second-body)))
+        (ignore-errors (pesekey.server:stop-tls-server server))
+        (ignore-errors (cl-quic:quic-server-stop sock))
+        (ignore-errors (cl-pnet:event-loop-stop))
+        (ignore-errors (bt:join-thread loop-thread))))))
+
+(test alt-svc-parser
+  "Alt-Svc is parsed into an alternative, old versions are ignored, and
+\"clear\" forgets the origin."
+  (let ((origin "example.test:443"))
+    (remhash origin balkort::*alt-svc*)
+    (balkort::%note-alt-svc origin "example.test"
+                            '(("alt-svc" . "h3=\":8443\"; ma=60, h2=\":443\"")))
+    (let ((entry (gethash origin balkort::*alt-svc*)))
+      (is (equal (list "example.test" 8443) (subseq entry 0 2)))
+      (is (> (third entry) (get-universal-time))))
+    (balkort::%note-alt-svc origin "example.test"
+                            '(("alt-svc" . "h3-29=\":444\"")))
+    (is (equal (list "example.test" 8443)
+               (subseq (gethash origin balkort::*alt-svc*) 0 2)))
+    (balkort::%note-alt-svc origin "example.test"
+                            '(("alt-svc" . "h3=\"alt.example:9443\"")))
+    (is (equal (list "alt.example" 9443)
+               (subseq (gethash origin balkort::*alt-svc*) 0 2)))
+    (balkort::%note-alt-svc origin "example.test" '(("alt-svc" . "clear")))
+    (is (null (gethash origin balkort::*alt-svc*)))))
 
 (defun run-tests ()
 
