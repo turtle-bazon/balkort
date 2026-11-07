@@ -338,6 +338,7 @@
           :verify-mode (if verify :peer :none)
           :ca-certificates (when verify (or (probe-file "/etc/ssl/certs/ca-certificates.crt")
                                             (probe-file "/etc/pki/tls/certs/ca-bundle.crt")))
+          :alpn '("http/1.1")
           :on-open (lambda (c alpn)
                      (declare (ignore alpn))
                      (cl-pnet-tls-client:tls-client-send c req-bytes))
