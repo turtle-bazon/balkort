@@ -40,7 +40,7 @@ next one's; the ALPN cache is cleared for the same reason."
        (sleep 0.3)
        (unwind-protect
             (progn
-              (clrhash balkort::*negotiated-version*)
+              (cl-cht:cht-clrhash balkort::*negotiated-version*)
               (let ((port (cl-pnet-tls-server:tls-server-port ,server)))
                 (declare (ignorable port))
                 ,@body))
@@ -65,8 +65,8 @@ server selects it, and remembers the choice for the origin."
       (is (null error))
       (is (eql 200 status))
       (is (string= "ok" body))
-      (is (eql :2 (gethash (format nil "127.0.0.1:~A" port)
-                           balkort::*negotiated-version*))))))
+      (is (eql :2 (cl-cht:cht-gethash (format nil "127.0.0.1:~A" port)
+                               balkort::*negotiated-version*))))))
 
 (test http1-tls-roundtrip
   "HTTP/1.1 over TLS reaches a pesekey listener and returns the body. The
@@ -85,8 +85,8 @@ default :AUTO negotiates http/1.1 because that is all the server offers."
       (is (null error))
       (is (eql 200 status))
       (is (string= "ok" body))
-      (is (eql :1.1 (gethash (format nil "127.0.0.1:~A" port)
-                             balkort::*negotiated-version*))))))
+      (is (eql :1.1 (cl-cht:cht-gethash (format nil "127.0.0.1:~A" port)
+                                       balkort::*negotiated-version*))))))
 
 (test http2-tls-roundtrip
   "HTTP/2 over TLS: headers, request body and response are all carried, and
@@ -188,8 +188,8 @@ that origin is sent over QUIC. Bodies name the server that answered."
            (let* ((url (format nil "https://127.0.0.1:~A/"
                                (cl-pnet-tls-server:tls-server-port server)))
                   (first-body nil) (second-body nil) (error nil))
-             (clrhash balkort::*negotiated-version*)
-             (clrhash balkort::*alt-svc*)
+             (cl-cht:cht-clrhash balkort::*negotiated-version*)
+             (cl-cht:cht-clrhash balkort::*alt-svc*)
              (balkort:http-get url
                                :verify nil :timeout 5 :follow-redirects nil
                                :on-response (lambda (s h b &optional tr)
@@ -218,22 +218,22 @@ that origin is sent over QUIC. Bodies name the server that answered."
   "Alt-Svc is parsed into an alternative, old versions are ignored, and
 \"clear\" forgets the origin."
   (let ((origin "example.test:443"))
-    (remhash origin balkort::*alt-svc*)
+    (cl-cht:cht-remhash origin balkort::*alt-svc*)
     (balkort::%note-alt-svc origin "example.test"
                             '(("alt-svc" . "h3=\":8443\"; ma=60, h2=\":443\"")))
-    (let ((entry (gethash origin balkort::*alt-svc*)))
+    (let ((entry (cl-cht:cht-gethash origin balkort::*alt-svc*)))
       (is (equal (list "example.test" 8443) (subseq entry 0 2)))
       (is (> (third entry) (get-universal-time))))
     (balkort::%note-alt-svc origin "example.test"
                             '(("alt-svc" . "h3-29=\":444\"")))
     (is (equal (list "example.test" 8443)
-               (subseq (gethash origin balkort::*alt-svc*) 0 2)))
+               (subseq (cl-cht:cht-gethash origin balkort::*alt-svc*) 0 2)))
     (balkort::%note-alt-svc origin "example.test"
                             '(("alt-svc" . "h3=\"alt.example:9443\"")))
     (is (equal (list "alt.example" 9443)
-               (subseq (gethash origin balkort::*alt-svc*) 0 2)))
+               (subseq (cl-cht:cht-gethash origin balkort::*alt-svc*) 0 2)))
     (balkort::%note-alt-svc origin "example.test" '(("alt-svc" . "clear")))
-    (is (null (gethash origin balkort::*alt-svc*)))))
+    (is (null (cl-cht:cht-gethash origin balkort::*alt-svc*)))))
 
 (defun run-tests ()
 

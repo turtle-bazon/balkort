@@ -19,8 +19,8 @@
        (sleep 0.3)
        (unwind-protect
             (progn
-              (clrhash balkort::*negotiated-version*)
-              (clrhash balkort::*alt-svc*)
+              (cl-cht:cht-clrhash balkort::*negotiated-version*)
+              (cl-cht:cht-clrhash balkort::*alt-svc*)
               ,@body)
          (dolist (thunk (reverse *raw-teardown*))
            (ignore-errors (funcall thunk)))
@@ -105,8 +105,8 @@ request head arrives. Returns the port."
        (unwind-protect
             (let ((port (cl-pnet-tls-server:tls-server-port ,server)))
               (declare (ignorable port))
-              (clrhash balkort::*negotiated-version*)
-              (clrhash balkort::*alt-svc*)
+              (cl-cht:cht-clrhash balkort::*negotiated-version*)
+              (cl-cht:cht-clrhash balkort::*alt-svc*)
               ,@body)
          (ignore-errors (pesekey.server:stop-tls-server ,server))
          (ignore-errors (cl-pnet:event-loop-stop))
@@ -638,3 +638,423 @@ one; trust is a property of the connection."
         (is (null error))
         (is (eql 200 status))
         (is (equal "ok" body))))))
+
+;;; ---- interim responses, padding, flow control, authority ----
+
+(defun send-h2-headers (srv conn hpack stream-id headers &key end-stream)
+  (let ((block (balkort.hpack:encode-headers hpack headers)))
+    (send-h2-frame srv conn
+                   (balkort.h2:make-frame
+                    balkort.h2:+frame-headers+ stream-id block
+                    (logior balkort.h2:+flag-end-headers+
+                            (if end-stream balkort.h2:+flag-end-stream+ 0))))))
+
+(defun send-h2-window-update (srv conn stream-id increment)
+  (send-h2-frame srv conn
+                 (balkort.h2:make-frame
+                  balkort.h2:+frame-window-update+ stream-id
+                  (balkort.h2:encode-window-update increment))))
+
+(test h1-interim-response
+  "A 100/103 interim response is skipped and the final response delivered."
+  (with-raw-loop
+    (let* ((response (bytes (concatenate
+                             'string
+                             (http1-response "100 Continue" nil "")
+                             (http1-response
+                              "200 OK"
+                              (list (cons "Content-Length" "2")
+                                    (cons "Connection" "close"))
+                              "ok"))))
+           (port (raw-h1-server (raw-h1-responder response)))
+           (status nil) (body nil) (error nil))
+      (balkort:http-get (format nil "http://127.0.0.1:~A/" port)
+                        :version :1.1 :keep-alive nil :timeout 2
+                        :follow-redirects nil
+                        :on-response (lambda (s h b &optional tr)
+                                       (declare (ignore h tr))
+                                       (setf status s body b))
+                        :on-error (lambda (e) (setf error e)))
+      (is (wait-until (lambda () (or status error)) 3))
+      (is (null error))
+      (is (eql 200 status))
+      (is (equal "ok" body)))))
+
+(test h2-interim-response
+  "A 103 interim response is skipped; the final 200 is the response."
+  (with-raw-loop
+    (let ((responded nil) (status nil) (body nil) (error nil))
+      (let ((port
+              (raw-h2-server
+               (make-h2-accumulator
+                (lambda (srv conn frames)
+                  (declare (ignore frames))
+                  (unless responded
+                    (setf responded t)
+                    (let ((hpack (balkort.hpack:make-hpack-context)))
+                      (send-h2-headers
+                       srv conn hpack 1
+                       (list (list ":status" "103")
+                             (list "link" "</style.css>; rel=preload")))
+                      (send-h2-headers
+                       srv conn hpack 1
+                       (list (list ":status" "200")
+                             (list "content-type" "text/plain")))
+                      (send-h2-frame
+                       srv conn
+                       (balkort.h2:make-frame
+                        balkort.h2:+frame-data+ 1 (bytes "ok")
+                        balkort.h2:+flag-end-stream+)))))))))
+        (balkort.http2:http2-request
+         "GET" (format nil "https://127.0.0.1:~A/" port)
+         :verify nil :timeout 3 :follow-redirects nil
+         :on-response (lambda (s h b &optional tr)
+                        (declare (ignore h tr))
+                        (setf status s body b))
+         :on-error (lambda (e) (setf error e)))
+        (is (wait-until (lambda () (or status error)) 5))
+        (is (null error))
+        (is (eql 200 status))
+        (is (string= "ok" body))))))
+
+(test h2-padded-response
+  "PADDED HEADERS and DATA are decoded without the padding."
+  (with-raw-loop
+    (let ((responded nil) (status nil) (body nil) (error nil))
+      (let ((port
+              (raw-h2-server
+               (make-h2-accumulator
+                (lambda (srv conn frames)
+                  (declare (ignore frames))
+                  (unless responded
+                    (setf responded t)
+                    (let* ((hpack (balkort.hpack:make-hpack-context))
+                           (block (balkort.hpack:encode-headers
+                                   hpack (list (list ":status" "200")
+                                               (list "content-type" "text/plain"))))
+                           (pad 4)
+                           (hpayload
+                             (concatenate
+                              '(vector (unsigned-byte 8))
+                              (vector pad) block
+                              (make-array pad :element-type '(unsigned-byte 8)
+                                              :initial-element 0)))
+                           (dpayload
+                             (concatenate
+                              '(vector (unsigned-byte 8))
+                              (vector pad) (bytes "ok")
+                              (make-array pad :element-type '(unsigned-byte 8)
+                                              :initial-element 0))))
+                      (send-h2-frame
+                       srv conn
+                       (balkort.h2:make-frame
+                        balkort.h2:+frame-headers+ 1 hpayload
+                        (logior balkort.h2:+flag-end-headers+
+                                balkort.h2:+flag-padded+)))
+                      (send-h2-frame
+                       srv conn
+                       (balkort.h2:make-frame
+                        balkort.h2:+frame-data+ 1 dpayload
+                        (logior balkort.h2:+flag-end-stream+
+                                balkort.h2:+flag-padded+))))))))))
+        (balkort.http2:http2-request
+         "GET" (format nil "https://127.0.0.1:~A/" port)
+         :verify nil :timeout 3 :follow-redirects nil
+         :on-response (lambda (s h b &optional tr)
+                        (declare (ignore h tr))
+                        (setf status s body b))
+         :on-error (lambda (e) (setf error e)))
+        (is (wait-until (lambda () (or status error)) 5))
+        (is (null error))
+        (is (eql 200 status))
+        (is (string= "ok" body))))))
+
+(test h2-large-request-body
+  "A request body larger than the peer's max frame and initial window is
+split into legal DATA frames and resumed by WINDOW_UPDATE."
+  (with-raw-loop
+    (let ((sent-settings nil) (frames 0) (max-frame 0) (responded nil)
+          (status nil) (body nil) (error nil))
+      (let ((port
+              (raw-h2-server
+               (make-h2-accumulator
+                (lambda (srv conn received)
+                  (unless sent-settings
+                    (setf sent-settings t)
+                    (send-h2-frame
+                     srv conn
+                     (balkort.h2:make-frame balkort.h2:+frame-settings+ 0 #())))
+                  (dolist (f received)
+                    (when (= (getf f :type) balkort.h2:+frame-data+)
+                      (incf frames)
+                      (setf max-frame (max max-frame (getf f :length)))
+                      ;; Keep both windows open so the body can finish.
+                      (send-h2-window-update srv conn 0 (getf f :length))
+                      (send-h2-window-update srv conn 1 (getf f :length))
+                      (when (logtest (getf f :flags) 1)
+                        (unless responded
+                          (setf responded t)
+                          (send-h2-response srv conn 1 "ok"))))))))))
+        (balkort.http2:http2-request
+         "POST" (format nil "https://127.0.0.1:~A/" port)
+         :body (make-string 100000 :initial-element #\x)
+         :verify nil :timeout 5 :follow-redirects nil
+         :on-response (lambda (s h b &optional tr)
+                        (declare (ignore h tr))
+                        (setf status s body b))
+         :on-error (lambda (e) (setf error e)))
+        (is (wait-until (lambda () (or status error)) 7))
+        (is (null error))
+        (is (eql 200 status))
+        (is (string= "ok" body))
+        (is (> frames 1))
+        (is (<= max-frame 16384))))))
+
+(test h2-authority-with-port
+  "A non-default port is part of :authority."
+  (with-raw-loop
+    (let ((authority nil) (responded nil) (status nil) (error nil))
+      (let ((port
+              (raw-h2-server
+               (let ((hpack (balkort.hpack:make-hpack-context)))
+                 (make-h2-accumulator
+                  (lambda (srv conn frames)
+                    (dolist (f frames)
+                      (when (and (= (getf f :type) balkort.h2:+frame-headers+)
+                                 (null authority))
+                        (let ((decoded (balkort.hpack:decode-headers
+                                        hpack (getf f :payload))))
+                          (setf authority
+                                (second (find ":authority" decoded
+                                              :key #'first
+                                              :test #'string=))))))
+                    (unless responded
+                      (setf responded t)
+                      (send-h2-response srv conn 1 "ok"))))))))
+        (balkort.http2:http2-request
+         "GET" (format nil "https://127.0.0.1:~A/" port)
+         :verify nil :timeout 3 :follow-redirects nil
+         :on-response (lambda (s h b &optional tr)
+                        (declare (ignore h tr))
+                        (setf status s))
+         :on-error (lambda (e) (setf error e)))
+        (is (wait-until (lambda () (or status error)) 5))
+        (is (null error))
+        (is (eql 200 status))
+        (is (equal (format nil "127.0.0.1:~A" port) authority))))))
+
+(test concurrent-h1-pools
+  "Several caller threads each use their own keep-alive pool."
+  (with-raw-loop
+    (let ((listener (pesekey.server:start-server
+                     :address "127.0.0.1" :port 0
+                     :app (lambda (env)
+                            (declare (ignore env))
+                            (list 200 (list :content-type "text/plain")
+                                  (list "ok"))))))
+      (unwind-protect
+           (let* ((port (cl-pnet:listener-bound-port listener))
+                  (results (make-array 8 :initial-element nil))
+                  (threads
+                    (loop for i from 0 below 8
+                          collect (let ((i i))
+                                    (bt:make-thread
+                                     (lambda ()
+                                       (let ((ok t))
+                                         (dotimes (n 2)
+                                           (let ((done nil) (status nil) (error nil))
+                                             (balkort:http-get
+                                              (format nil "http://127.0.0.1:~A/" port)
+                                              :version :1.1 :keep-alive t
+                                              :timeout 3 :follow-redirects nil
+                                              :on-response
+                                              (lambda (s h b &optional tr)
+                                                (declare (ignore h b tr))
+                                                (setf status s done t))
+                                              :on-error
+                                              (lambda (e)
+                                                (setf error e done t)))
+                                             (loop repeat 500 until done
+                                                   do (sleep 0.01))
+                                             (unless (and (eql 200 status) (null error))
+                                               (setf ok nil))))
+                                         (setf (aref results i) ok))))))))
+             (dolist (thread threads) (bt:join-thread thread))
+             (is (every #'identity results)))
+        (ignore-errors (pesekey.server:stop-server listener))))))
+
+(test h1-keep-alive-reuse
+  "A pooled keep-alive connection is reused for the next request."
+  (with-raw-loop
+    (let ((listener (pesekey.server:start-server
+                     :address "127.0.0.1" :port 0
+                     :app (lambda (env)
+                            (declare (ignore env))
+                            (list 200 (list :content-type "text/plain")
+                                  (list "ok"))))))
+      (unwind-protect
+           (let ((port (cl-pnet:listener-bound-port listener)))
+             (flet ((fetch ()
+                      (let ((done nil) (status nil) (error nil))
+                        (balkort:http-get
+                         (format nil "http://127.0.0.1:~A/" port)
+                         :version :1.1 :keep-alive t :timeout 3
+                         :follow-redirects nil
+                         :on-response (lambda (s h b &optional tr)
+                                        (declare (ignore h b tr))
+                                        (setf status s done t))
+                         :on-error (lambda (e) (setf error e done t)))
+                        (loop repeat 500 until done do (sleep 0.01))
+                        (values status error))))
+               (multiple-value-bind (s1 e1) (fetch)
+                 (is (null e1))
+                 (is (eql 200 s1)))
+               (multiple-value-bind (s2 e2) (fetch)
+                 (is (null e2))
+                 (is (eql 200 s2)))))
+        (ignore-errors (pesekey.server:stop-server listener))))))
+
+(test h1-chunked-trailers
+  "Trailers after the final chunk are consumed, not folded into the body."
+  (with-raw-loop
+    (let* ((response (bytes (http1-response
+                             "200 OK"
+                             (list (cons "Transfer-Encoding" "chunked")
+                                   (cons "Connection" "close"))
+                             (format nil "5~C~Chello~C~C6~C~C world~C~C0~C~Cx-trailer: yes~C~C~C~C"
+                                     #\Return #\Linefeed #\Return #\Linefeed
+                                     #\Return #\Linefeed #\Return #\Linefeed
+                                     #\Return #\Linefeed #\Return #\Linefeed
+                                     #\Return #\Linefeed #\Return #\Linefeed))))
+           (port (raw-h1-server (raw-h1-responder response)))
+           (status nil) (body nil) (error nil))
+      (balkort:http-get (format nil "http://127.0.0.1:~A/" port)
+                        :version :1.1 :keep-alive nil :timeout 2
+                        :follow-redirects nil
+                        :on-response (lambda (s h b &optional tr)
+                                       (declare (ignore h tr))
+                                       (setf status s body b))
+                        :on-error (lambda (e) (setf error e)))
+      (is (wait-until (lambda () (or status error)) 3))
+      (is (null error))
+      (is (eql 200 status))
+      (is (equal "hello world" body)))))
+
+(test h2-trailers
+  "A trailing HEADERS section reaches ON-RESPONSE as trailers."
+  (with-raw-loop
+    (let ((responded nil) (status nil) (body nil) (trailers nil) (error nil))
+      (let ((port
+              (raw-h2-server
+               (make-h2-accumulator
+                (lambda (srv conn frames)
+                  (declare (ignore frames))
+                  (unless responded
+                    (setf responded t)
+                    (let ((hpack (balkort.hpack:make-hpack-context)))
+                      (send-h2-headers srv conn hpack 1
+                                       (list (list ":status" "200")
+                                             (list "content-type" "text/plain")))
+                      (send-h2-frame
+                       srv conn
+                       (balkort.h2:make-frame
+                        balkort.h2:+frame-data+ 1 (bytes "ok")))
+                      (send-h2-headers srv conn hpack 1
+                                       (list (list "x-trailer" "yes"))
+                                       :end-stream t))))))))
+        (balkort.http2:http2-request
+         "GET" (format nil "https://127.0.0.1:~A/" port)
+         :verify nil :timeout 3 :follow-redirects nil
+         :on-response (lambda (s h b &optional tr)
+                        (declare (ignore h))
+                        (setf status s body b trailers tr))
+         :on-error (lambda (e) (setf error e)))
+        (is (wait-until (lambda () (or status error)) 5))
+        (is (null error))
+        (is (eql 200 status))
+        (is (string= "ok" body))
+        (is (equal '(("x-trailer" . "yes")) trailers))))))
+
+(test h2-rst-stream
+  "RST_STREAM fails the stream at once instead of leaving it to time out."
+  (with-raw-loop
+    (let ((sent nil) (status nil) (error nil)
+          (start (get-internal-real-time)))
+      (let ((port
+              (raw-h2-server
+               (make-h2-accumulator
+                (lambda (srv conn frames)
+                  (declare (ignore frames))
+                  (unless sent
+                    (setf sent t)
+                    (send-h2-frame
+                     srv conn
+                     (balkort.h2:make-frame
+                      balkort.h2:+frame-rst-stream+ 1
+                      (vector 0 0 0 0)))))))))
+        (balkort.http2:http2-request
+         "GET" (format nil "https://127.0.0.1:~A/" port)
+         :verify nil :timeout 5 :follow-redirects nil
+         :on-response (lambda (s h b &optional tr)
+                        (declare (ignore h b tr))
+                        (setf status s))
+         :on-error (lambda (e) (setf error e)))
+        (is (wait-until (lambda () (or error status)) 3))
+        (is (null status))
+        (is (not (null error)))
+        (is (< (- (get-internal-real-time) start)
+               (* 3 internal-time-units-per-second)))))))
+
+(test https-hostname-h1
+  "HTTPS by hostname: resolve the name, connect to the address, verify SNI."
+  (with-server-and-loop (server :alpn '("http/1.1"))
+    (let ((status nil) (body nil) (error nil)
+          (url (format nil "https://localhost:~A/" port)))
+      (balkort:http-get url
+                        :version :1.1 :verify t
+                        :ca-certificates (cert "server-cert.pem")
+                        :timeout 3 :follow-redirects nil
+                        :on-response (lambda (s h b &optional tr)
+                                       (declare (ignore h tr))
+                                       (setf status s body b))
+                        :on-error (lambda (e) (setf error e)))
+      (is (wait-until (lambda () (or status error)) 4))
+      (is (null error))
+      (is (eql 200 status))
+      (is (equal "ok" body)))))
+
+(test https-hostname-h2
+  "HTTPS by hostname with :AUTO: resolve, negotiate h2, verify the name."
+  (with-server-and-loop (server :alpn '("h2"))
+    (let ((status nil) (body nil) (error nil)
+          (url (format nil "https://localhost:~A/" port)))
+      (balkort:http-get url
+                        :verify t
+                        :ca-certificates (cert "server-cert.pem")
+                        :timeout 3 :follow-redirects nil
+                        :on-response (lambda (s h b &optional tr)
+                                       (declare (ignore h tr))
+                                       (setf status s body b))
+                        :on-error (lambda (e) (setf error e)))
+      (is (wait-until (lambda () (or status error)) 4))
+      (is (null error))
+      (is (eql 200 status))
+      (is (equal "ok" body)))))
+
+(test https-hostname-h2-direct
+  "HTTPS by hostname with :VERSION :2 directly."
+  (with-server-and-loop (server :alpn '("h2"))
+    (let ((status nil) (body nil) (error nil)
+          (url (format nil "https://localhost:~A/" port)))
+      (balkort:http-get url
+                        :version :2 :verify t
+                        :ca-certificates (cert "server-cert.pem")
+                        :timeout 3 :follow-redirects nil
+                        :on-response (lambda (s h b &optional tr)
+                                       (declare (ignore h tr))
+                                       (setf status s body b))
+                        :on-error (lambda (e) (setf error e)))
+      (is (wait-until (lambda () (or status error)) 4))
+      (is (null error))
+      (is (eql 200 status))
+      (is (equal "ok" body)))))

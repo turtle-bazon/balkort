@@ -5,6 +5,7 @@ balkort-http2 and balkort-http3."
   :author "turtle"
   :license "GPL-3.0"
   :depends-on ("balkort-resolve"
+               "cl-cht"
                "balkort-http1"
                "balkort-http2"
                "balkort-http3")

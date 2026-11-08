@@ -30,6 +30,8 @@
            #:+frame-rst-stream+
            #:+flag-end-stream+
            #:+flag-end-headers+
+           #:+flag-padded+
+           #:+flag-priority+
            #:+settings-header-table-size+
            #:+settings-enable-push+
            #:+settings-max-concurrent-streams+
@@ -102,6 +104,7 @@
            #:http2-connection-local-window-size
            #:http2-connection-remote-window-size
            #:http2-connection-max-frame-size
+           #:peer-initial-window-size
            #:http2-connection-max-concurrent-streams
            #:http2-connection-hpack-encode-context
            #:http2-connection-hpack-decode-context

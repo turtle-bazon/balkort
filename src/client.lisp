@@ -14,10 +14,12 @@
 ;;; duplicate a request the server already acted on. The only fallback is from
 ;;; a QUIC connection that could not be established at all (:connect-failed).
 
-(defparameter *negotiated-version* (make-hash-table :test 'equal)
+(defparameter *negotiated-version*
+  (cl-cht:make-cht :test 'equal :size 64 :mode :auto)
   "Origin (\"host:port\") -> :2 or :1.1, learned through TLS ALPN in :AUTO.")
 
-(defparameter *alt-svc* (make-hash-table :test 'equal)
+(defparameter *alt-svc*
+  (cl-cht:make-cht :test 'equal :size 64 :mode :auto)
   "Origin (\"host:port\") -> (ALT-HOST ALT-PORT EXPIRY) from Alt-Svc.")
 
 (defun %origin-key (host port)
@@ -75,7 +77,7 @@
   (let ((value (cdr (assoc "alt-svc" headers :test #'string-equal))))
     (when value
       (if (search "clear" value :test #'char-equal)
-          (remhash origin *alt-svc*)
+          (cl-cht:cht-remhash origin *alt-svc*)
           (dolist (alternative (%split-commas value))
             (let* ((alt (%trim-space alternative))
                    (semi (position #\; alt))
@@ -106,12 +108,12 @@
                                           (parse-integer authority
                                                          :start (1+ colon)))
                                   (values authority 443))))
-                      (setf (gethash origin *alt-svc*)
+                      (setf (cl-cht:cht-gethash origin *alt-svc*)
                             (list alt-host alt-port
                                   (+ (get-universal-time) ma)))))))))))))
 
 (defun %alt-svc-fresh (origin)
-  (let ((entry (gethash origin *alt-svc*)))
+  (let ((entry (cl-cht:cht-gethash origin *alt-svc*)))
     (when (and entry (> (third entry) (get-universal-time)))
       entry)))
 
@@ -212,7 +214,7 @@ cannot be made at all, drop the alternative and fall back to ALPN."
                                        :server-name server-name))
                        (note-response status resp-headers resp-body))))
                (alpn-path ()
-                 (let ((cached (gethash origin *negotiated-version*)))
+                 (let ((cached (cl-cht:cht-gethash origin *negotiated-version*)))
                    (if cached
                        (%dispatch (if (eq cached :2) :2 :1.1) method url
                                   :headers headers :body body
@@ -232,18 +234,20 @@ cannot be made at all, drop the alternative and fall back to ALPN."
                                   :server-name server-name)
                        (let ((handler nil))
                          (cl-pnet-tls-client:make-tls-client
-                          host port
+                          (or connect-address host) port
                           :verify-mode (if verify :peer :none)
                           :ca-certificates
                           (when verify
-                            (or (probe-file "/etc/ssl/certs/ca-certificates.crt")
+                            (or ca-certificates
+                                (probe-file "/etc/ssl/certs/ca-certificates.crt")
                                 (probe-file "/etc/pki/tls/certs/ca-bundle.crt")))
+                          :hostname (or server-name host)
                           :alpn '("h2" "http/1.1")
                           :timeout timeout
                           :on-open
                           (lambda (client alpn)
                             (let ((version (if (string= alpn "h2") :2 :1.1)))
-                              (setf (gethash origin *negotiated-version*) version)
+                              (setf (cl-cht:cht-gethash origin *negotiated-version*) version)
                               (setf handler
                                     (if (eq version :2)
                                         (balkort.http2:http2-request-on-client
@@ -253,6 +257,8 @@ cannot be made at all, drop the alternative and fall back to ALPN."
                                          :on-error on-error :on-data on-data
                                          :timeout timeout :cookie-jar cookie-jar
                                          :verify verify
+                                         :ca-certificates ca-certificates
+                                         :server-name server-name
                                          :follow-redirects nil :max-redirects 0)
                                         (balkort.http1:http1-request-on-client
                                          client method host port path
@@ -293,7 +299,7 @@ cannot be made at all, drop the alternative and fall back to ALPN."
                    ;; The advertisement is not paying off; forget it. Only a
                    ;; connection that never opened is safe to retry, because
                    ;; nothing reached the server.
-                   (remhash origin *alt-svc*)
+                   (cl-cht:cht-remhash origin *alt-svc*)
                    (if (eq reason :connect-failed)
                        (alpn-path)
                        (when on-error (funcall on-error reason)))))))

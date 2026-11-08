@@ -2,29 +2,43 @@
 
 ;;; ---- connection pool (keep-alive) ----
 
-(defparameter *http1-connection-pool* (make-hash-table :test 'equal)
-  "Pool of idle TCP connections keyed by \"host:port\".")
+(defparameter *http1-pools*
+  (cl-cht:make-cht :test 'eq :size 16 :mode :auto)
+  "Caller thread -> that thread's idle-connection table.
+
+A connection belongs to the event loop that created it. Pooling across psps
+worker loops would hand a connection to a thread whose loop does not own its
+read callback, so each caller keeps its own pool.")
+
+(defun %current-thread ()
+  (bt:current-thread))
+
+(defun %pool-for (owner)
+  (or (cl-cht:cht-gethash owner *http1-pools*)
+      (setf (cl-cht:cht-gethash owner *http1-pools*)
+            (make-hash-table :test 'equal))))
 
 (defun %pool-key (host port)
   (format nil "~A:~A" host port))
 
-(defun %pool-get (host port)
-  "Get an idle connection from the pool, or NIL."
+(defun %pool-get (host port owner)
+  "Get an idle connection from OWNER's pool, or NIL."
   (let* ((key (%pool-key host port))
-         (conn (pop (gethash key *http1-connection-pool*))))
+         (pool (%pool-for owner))
+         (conn (pop (gethash key pool))))
     (when conn
-      (if (cl-pnet:connection-closed conn)
-          (progn (remhash key *http1-connection-pool*) nil)
-          conn))))
+      ;; A closed head is dropped; the rest of the list stays usable.
+      (unless (cl-pnet:connection-closed conn)
+        conn))))
 
-(defun %pool-put (host port conn)
-  (let ((key (%pool-key host port)))
-    (push conn (gethash key *http1-connection-pool*))))
+(defun %pool-put (host port conn owner)
+  (let ((pool (%pool-for owner)))
+    (push conn (gethash (%pool-key host port) pool))))
 
-(defun %pool-remove (host port conn)
-  (let ((key (%pool-key host port)))
-    (setf (gethash key *http1-connection-pool*)
-          (remove conn (gethash key *http1-connection-pool*) :test #'eq))))
+(defun %pool-remove (host port conn owner)
+  (let ((pool (%pool-for owner)))
+    (setf (gethash (%pool-key host port) pool)
+          (remove conn (gethash (%pool-key host port) pool) :test #'eq))))
 
 (defun %keep-alive-p (resp-headers keep-alive)
   "True when the connection may carry another request."
@@ -109,7 +123,7 @@ and for the directory of a path-relative target."
       (write-char #\Return out)
       (write-char #\Newline out)
       (when body
-        (write-string (if (stringp body) body (map 'string #'char-code body)) out)))))
+        (write-string (if (stringp body) body (map 'string #'code-char body)) out)))))
 
 ;;; ---- response framing ----
 
@@ -215,6 +229,14 @@ chunked and close-delimited bodies are handled."
                      (unless code
                        (fail "bad status line")
                        (return-from feed-head))
+                     ;; 1xx is an interim response: it has no body and the
+                     ;; final response follows. Discard it and read the next
+                     ;; head, which may already be in the buffer. 101 is a
+                     ;; protocol switch, not an interim response.
+                     (when (and (>= code 100) (< code 200) (/= code 101))
+                       (consume (+ sep 4))
+                       (feed-head)
+                       (return-from feed-head))
                      (setf status code
                            headers (loop for line in (rest lines)
                                          for colon = (position #\: line)
@@ -274,7 +296,7 @@ chunked and close-delimited bodies are handled."
 
 (defun %http1-do-request (conn host port method path headers body
                           on-response on-error timeout cookie-jar verify
-                          on-data keep-alive)
+                          on-data keep-alive owner)
   "Send a request on CONN and feed the response through the framing parser."
   (declare (ignore verify))
   (let* ((cookie-header (%request-cookie-header cookie-jar host))
@@ -293,7 +315,7 @@ chunked and close-delimited bodies are handled."
                       (when timer (ignore-errors (cl-pnet:timer-stop timer)))
                       (%process-response-headers resp-headers cookie-jar host)
                       (if (%keep-alive-p resp-headers keep-alive)
-                          (%pool-put host port conn)
+                          (%pool-put host port conn owner)
                           (cl-pnet:close-connection conn))
                       (when on-response
                         (funcall on-response status resp-headers body-str))))
@@ -302,7 +324,7 @@ chunked and close-delimited bodies are handled."
                     (unless delivered
                       (setf delivered t)
                       (when timer (ignore-errors (cl-pnet:timer-stop timer)))
-                      (%pool-remove host port conn)
+                      (%pool-remove host port conn owner)
                       (cl-pnet:close-connection conn)
                       (when on-error (funcall on-error reason)))))))
     (setf timer
@@ -312,23 +334,27 @@ chunked and close-delimited bodies are handled."
              (lambda ()
                (unless delivered
                  (setf delivered t)
-                 (%pool-remove host port conn)
+                 (%pool-remove host port conn owner)
                  (cl-pnet:close-connection conn)
                  (when on-error
                    (funcall on-error
                             (make-condition 'error
                                             :format-control "request timeout"))))))))
-    (cl-pnet:send-data conn (map '(vector (unsigned-byte 8)) #'char-code req)
-                       :on-error (lambda (e)
-                                   (%pool-remove host port conn)
-                                   (cl-pnet:close-connection conn)
-                                   (when on-error (funcall on-error e))))
+    ;; Install the reader before sending. On a kept-alive connection the
+    ;; previous request's reader is still attached until this replaces it, and
+    ;; a response that arrives first would be consumed by the finished parser
+    ;; and lost.
     (cl-pnet:tcp-read conn
                       (lambda (data)
                         (if (null data)
                             (progn (funcall parser nil t)
                                    (cl-pnet:close-connection conn))
-                            (funcall parser data nil))))))
+                            (funcall parser data nil))))
+    (cl-pnet:send-data conn (map '(vector (unsigned-byte 8)) #'char-code req)
+                       :on-error (lambda (e)
+                                   (%pool-remove host port conn owner)
+                                   (cl-pnet:close-connection conn)
+                                   (when on-error (funcall on-error e))))))
 
 (defun %http1-request-raw (method url &key headers body on-response on-error
                                       timeout cookie-jar verify on-data proxy
@@ -360,7 +386,8 @@ chunked and close-delimited bodies are handled."
                                  :server-name server-name
                                  :connect-address address))
            (lambda (e) (when on-error (funcall on-error e))))))
-      (let ((connect-host (or connect-address host)))
+      (let ((connect-host (or connect-address host))
+            (owner (%current-thread)))
         (when (string= scheme "https")
           (return-from %http1-request-raw
             (%http1-request-https method url
@@ -371,16 +398,16 @@ chunked and close-delimited bodies are handled."
                                   :ca-certificates ca-certificates
                                   :server-name server-name
                                   :connect-address connect-address)))
-        (let ((pooled (when keep-alive (%pool-get host port))))
+        (let ((pooled (when keep-alive (%pool-get host port owner))))
           (if pooled
               (%http1-do-request pooled host port method path headers body
                                  on-response on-error timeout cookie-jar verify
-                                 on-data keep-alive)
+                                 on-data keep-alive owner)
               (cl-pnet:tcp-connect connect-host port
                 :on-connect (lambda (conn)
                               (%http1-do-request conn host port method path headers body
                                                  on-response on-error timeout cookie-jar
-                                                 verify on-data keep-alive))
+                                                 verify on-data keep-alive owner))
                 :on-error (lambda (e)
                             (when on-error (funcall on-error e))))))))))
 

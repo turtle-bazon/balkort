@@ -31,7 +31,13 @@
   (url nil)
   (cookie-jar nil)
   (ca-certificates nil)
-  (server-name nil))
+  (server-name nil)
+  ;; Send-side flow control: the peer's window for this stream, and the
+  ;; request body not yet written because that window (or the connection
+  ;; window, or the max frame size) had no room.
+  (send-window 65535 :type integer)
+  (request-body nil)
+  (request-body-offset 0))
 
 (defstruct h2-conn
   (host nil)
@@ -46,28 +52,61 @@
   ;; HEADERS + CONTINUATION reassembly
   (header-block (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
   (header-stream-id nil)
-  (header-end-stream nil))
+  (header-end-stream nil)
+  ;; The pool key includes the security settings, so a connection opened with
+  ;; one trust policy is never reused under another.
+  (pool-key nil)
+  ;; The caller thread whose pool owns this connection. The read callbacks
+  ;; run on the connection's event loop, which is not necessarily the caller
+  ;; thread, so the put must use the owner recorded at creation.
+  (pool-owner nil))
 
-(defparameter *h2-pool* (make-hash-table :test 'equal))
+(defparameter *h2-pools*
+  (cl-cht:make-cht :test 'eq :size 16 :mode :auto)
+  "Caller thread -> that thread's idle h2 connections.
 
-(defun %h2-pool-key (host port) (format nil "~A:~A" host port))
+A connection belongs to its event loop, so pooling across worker loops would
+reuse a connection on the wrong loop.")
 
-(defun %h2-pool-get (host port)
-  (let ((key (%h2-pool-key host port)))
-    (let ((conn (pop (gethash key *h2-pool*))))
-      (when (and conn (h2-conn-closed conn))
-        (setf conn nil))
-      conn)))
+(defun %current-thread ()
+  (bt:current-thread))
 
-(defun %h2-pool-put (host port conn)
-  (when (not (h2-conn-closed conn))
-    (let ((key (%h2-pool-key host port)))
-      (push conn (gethash key *h2-pool*)))))
+(defun %h2-pool-for (owner)
+  (or (cl-cht:cht-gethash owner *h2-pools*)
+      (setf (cl-cht:cht-gethash owner *h2-pools*)
+            (make-hash-table :test 'equal))))
 
-(defun %h2-pool-remove (host port conn)
-  (let ((key (%h2-pool-key host port)))
-    (setf (gethash key *h2-pool*)
-          (remove conn (gethash key *h2-pool*) :test #'eq))))
+(defun %h2-pool-key (host port use-tls verify server-name ca-certificates)
+  (format nil "~A:~A|~A|~A|~A|~S"
+          host port
+          (if use-tls "tls" "h2c")
+          (if verify "verify" "insecure")
+          (or server-name "")
+          ca-certificates))
+
+(defun %h2-pool-get (key owner)
+  (let* ((pool (%h2-pool-for owner))
+         (lst (gethash key pool)))
+    (when lst
+      (let ((conn (first lst)))
+        (setf (gethash key pool) (rest lst))
+        (unless (h2-conn-closed conn)
+          conn)))))
+
+(defun %h2-pool-put (conn)
+  (let ((key (h2-conn-pool-key conn))
+        (owner (h2-conn-pool-owner conn)))
+    (when (and key owner (not (h2-conn-closed conn)))
+      (let ((pool (%h2-pool-for owner)))
+        (push conn (gethash key pool))))))
+
+(defun %h2-pool-remove (conn)
+  (let ((key (h2-conn-pool-key conn))
+        (owner (h2-conn-pool-owner conn)))
+    (when (and key owner)
+      (let ((pool (%h2-pool-for owner)))
+        (setf (gethash key pool)
+              (remove conn (gethash key pool) :test #'eq))))))
 
 ;;; ---- URL parsing ----
 
@@ -117,7 +156,7 @@
                    (when oe (funcall oe reason)))))
              (h2-conn-streams conn))
     (clrhash (h2-conn-streams conn))
-    (%h2-pool-remove (h2-conn-host conn) (h2-conn-port conn) conn)
+    (%h2-pool-remove conn)
     (let ((target (h2-conn-tcp-conn conn)))
       (when target
         (if (h2-conn-use-tls conn)
@@ -135,7 +174,7 @@
                  (ignore-errors (cl-pnet:timer-stop (h2-stream-timer stream))))))
            (h2-conn-streams conn))
   (clrhash (h2-conn-streams conn))
-  (%h2-pool-remove (h2-conn-host conn) (h2-conn-port conn) conn)
+  (%h2-pool-remove conn)
   (let ((target (h2-conn-tcp-conn conn)))
     (when target
       (if (h2-conn-use-tls conn)
@@ -237,7 +276,7 @@
                        (nreverse (copy-list (h2-stream-response-trailers stream))))))))
     (remhash (h2-stream-stream-id stream) (h2-conn-streams conn))
     (when (zerop (hash-table-count (h2-conn-streams conn)))
-      (%h2-pool-put (h2-conn-host conn) (h2-conn-port conn) conn))))
+      (%h2-pool-put conn))))
 
 (defun %process-header-block (conn stream end-stream-p)
   (let* ((conn-state (h2-conn-conn-state conn))
@@ -248,13 +287,20 @@
         (dolist (h decoded)
           (push (cons (first h) (second h))
                 (h2-stream-response-trailers stream)))
-        (dolist (h decoded)
-          (if (string-equal (car h) ":status")
-              (setf (car (h2-stream-status stream))
-                    (parse-integer (second h)))
-              (push (cons (first h) (second h))
-                    (h2-stream-response-headers stream)))))
-    (when end-stream-p
+        (let* ((status-entry (find ":status" decoded
+                                   :key #'first :test #'string-equal))
+               (code (and status-entry
+                          (handler-case (parse-integer (second status-entry))
+                            (error () nil))))
+               ;; 1xx is interim; 101 is a protocol switch, not interim.
+               (interim (and code (>= code 100) (< code 200) (/= code 101))))
+          (unless interim
+            (setf (car (h2-stream-status stream)) code)
+            (dolist (h decoded)
+              (unless (string-equal (car h) ":status")
+                (push (cons (first h) (second h))
+                      (h2-stream-response-headers stream)))))))
+    (when (and end-stream-p (car (h2-stream-status stream)))
       (unless (car (h2-stream-delivered stream))
         (setf (car (h2-stream-delivered stream)) t)
         (when (h2-stream-timer stream)
@@ -266,6 +312,120 @@
     (setf (fill-pointer block) 0)
     (loop for b across payload do (vector-push-extend b block))
     block))
+
+;;; ---- request body and frame payload helpers ----
+
+(defun %request-body-octets (stream)
+  (let ((body (h2-stream-body stream)))
+    (cond ((null body)
+           (make-array 0 :element-type '(unsigned-byte 8)))
+          ((stringp body)
+           (map '(vector (unsigned-byte 8)) #'char-code body))
+          ((typep body '(vector (unsigned-byte 8))) body)
+          (t (map '(vector (unsigned-byte 8)) #'char-code (princ-to-string body))))))
+
+(defun %authority-string (host port use-tls)
+  "The :authority value: the host, with the port only when it is not the
+scheme's default (RFC 9113 8.3.1)."
+  (if (or (and use-tls (= port 443)) (and (not use-tls) (= port 80)))
+      host
+      (format nil "~A:~A" host port)))
+
+(defun %window-add (window increment)
+  "WINDOW takes INCREMENT, kept inside the 31-bit range."
+  (min #x7FFFFFFF (+ window increment)))
+
+(defun %frame-headers-payload (payload flags)
+  "PAYLOAD without the pad-length/padding and priority fields of HEADERS."
+  (let ((start 0)
+        (end (length payload)))
+    (when (logtest flags balkort.h2:+flag-padded+)
+      (let ((pad (if (plusp (length payload)) (aref payload 0) 0)))
+        (incf start 1)
+        (decf end pad)))
+    (when (logtest flags balkort.h2:+flag-priority+)
+      (incf start 5))
+    (if (<= start end)
+        (subseq payload start (min end (length payload)))
+        (make-array 0 :element-type '(unsigned-byte 8)))))
+
+(defun %frame-data-payload (payload flags)
+  "PAYLOAD without the pad-length/padding of DATA."
+  (if (logtest flags balkort.h2:+flag-padded+)
+      (let ((pad (if (plusp (length payload)) (aref payload 0) 0)))
+        (if (and (plusp (length payload))
+                 (>= (- (length payload) 1 pad) 0))
+            (subseq payload 1 (- (length payload) pad))
+            (make-array 0 :element-type '(unsigned-byte 8))))
+      payload))
+
+(defun %flush-request-body (conn stream)
+  "Write as much of STREAM's request body as the peer's windows allow.
+
+Whatever does not fit stays on the stream; a WINDOW_UPDATE resumes it. The
+allowance is the smallest of the peer's max frame size, the connection send
+window and the stream send window."
+  (let ((body (h2-stream-request-body stream)))
+    (when body
+      (let ((conn-state (h2-conn-conn-state conn))
+            (stream-id (h2-stream-stream-id stream))
+            (total (length body))
+            (offset (h2-stream-request-body-offset stream)))
+        (loop
+          (let ((allowance
+                  (max 0 (min (balkort.h2stream:http2-connection-max-frame-size conn-state)
+                              (balkort.h2stream:http2-connection-remote-window-size conn-state)
+                              (h2-stream-send-window stream)))))
+            (when (or (>= offset total) (zerop allowance))
+              (return))
+            (let* ((n (min allowance (- total offset)))
+                   (last (= (+ offset n) total)))
+              (%send-frame
+               conn
+               (balkort.h2:make-frame
+                balkort.h2:+frame-data+ stream-id
+                (subseq body offset (+ offset n))
+                (if last balkort.h2:+flag-end-stream+ 0)))
+              (decf (balkort.h2stream:http2-connection-remote-window-size conn-state) n)
+              (decf (h2-stream-send-window stream) n)
+              (incf offset n))))
+        (setf (h2-stream-request-body-offset stream) offset)
+        (when (= offset total)
+          (setf (h2-stream-request-body stream) nil))))))
+
+(defun %apply-remote-settings (conn payload)
+  "Apply the peer's SETTINGS payload to the send side."
+  (let* ((conn-state (h2-conn-conn-state conn))
+         (old-window (balkort.h2stream:peer-initial-window-size conn-state))
+         (settings nil)
+         (max-frame nil)
+         (new-window nil))
+    (loop for pos from 0 below (length payload) by 6
+          when (<= (+ pos 6) (length payload))
+            do (let* ((id (+ (ash (aref payload pos) 8)
+                             (aref payload (1+ pos))))
+                      (value (+ (ash (aref payload (+ pos 2)) 24)
+                                (ash (aref payload (+ pos 3)) 16)
+                                (ash (aref payload (+ pos 4)) 8)
+                                (aref payload (+ pos 5)))))
+                 (push (list id value) settings)
+                 (case id
+                   (4 (setf new-window value))
+                   (5 (setf max-frame value)))))
+    (setf (balkort.h2stream:http2-connection-remote-settings conn-state) settings)
+    (when max-frame
+      (setf (balkort.h2stream:http2-connection-max-frame-size conn-state) max-frame))
+    (when new-window
+      (let ((delta (- new-window old-window)))
+        (maphash (lambda (stream-id stream)
+                   (declare (ignore stream-id))
+                   (incf (h2-stream-send-window stream) delta))
+                 (h2-conn-streams conn))))
+    ;; A larger window may let pending bodies move.
+    (maphash (lambda (stream-id stream)
+               (declare (ignore stream-id))
+               (%flush-request-body conn stream))
+             (h2-conn-streams conn))))
 
 (defun %process-frames (conn)
   (let ((buf (h2-conn-buf conn)))
@@ -281,10 +441,10 @@
                          (ftype (getf hdr :type))
                          (flags (getf hdr :flags)))
                      (cond
-                       ;; SETTINGS: nothing here depends on the peer's values,
-                       ;; but the ACK is required.
+                       ;; SETTINGS: apply the peer's send-side limits, then ACK.
                        ((= ftype 4)
                         (unless (logtest flags 1)
+                          (%apply-remote-settings conn payload)
                           (handler-case
                               (%send-frame
                                conn (balkort.h2:make-frame
@@ -298,9 +458,38 @@
                                conn (balkort.h2:make-frame
                                      balkort.h2:+frame-ping+ 0 payload 1))
                             (error () nil))))
-                       ((= ftype 8) nil)
-                       ;; GOAWAY: open streams will not finish, and waiting
-                       ;; for their timers is not an answer.
+                       ;; WINDOW_UPDATE: grow the send window and resume bodies.
+                       ((= ftype 8)
+                        (when (>= (length payload) 4)
+                          (let ((increment
+                                  (logand (logior (ash (aref payload 0) 24)
+                                                  (ash (aref payload 1) 16)
+                                                  (ash (aref payload 2) 8)
+                                                  (aref payload 3))
+                                          #x7FFFFFFF)))
+                            (when (plusp increment)
+                              (if (zerop stream-id)
+                                  (let ((conn-state (h2-conn-conn-state conn)))
+                                    (setf
+                                     (balkort.h2stream:http2-connection-remote-window-size
+                                      conn-state)
+                                     (%window-add
+                                      (balkort.h2stream:http2-connection-remote-window-size
+                                       conn-state)
+                                      increment)))
+                                  (let ((stream (gethash stream-id
+                                                         (h2-conn-streams conn))))
+                                    (when stream
+                                      (setf (h2-stream-send-window stream)
+                                            (%window-add
+                                             (h2-stream-send-window stream)
+                                             increment)))))
+                              (maphash
+                               (lambda (sid stream)
+                                 (declare (ignore sid))
+                                 (%flush-request-body conn stream))
+                               (h2-conn-streams conn))))))
+                       ;; GOAWAY: open streams will not finish.
                        ((= ftype 7)
                         (%h2-fail-connection
                          conn (make-condition
@@ -309,6 +498,9 @@
                        ((= ftype 3)
                         (let ((stream (gethash stream-id (h2-conn-streams conn))))
                           (when stream
+                            (when (h2-stream-timer stream)
+                              (ignore-errors
+                                (cl-pnet:timer-stop (h2-stream-timer stream))))
                             (unless (car (h2-stream-delivered stream))
                               (setf (car (h2-stream-delivered stream)) t)
                               (let ((oe (h2-stream-on-error stream)))
@@ -317,11 +509,14 @@
                                            (make-condition
                                             'error
                                             :format-control "stream reset")))))
-                            (remhash stream-id (h2-conn-streams conn)))))
+                            (remhash stream-id (h2-conn-streams conn))
+                            (when (zerop (hash-table-count (h2-conn-streams conn)))
+                              (%h2-pool-put conn)))))
                        ((= ftype 1)
                         (let ((stream (gethash stream-id (h2-conn-streams conn))))
                           (when stream
-                            (%reset-header-block conn payload)
+                            (%reset-header-block
+                             conn (%frame-headers-payload payload flags))
                             (setf (h2-conn-header-stream-id conn) stream-id
                                   (h2-conn-header-end-stream conn)
                                   (logtest flags balkort.h2:+flag-end-stream+))
@@ -332,7 +527,8 @@
                        ((= ftype 9)
                         (when (eql (h2-conn-header-stream-id conn) stream-id)
                           (let ((block (h2-conn-header-block conn)))
-                            (loop for b across payload do (vector-push-extend b block))
+                            (loop for b across payload
+                                  do (vector-push-extend b block))
                             (when (logtest flags balkort.h2:+flag-end-headers+)
                               (let ((stream (gethash stream-id
                                                      (h2-conn-streams conn))))
@@ -343,13 +539,15 @@
                        ((= ftype 0)
                         (let ((stream (gethash stream-id (h2-conn-streams conn))))
                           (when stream
-                            (when (plusp (length payload))
-                              (let ((on-data-cb (h2-stream-on-data stream)))
-                                (when on-data-cb
-                                  (funcall on-data-cb payload)))
-                              (loop for b across payload
-                                    do (vector-push-extend
-                                        b (h2-stream-response-body stream)))
+                            (let ((body (%frame-data-payload payload flags)))
+                              (when (plusp (length body))
+                                (let ((on-data-cb (h2-stream-on-data stream)))
+                                  (when on-data-cb
+                                    (funcall on-data-cb body)))
+                                (loop for b across body
+                                      do (vector-push-extend
+                                          b (h2-stream-response-body stream))))
+                              ;; Padding counts against the receive window too.
                               (%h2-note-window conn stream-id (length payload)))
                             (when (logtest flags balkort.h2:+flag-end-stream+)
                               (unless (car (h2-stream-delivered stream))
@@ -383,21 +581,15 @@
          (host (h2-stream-host stream))
          (use-tls (h2-stream-use-tls stream))
          (cookie-str (h2-stream-cookie-str stream))
-         (body (h2-stream-body stream))
-         (stream-id (h2-stream-stream-id stream))
-         (sender (if use-tls
-                     (lambda (target data) (cl-pnet-tls-client:tls-client-send (h2-conn-tcp-conn conn) data))
-                     (lambda (target data) (cl-pnet:send-data (h2-conn-tcp-conn conn) data))))
-         (target (h2-conn-tcp-conn conn)))
+         (body-octets (%request-body-octets stream))
+         (has-body (plusp (length body-octets)))
+         (stream-id (h2-stream-stream-id stream)))
     (let* ((req-headers
              (append (list (list ":method" method)
                            (list ":path" path)
                            (list ":scheme" (if use-tls "https" "http"))
-                           (list ":authority" host))
-                     ;; Caller headers were accepted by HTTP2-REQUEST and then
-                     ;; ignored, so a request that needed Content-Type (DoH, for
-                     ;; one) went out without it. Normalise both shapes: a cons
-                     ;; (name . value) and a two-element list (name value).
+                           (list ":authority"
+                                 (%authority-string host (h2-conn-port conn) use-tls)))
                      (mapcar (lambda (h)
                                (if (consp (cdr h))
                                    (list (car h) (second h))
@@ -406,15 +598,17 @@
                      (when cookie-str (list (list "cookie" cookie-str)))))
            (hpack-ctx (balkort.h2stream:http2-connection-hpack-encode-context conn-state))
            (header-block (balkort.hpack:encode-headers hpack-ctx req-headers)))
-      (funcall sender target (balkort.h2:encode-frame
-                              (balkort.h2:make-frame balkort.h2:+frame-headers+ stream-id header-block
-                                                       (if body balkort.h2:+flag-end-headers+
-                                                           (logior balkort.h2:+flag-end-headers+ balkort.h2:+flag-end-stream+))))))
-    (when body
-      (let ((body-bytes (if (stringp body) (map '(vector (unsigned-byte 8)) #'char-code body) body)))
-        (funcall sender target (balkort.h2:encode-frame
-                                (balkort.h2:make-frame balkort.h2:+frame-data+ stream-id body-bytes
-                                                         balkort.h2:+flag-end-stream+)))))))
+      (%send-frame
+       conn
+       (balkort.h2:make-frame
+        balkort.h2:+frame-headers+ stream-id header-block
+        (if has-body
+            balkort.h2:+flag-end-headers+
+            (logior balkort.h2:+flag-end-headers+ balkort.h2:+flag-end-stream+)))))
+    (when has-body
+      (setf (h2-stream-request-body stream) body-octets
+            (h2-stream-request-body-offset stream) 0)
+      (%flush-request-body conn stream))))
 
 (defun %h2-send-preface (conn)
   "Send the client connection preface and our SETTINGS on CONN."
@@ -445,17 +639,22 @@
 (defun http2-request-on-client (client method host port path
                                 &key headers body on-response on-error on-data
                                      timeout cookie-jar verify
+                                     ca-certificates server-name
                                      (follow-redirects nil) (max-redirects 0)
                                      (retries 0))
   "Send METHOD PATH to HOST:PORT over the already-open TLS CLIENT whose ALPN
 negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
 :CLOSE. The connection is fresh; the caller owns redirects and pooling."
-  (declare (ignore verify))
-  (let* ((conn (make-h2-conn :host host :port port :use-tls t
+  (let* ((conn-state (balkort.h2stream:make-http2-connection))
+         (pool-key (%h2-pool-key host port t verify server-name ca-certificates))
+         (conn (make-h2-conn :host host :port port :use-tls t
                              :tcp-conn client
-                             :conn-state (balkort.h2stream:make-http2-connection)))
+                             :pool-key pool-key
+                             :pool-owner (%current-thread)
+                             :conn-state conn-state))
          (stream (make-h2-stream
                   :stream-id 1
+                  :send-window (balkort.h2stream:peer-initial-window-size conn-state)
                   :status (list nil)
                   :response-body (make-array 0 :element-type '(unsigned-byte 8)
                                                :adjustable t :fill-pointer 0)
@@ -528,9 +727,14 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                           :connect-address address))
          (lambda (e) (when on-error (funcall on-error e))))))
     (let* ((use-tls (or tls (string= scheme "https")))
-           (conn (or (%h2-pool-get host port)
+           (pool-key (%h2-pool-key host port use-tls verify server-name
+                                    ca-certificates))
+           (owner (%current-thread))
+           (conn (or (%h2-pool-get pool-key owner)
                      (make-h2-conn
                       :host host :port port :use-tls use-tls
+                      :pool-key pool-key
+                      :pool-owner owner
                       :conn-state (balkort.h2stream:make-http2-connection))))
            (new-connection (null (h2-conn-tcp-conn conn)))
            (stream (make-h2-stream
@@ -561,6 +765,8 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                     :tls tls
                     :ca-certificates ca-certificates
                     :server-name server-name)))
+      (setf (h2-conn-pool-key conn) pool-key
+            (h2-conn-pool-owner conn) owner)
       (setf (gethash (h2-stream-stream-id stream) (h2-conn-streams conn)) stream)
       (setf (h2-conn-use-tls conn) use-tls)
       (labels ((retry-or-fail (reason)
