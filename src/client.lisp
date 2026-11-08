@@ -40,10 +40,23 @@
                      (if (string= scheme "https") 443 80))))
       (values scheme host port (if (string= path "") "/" path)))))
 
-(defun %absolute-url (base location)
-  (multiple-value-bind (scheme host port path) (%url-parts base)
-    (declare (ignore path))
-    (format nil "~A://~A:~A~A" scheme host port location)))
+(defun %resolve-location (base location)
+  "LOCATION from a redirect, absolute, or resolved against BASE."
+  (cond
+    ((search "://" location) location)
+    (t
+     (multiple-value-bind (scheme host port path) (%url-parts base)
+       (cond
+         ((and (>= (length location) 2)
+               (char= (aref location 0) #\/)
+               (char= (aref location 1) #\/))
+          (format nil "~A:~A" scheme location))
+         ((and (plusp (length location)) (char= (aref location 0) #\/))
+          (format nil "~A://~A:~A~A" scheme host port location))
+         (t
+          (let* ((slash (position #\/ path :from-end t))
+                 (dir (if slash (subseq path 0 (1+ slash)) "/")))
+            (format nil "~A://~A:~A~A~A" scheme host port dir location))))))))
 
 (defun %trim-space (string)
   (string-trim '(#\Space #\Tab) string))
@@ -182,10 +195,7 @@ cannot be made at all, drop the alternative and fall back to ALPN."
                                       (cdr (assoc "location" resp-headers
                                                   :test #'string-equal)))))
                    (if (and location (plusp max-redirects))
-                       (let ((next-url (if (and (plusp (length location))
-                                                (char= (aref location 0) #\/))
-                                           (%absolute-url url location)
-                                           location))
+                       (let ((next-url (%resolve-location url location))
                              (next-method (if (= status 303) "GET" method))
                              (next-headers (if (= status 303) nil headers))
                              (next-body (if (= status 303) nil body)))

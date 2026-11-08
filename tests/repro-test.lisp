@@ -618,3 +618,23 @@ one; trust is a property of the connection."
   "HTTP/2 uses the same idempotence rule as HTTP/1.1."
   (is (balkort.http2::%retryable-method-p "GET"))
   (is (not (balkort.http2::%retryable-method-p "POST"))))
+
+(test auto-relative-redirect
+  "The :AUTO path resolves a relative Location against the request URL."
+  (let ((app (lambda (env)
+               (if (string= (getf env :path-info) "/next")
+                   '(200 (:content-type "text/plain") ("ok"))
+                   '(302 (:location "next") ())))))
+    (with-app-loop (server app :alpn ("http/1.1"))
+      (let ((status nil) (body nil) (error nil)
+            (url (format nil "https://127.0.0.1:~A/start" port)))
+        (balkort:http-get url
+                          :verify nil :timeout 3
+                          :on-response (lambda (s h b &optional tr)
+                                         (declare (ignore h tr))
+                                         (setf status s body b))
+                          :on-error (lambda (e) (setf error e)))
+        (is (wait-until (lambda () (or status error)) 5))
+        (is (null error))
+        (is (eql 200 status))
+        (is (equal "ok" body))))))
