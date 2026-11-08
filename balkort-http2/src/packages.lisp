@@ -132,5 +132,5 @@
   (:use #:cl)
   (:import-from #:balkort.h2)
   (:export #:http2-request #:http2-request-on-client
-           #:http2-get #:http2-post))
+           #:http2-get #:http2-post #:http2-head #:http2-put #:http2-delete))
 
