@@ -1,7 +1,7 @@
 (in-package #:balkort.http3)
 
 ;;; HTTP/3 over QUIC for balkort. The QUIC transport is balkort-quic; the
-;;; request/response framing is cl-quic's H3 client. One connection serves one
+;;; request/response framing is cl-pnet-quic's H3 client. One connection serves one
 ;;; request here, which keeps the response callback unambiguous.
 
 (defun %parse-url (url)
@@ -80,7 +80,7 @@ the event loop must be running."
                        (unless finished
                          (stop-timers)
                          (let ((stream-id
-                                 (cl-quic:h3-client-request
+                                 (cl-pnet-quic:h3-client-request
                                   connection method path
                                   :headers (%headers headers)
                                   :body body

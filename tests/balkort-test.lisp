@@ -153,7 +153,7 @@ unified entry point is used, so this also checks the :VERSION :3 dispatch."
              (is (null error))
              (is (eql 200 status))
              (is (string= "ok" body)))
-        (ignore-errors (cl-quic:quic-server-stop sock))
+        (ignore-errors (cl-pnet-quic:quic-server-stop sock))
         (ignore-errors (cl-pnet:event-loop-stop))
         (ignore-errors (bt:join-thread loop-thread))))))
 
@@ -210,7 +210,7 @@ that origin is sent over QUIC. Bodies name the server that answered."
              (is (null error))
              (is (string= "h3" second-body)))
         (ignore-errors (pesekey.server:stop-tls-server server))
-        (ignore-errors (cl-quic:quic-server-stop sock))
+        (ignore-errors (cl-pnet-quic:quic-server-stop sock))
         (ignore-errors (cl-pnet:event-loop-stop))
         (ignore-errors (bt:join-thread loop-thread))))))
 

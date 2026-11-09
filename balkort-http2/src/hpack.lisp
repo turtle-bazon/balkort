@@ -545,7 +545,7 @@ buffer: these bytes come from the peer."
   "Huffman table (RFC 7541 Appendix B): vector[256] of (code . nbits).
 Code is the LSB-aligned integer value of the nbits-bit code. Same data as
 the QPACK decoder's table; kept here because pesekey does not depend on
-cl-quic."
+cl-pnet-quic."
 
 (defparameter *huffman-trie*
   (let ((nodes (make-array 32768 :element-type '(unsigned-byte 32)

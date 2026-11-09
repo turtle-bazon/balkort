@@ -603,14 +603,14 @@ one; trust is a property of the connection."
       (unwind-protect
            (progn
              (setf a (balkort.quic:connect "127.0.0.1" 1 :verify nil))
-             (is (eq t (cl-quic:quic-connection-allow-untrusted a)))
-             (is (null cl-quic:*quic-client-allow-untrusted*))
+             (is (eq t (cl-pnet-quic:quic-connection-allow-untrusted a)))
+             (is (null cl-pnet-quic:*quic-client-allow-untrusted*))
              (setf b (balkort.quic:connect
                       "127.0.0.1" 1 :verify t
                       :ca-certificates (cert "server-cert.pem")))
-             (is (eq nil (cl-quic:quic-connection-allow-untrusted b)))
+             (is (eq nil (cl-pnet-quic:quic-connection-allow-untrusted b)))
              (is (not (eq :inherit
-                          (cl-quic:quic-connection-trust-store b)))))
+                          (cl-pnet-quic:quic-connection-trust-store b)))))
         (ignore-errors (balkort.quic:close-connection a))
         (ignore-errors (balkort.quic:close-connection b))))))
 

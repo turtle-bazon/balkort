@@ -1,8 +1,8 @@
 (defsystem "balkort-quic"
-  :description "Async QUIC client transport for balkort, over cl-quic."
+  :description "Async QUIC client transport for balkort, over cl-pnet-quic."
   :version "0.0.1.0"
   :license "GPL-3.0"
-  :depends-on ("cl-quic" "cl-pnet")
+  :depends-on ("cl-pnet-quic" "cl-pnet")
   :serial t
   :components ((:module "src"
                 :serial t
