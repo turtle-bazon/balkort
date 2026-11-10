@@ -1,16 +1,30 @@
 (defsystem "balkort"
-  :description "Unified async HTTP client facade over balkort-http1,
-balkort-http2 and balkort-http3."
+  :description "Unified async HTTP client (HTTP/1.1, HTTP/2, HTTP/3) over cl-pnet."
   :version "0.0.1.0"
   :author "turtle"
   :license "GPL-3.0"
   :depends-on ("balkort-resolve"
                "cl-cht"
-               "balkort-http1"
-               "balkort-http2"
-               "balkort-http3")
+               "cl-pnet"
+               "cl-pnet-tls"
+               "cl-pnet-quic"
+               "cl-http1-codec"
+               "cl-http2-codec"
+               "flexi-streams"
+               "bordeaux-threads")
   :serial t
   :components ((:module "src"
                 :serial t
                 :components ((:file "packages")
+                             ;; HTTP/1.1 client
+                             (:file "http1-client")
+                             ;; HTTP/2 compatibility primitives (cl-http2-codec-backed)
+                             (:file "http2-hpack-compat")
+                             (:file "http2-frame-compat")
+                             (:file "http2-stream-compat")
+                             ;; HTTP/2 client
+                             (:file "http2-client")
+                             ;; HTTP/3 client
+                             (:file "http3-client")
+                             ;; Unified facade
                              (:file "client")))))
