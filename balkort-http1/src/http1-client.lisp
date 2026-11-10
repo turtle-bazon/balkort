@@ -359,7 +359,7 @@ chunked and close-delimited bodies are handled."
 (defun %http1-request-raw (method url &key headers body on-response on-error
                                       timeout cookie-jar verify on-data proxy
                                       (keep-alive t) ca-certificates server-name
-                                      connect-address)
+                                      connect-address resolver)
   (multiple-value-bind (scheme host0 port0 path0) (%parse-url url)
     (let* ((px (or proxy (uiop:getenv "HTTP_PROXY") (uiop:getenv "http_proxy")))
            (use-px (and px (string= scheme "http")))
@@ -384,8 +384,10 @@ chunked and close-delimited bodies are handled."
                                  :keep-alive keep-alive
                                  :ca-certificates ca-certificates
                                  :server-name server-name
-                                 :connect-address address))
-           (lambda (e) (when on-error (funcall on-error e))))))
+                                 :connect-address address
+                                 :resolver resolver))
+           (lambda (e) (when on-error (funcall on-error e)))
+           :resolver resolver)))
       (let ((connect-host (or connect-address host))
             (owner (%current-thread)))
         (when (string= scheme "https")
@@ -397,7 +399,8 @@ chunked and close-delimited bodies are handled."
                                   :verify verify :proxy proxy :on-data on-data
                                   :ca-certificates ca-certificates
                                   :server-name server-name
-                                  :connect-address connect-address)))
+                                  :connect-address connect-address
+                                  :resolver resolver)))
         (let ((pooled (when keep-alive (%pool-get host port owner))))
           (if pooled
               (%http1-do-request pooled host port method path headers body
@@ -420,7 +423,7 @@ chunked and close-delimited bodies are handled."
                                  (follow-redirects t) (max-redirects 5)
                                  timeout cookie-jar verify on-data proxy
                                  (keep-alive t) (retries 0) ca-certificates
-                                 server-name)
+                                 server-name resolver)
   "Async HTTP/1.1 request, following redirects when FOLLOW-REDIRECTS."
   (labels ((do-req (m u hdrs bd depth attempt)
              (%http1-request-raw m u
@@ -428,6 +431,7 @@ chunked and close-delimited bodies are handled."
                :verify verify :on-data on-data :proxy proxy
                :keep-alive keep-alive
                :ca-certificates ca-certificates :server-name server-name
+               :resolver resolver
                :on-response
                (lambda (status resp-headers body)
                  (if (and follow-redirects
@@ -511,7 +515,7 @@ owns redirects and pooling."
 (defun %http1-request-https (method url &key headers body on-response on-error
                                         timeout cookie-jar verify proxy on-data
                                         ca-certificates server-name
-                                        connect-address)
+                                        connect-address resolver)
   "HTTPS/1.1 variant of %http1-request-raw: negotiate http/1.1 explicitly."
   (declare (ignore proxy))
   (multiple-value-bind (scheme host port path) (%parse-url url)

@@ -705,7 +705,7 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                                    (keep-alive t) (tls nil)
                                    (follow-redirects t) (max-redirects 5)
                                    (retries 0) ca-certificates server-name
-                                   connect-address)
+                                   connect-address resolver)
   (declare (ignore keep-alive))
   (multiple-value-bind (scheme host port path) (%parse-url url)
     (when (and (null connect-address)
@@ -724,8 +724,10 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                           :max-redirects max-redirects :retries retries
                           :ca-certificates ca-certificates
                           :server-name server-name
-                          :connect-address address))
-         (lambda (e) (when on-error (funcall on-error e))))))
+                          :connect-address address
+                          :resolver resolver))
+         (lambda (e) (when on-error (funcall on-error e)))
+         :resolver resolver)))
     (let* ((use-tls (or tls (string= scheme "https")))
            (pool-key (%h2-pool-key host port use-tls verify server-name
                                     ca-certificates))

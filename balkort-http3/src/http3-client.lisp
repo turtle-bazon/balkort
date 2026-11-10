@@ -30,7 +30,7 @@ reads the value from the CDR, so a two-element list would hand it a list."
 
 (defun http3-request (method url &key headers body on-response on-error
                                  (timeout 5) (verify nil) server-name
-                                 ca-certificates connect-address)
+                                 ca-certificates connect-address resolver)
   "Send an HTTP/3 request asynchronously.
 
 ON-RESPONSE is called as (STATUS HEADERS BODY-STRING TRAILERS); ON-ERROR with
@@ -51,8 +51,10 @@ the event loop must be running."
                           :timeout timeout :verify verify
                           :server-name server-name
                           :ca-certificates ca-certificates
-                          :connect-address address))
-         (lambda (e) (when on-error (funcall on-error e))))))
+                          :connect-address address
+                          :resolver resolver))
+         (lambda (e) (when on-error (funcall on-error e)))
+         :resolver resolver)))
     (let ((connection (handler-case
                           (balkort.quic:connect (or connect-address host) port
                                                 :alpn '("h3")

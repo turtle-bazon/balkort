@@ -235,6 +235,212 @@ that origin is sent over QUIC. Bodies name the server that answered."
     (balkort::%note-alt-svc origin "example.test" '(("alt-svc" . "clear")))
     (is (null (cl-cht:cht-gethash origin balkort::*alt-svc*)))))
 
+(test resolver-numeric-host-passthrough
+  "Numeric and empty hosts are returned immediately without async resolution."
+  (let ((got nil) (err nil))
+    (balkort.resolve:resolve-host "127.0.0.1"
+                                  (lambda (a) (setf got a))
+                                  (lambda (e) (setf err e))
+                                  :resolver :system)
+    (is (string= "127.0.0.1" got))
+    (is (null err)))
+  (let ((got :none) (err nil))
+    (balkort.resolve:resolve-host "::1"
+                                  (lambda (a) (setf got a))
+                                  (lambda (e) (setf err e))
+                                  :resolver :system)
+    (is (string= "::1" got))
+    (is (null err)))
+  (let ((got :none) (err nil))
+    (balkort.resolve:resolve-host nil
+                                  (lambda (a) (setf got a))
+                                  (lambda (e) (setf err e)))
+    (is (null got))
+    (is (null err))))
+
+(test resolver-custom-function
+  "A custom resolver function receives host and delivers result via callback."
+  (let ((called nil) (got nil) (err nil))
+    (balkort.resolve:resolve-host "example.test"
+                                  (lambda (a) (setf got a))
+                                  (lambda (e) (setf err e))
+                                  :resolver (lambda (host on-success on-error)
+                                              (declare (ignore on-error))
+                                              (setf called host)
+                                              (funcall on-success "203.0.113.10")))
+    (is (string= "example.test" called))
+    (is (string= "203.0.113.10" got))
+    (is (null err))))
+
+(test resolver-system-async
+  ":SYSTEM resolves a hostname asynchronously on the event loop."
+  (let ((got nil) (err nil)
+        (loop-thread (bt:make-thread (lambda () (cl-pnet:event-loop-run))
+                                     :name "resolver-test-loop")))
+    (sleep 0.2)
+    (unwind-protect
+         (progn
+           (cl-cht:cht-remhash "localhost" balkort.resolve::*resolved*)
+           (balkort.resolve:resolve-host "localhost"
+                                         (lambda (a) (setf got a))
+                                         (lambda (e) (setf err e))
+                                         :resolver :system)
+           (is (wait-until (lambda () (or got err)) 5))
+           (is (null err))
+           (is (stringp got))
+           (is (plusp (length got))))
+      (ignore-errors (cl-pnet:event-loop-stop))
+      (ignore-errors (bt:join-thread loop-thread)))))
+
+(test resolver-dns-no-endpoint
+  ":DNS without an endpoint reports an error."
+  (let ((got nil) (err nil)
+        (old balkort.resolve::*dns-resolver-endpoint*))
+    (setf balkort.resolve::*dns-resolver-endpoint* nil)
+    (unwind-protect
+         (progn
+           (balkort.resolve:resolve-host "example.test"
+                                         (lambda (a) (setf got a))
+                                         (lambda (e) (setf err e))
+                                         :resolver :dns)
+           (is (null got))
+           (is (not (null err))))
+      (setf balkort.resolve::*dns-resolver-endpoint* old))))
+
+(defun %dns-a-rdata (dotted)
+  "4-byte RDATA for an IPv4 dotted-quad string."
+  (coerce (mapcar #'parse-integer
+                  (uiop:split-string dotted :separator '(#\.)))
+          '(vector (unsigned-byte 8))))
+
+(defun %start-test-dns-server (answers-fn)
+  "Start a UDP DNS server on 127.0.0.1:0. ANSWERS-FN takes (name qtype) and
+returns (values rdata ttl) or NIL for no answer. Returns (values socket port
+hit-counter stop-fn)."
+  (let* ((socket (cl-pnet:make-udp-socket "127.0.0.1" 0))
+         (port (cl-pnet:socket-bound-port socket))
+         (hits (list 0))
+         (running t))
+    (labels ((stop ()
+               (when running
+                 (setf running nil)
+                 (ignore-errors (cl-pnet:close-udp-socket socket))))
+             (handle (data peer)
+               (when running
+                 (incf (first hits))
+                 (handler-case
+                     (let* ((q (cl-pnet-dns:decode-dns-message data))
+                            (question (and q (first (cl-pnet-dns:dns-message-questions q))))
+                            (name (and question (cl-pnet-dns:dns-question-name question)))
+                            (qtype (and question (cl-pnet-dns:dns-question-type question))))
+                       (multiple-value-bind (rdata ttl) (funcall answers-fn name qtype)
+                         (let* ((answer (when rdata
+                                          (cl-pnet-dns:make-dns-rr
+                                           :name (or name "")
+                                           :type (or qtype cl-pnet-dns:+dns-type-a+)
+                                           :class cl-pnet-dns:+dns-class-in+
+                                           :ttl (or ttl 60)
+                                           :rdata rdata)))
+                                (resp (cl-pnet-dns:make-dns-message
+                                       :id (if q (cl-pnet-dns:dns-message-id q) 0)
+                                       :flags #x8180
+                                       :questions (if question (list question) nil)
+                                       :answers (if answer (list answer) nil)))
+                                (wire (cl-pnet-dns:encode-dns-message resp)))
+                           (ignore-errors (cl-pnet:send-to socket wire peer)))))
+                   (error () nil)))))
+      (cl-pnet:recv-data socket #'handle)
+      (values socket port hits #'stop))))
+
+(test resolver-dns-with-endpoint
+  ":DNS resolves via a UDP endpoint and caches the answer by TTL."
+  (let ((loop-thread (bt:make-thread (lambda () (cl-pnet:event-loop-run))
+                                     :name "resolver-dns-loop")))
+    (sleep 0.2)
+    (unwind-protect
+         (multiple-value-bind (sock port hits stop)
+             (%start-test-dns-server
+              (lambda (name qtype)
+                (declare (ignore qtype))
+                (when (string-equal name "cache.test")
+                  (values (%dns-a-rdata "203.0.113.7") 60))))
+           (declare (ignore sock))
+           (unwind-protect
+                (let* ((endpoint (cl-pnet-dns:make-dns-endpoint
+                                  :protocol :udp :host "127.0.0.1"
+                                  :port port :timeout 2))
+                       (key (list "cache.test" endpoint)))
+                  (cl-cht:cht-remhash key balkort.resolve::*dns-cache*)
+                  ;; First resolution goes to server.
+                  (let ((got nil) (err nil))
+                    (balkort.resolve:resolve-host "cache.test"
+                                                  (lambda (a) (setf got a))
+                                                  (lambda (e) (setf err e))
+                                                  :resolver (list :dns :endpoint endpoint))
+                    (is (wait-until (lambda () (or got err)) 5))
+                    (is (null err))
+                    (is (string= "203.0.113.7" got)))
+                  (is (plusp (first hits)))
+                  (let ((hits-after (first hits)))
+                    ;; Second resolution served from TTL cache.
+                    (let ((got nil) (err nil))
+                      (balkort.resolve:resolve-host "cache.test"
+                                                    (lambda (a) (setf got a))
+                                                    (lambda (e) (setf err e))
+                                                    :resolver (list :dns :endpoint endpoint))
+                      (is (wait-until (lambda () (or got err)) 2))
+                      (is (null err))
+                      (is (string= "203.0.113.7" got)))
+                    (is (= hits-after (first hits)))
+                    ;; Cached even after server stops.
+                    (funcall stop)
+                    (let ((got nil) (err nil))
+                      (balkort.resolve:resolve-host "cache.test"
+                                                    (lambda (a) (setf got a))
+                                                    (lambda (e) (setf err e))
+                                                    :resolver (list :dns :endpoint endpoint))
+                      (is (wait-until (lambda () (or got err)) 2))
+                      (is (null err))
+                      (is (string= "203.0.113.7" got)))))
+             (ignore-errors (funcall stop))))
+      (ignore-errors (cl-pnet:event-loop-stop))
+      (ignore-errors (bt:join-thread loop-thread)))))
+
+(test resolver-dns-default-endpoint
+  ":DNS uses *dns-resolver-endpoint* when no per-call endpoint is given."
+  (let ((loop-thread (bt:make-thread (lambda () (cl-pnet:event-loop-run))
+                                     :name "resolver-dns-default-loop"))
+        (old balkort.resolve::*dns-resolver-endpoint*))
+    (sleep 0.2)
+    (unwind-protect
+         (multiple-value-bind (sock port hits stop)
+             (%start-test-dns-server
+              (lambda (name qtype)
+                (declare (ignore qtype))
+                (when (string-equal name "default.test")
+                  (values (%dns-a-rdata "203.0.113.8") 30))))
+           (declare (ignore sock))
+           (unwind-protect
+                (let ((endpoint (cl-pnet-dns:make-dns-endpoint
+                                  :protocol :udp :host "127.0.0.1"
+                                  :port port :timeout 2)))
+                  (setf balkort.resolve::*dns-resolver-endpoint* endpoint)
+                  (cl-cht:cht-remhash (list "default.test" endpoint)
+                                      balkort.resolve::*dns-cache*)
+                  (let ((got nil) (err nil))
+                    (balkort.resolve:resolve-host "default.test"
+                                                  (lambda (a) (setf got a))
+                                                  (lambda (e) (setf err e))
+                                                  :resolver :dns)
+                    (is (wait-until (lambda () (or got err)) 5))
+                    (is (null err))
+                    (is (string= "203.0.113.8" got)))
+                  (is (plusp (first hits))))
+             (ignore-errors (funcall stop))))
+      (setf balkort.resolve::*dns-resolver-endpoint* old)
+      (ignore-errors (cl-pnet:event-loop-stop))
+      (ignore-errors (bt:join-thread loop-thread)))))
+
 (defun run-tests ()
 
   (let ((result (run 'balkort-suite)))
