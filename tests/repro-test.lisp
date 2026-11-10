@@ -602,17 +602,19 @@ one; trust is a property of the connection."
     (let ((a nil) (b nil))
       (unwind-protect
            (progn
-             (setf a (balkort.quic:connect "127.0.0.1" 1 :verify nil))
+             (setf a (cl-pnet-quic:quic-client-connect "127.0.0.1" 1 :alpn '("h3")))
+             (setf (cl-pnet-quic:quic-connection-allow-untrusted a) t)
              (is (eq t (cl-pnet-quic:quic-connection-allow-untrusted a)))
              (is (null cl-pnet-quic:*quic-client-allow-untrusted*))
-             (setf b (balkort.quic:connect
-                      "127.0.0.1" 1 :verify t
-                      :ca-certificates (cert "server-cert.pem")))
+             (setf b (cl-pnet-quic:quic-client-connect "127.0.0.1" 1 :alpn '("h3")))
+             (setf (cl-pnet-quic:quic-connection-allow-untrusted b) nil)
+             (setf (cl-pnet-quic:quic-connection-trust-store b)
+                   (list (cert "server-cert.pem")))
              (is (eq nil (cl-pnet-quic:quic-connection-allow-untrusted b)))
              (is (not (eq :inherit
                           (cl-pnet-quic:quic-connection-trust-store b)))))
-        (ignore-errors (balkort.quic:close-connection a))
-        (ignore-errors (balkort.quic:close-connection b))))))
+        (ignore-errors (cl-pnet-quic:quic-client-close a))
+        (ignore-errors (cl-pnet-quic:quic-client-close b))))))
 
 (test h2-retry-policy
   "HTTP/2 uses the same idempotence rule as HTTP/1.1."

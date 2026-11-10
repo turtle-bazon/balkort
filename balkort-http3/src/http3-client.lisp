@@ -1,8 +1,8 @@
 (in-package #:balkort.http3)
 
-;;; HTTP/3 over QUIC for balkort. The QUIC transport is balkort-quic; the
-;;; request/response framing is cl-pnet-quic's H3 client. One connection serves one
-;;; request here, which keeps the response callback unambiguous.
+;;; HTTP/3 over QUIC for balkort. The QUIC transport and request/response
+;;; framing come from cl-pnet-quic. One connection serves one request here,
+;;; which keeps the response callback unambiguous.
 
 (defun %parse-url (url)
   (let* ((scheme "http")
@@ -56,11 +56,18 @@ the event loop must be running."
          (lambda (e) (when on-error (funcall on-error e)))
          :resolver resolver)))
     (let ((connection (handler-case
-                          (balkort.quic:connect (or connect-address host) port
-                                                :alpn '("h3")
-                                                :server-name (or server-name host)
-                                                :verify verify
-                                                :ca-certificates ca-certificates)
+                          (let ((conn (cl-pnet-quic:quic-client-connect
+                                       (or connect-address host) port
+                                       :alpn '("h3")
+                                       :server-name (or server-name host))))
+                            (setf (cl-pnet-quic:quic-connection-allow-untrusted conn)
+                                  (not verify))
+                            (when ca-certificates
+                              (setf (cl-pnet-quic:quic-connection-trust-store conn)
+                                    (if (listp ca-certificates)
+                                        ca-certificates
+                                        (list ca-certificates))))
+                            conn)
                         (error () nil))))
       (if (null connection)
           (progn (when on-error (funcall on-error :connect-failed)) nil)
@@ -76,7 +83,7 @@ the event loop must be running."
                        (unless finished
                          (setf finished t)
                          (stop-timers)
-                         (balkort.quic:close-connection connection)
+                         (ignore-errors (cl-pnet-quic:quic-client-close connection))
                          (when callback (apply callback arguments))))
                      (send ()
                        (unless finished
@@ -96,7 +103,9 @@ the event loop must be running."
                              (finish on-error :stream-limit)))))
                      (poll ()
                        (cond (finished nil)
-                             ((balkort.quic:ready-p connection) (send))
+                             ((member (cl-pnet-quic:quic-connection-state connection)
+                                      '(:1rtt :confirmed))
+                              (send))
                              (t nil))))
               (setf poll-timer (cl-pnet:timer-start 0.01 0.01 #'poll))
               (when (and timeout (plusp timeout))
