@@ -108,22 +108,21 @@ and for the directory of a path-relative target."
     (nreverse result)))
 
 (defun %build-request (method path headers host body &key keep-alive)
-  (let ((lines (list (format nil "~A ~A HTTP/1.1" method path)
-                     (format nil "Host: ~A" host)
-                     (if keep-alive "Connection: keep-alive" "Connection: close"))))
-    (dolist (h headers)
-      (setf lines (append lines (list (format nil "~A: ~A" (car h) (cdr h))))))
-    (when body
-      (setf lines (append lines (list (format nil "Content-Length: ~A" (length body))))))
-    (with-output-to-string (out)
-      (dolist (l lines)
-        (write-string l out)
-        (write-char #\Return out)
-        (write-char #\Newline out))
-      (write-char #\Return out)
-      (write-char #\Newline out)
-      (when body
-        (write-string (if (stringp body) body (map 'string #'code-char body)) out)))))
+  "Serialize an HTTP/1.1 request via cl-http1-codec. Returns octets."
+  (let* ((body-octets (cond
+                        ((null body) nil)
+                        ((stringp body) (map '(vector (unsigned-byte 8)) #'char-code body))
+                        (t body)))
+         (all-headers (append (list (cons "Host" host)
+                                    (cons "Connection" (if keep-alive "keep-alive" "close")))
+                              (or headers '())))
+         (req (cl-http1-codec:%make-http-request
+               :method (string method)
+               :uri path
+               :version-major 1 :version-minor 1
+               :headers all-headers
+               :body body-octets)))
+    (cl-http1-codec:serialize-http-request req)))
 
 ;;; ---- response framing ----
 
@@ -350,7 +349,7 @@ chunked and close-delimited bodies are handled."
                             (progn (funcall parser nil t)
                                    (cl-pnet:close-connection conn))
                             (funcall parser data nil))))
-    (cl-pnet:send-data conn (map '(vector (unsigned-byte 8)) #'char-code req)
+    (cl-pnet:send-data conn req
                        :on-error (lambda (e)
                                    (%pool-remove host port conn owner)
                                    (cl-pnet:close-connection conn)
@@ -467,8 +466,7 @@ owns redirects and pooling."
   (declare (ignore verify keep-alive))
   (let* ((cookie-header (%request-cookie-header cookie-jar host))
          (all-headers (if cookie-header (append headers (list cookie-header)) headers))
-         (req (map '(vector (unsigned-byte 8)) #'char-code
-                   (%build-request method path all-headers host body)))
+         (req (%build-request method path all-headers host body))
          (delivered nil)
          (timer nil)
          (parser (make-http1-response-parser
