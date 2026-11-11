@@ -28,7 +28,9 @@
                              (:file "http2-client")
                              ;; HTTP/3 client
                              (:file "http3-client")
-                             ;; WebSocket over HTTP/3 Extended CONNECT (RFC 9220)
+                             ;; WebSocket (protocol-agnostic core + transports)
+                             (:file "websocket-core")
+                             (:file "websocket-h1")
                              (:file "websocket")
                              ;; Unified facade
                              (:file "client")))))
