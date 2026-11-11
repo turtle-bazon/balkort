@@ -441,6 +441,66 @@ hit-counter stop-fn)."
       (ignore-errors (cl-pnet:event-loop-stop))
       (ignore-errors (bt:join-thread loop-thread)))))
 
+(test websocket-h3-roundtrip
+  "WebSocket over HTTP/3 Extended CONNECT (RFC 9220): the balkort client
+completes the RFC 6455 handshake against a pesekey H3 server, echoes text and
+binary messages, and closes cleanly."
+  (multiple-value-bind (sock port)
+      (pesekey:start-quic-server
+       :address "127.0.0.1" :port 0
+       :cert-path (cert "server-cert.pem")
+       :key-path (cert "server-key.pem")
+       :app (lambda (env)
+              (if (and (string= (getf env :path-info) "/ws")
+                       (pesekey.websocket:websocket-request-p env))
+                  (pesekey.websocket:accept
+                   :on-message (lambda (c payload &key textp opcode)
+                                 (declare (ignore opcode))
+                                 (if textp
+                                     (pesekey.websocket:websocket-send-text c payload)
+                                     (pesekey.websocket:websocket-send-binary c payload))))
+                  '(200 (:content-type "text/plain") ("ok")))))
+    (let ((loop-thread (bt:make-thread (lambda () (cl-pnet:event-loop-run))
+                                       :name "balkort-ws-loop")))
+      (sleep 0.3)
+      (unwind-protect
+           (let ((opened nil) (text-msg nil) (bin-msg nil)
+                 (closed nil) (error nil)
+                 (ws nil)
+                 (url (format nil "wss://127.0.0.1:~A/ws" port)))
+             (setf ws
+                   (balkort:websocket-connect
+                    url
+                    :verify nil :timeout 8
+                    :on-open (lambda (w) (declare (ignore w)) (setf opened t))
+                    :on-message (lambda (w payload &key opcode textp)
+                                  (declare (ignore w opcode))
+                                  (if textp
+                                      (setf text-msg payload)
+                                      (setf bin-msg payload)))
+                    :on-close (lambda (w code reason)
+                                (declare (ignore w))
+                                (setf closed (list code reason)))
+                    :on-error (lambda (w e) (declare (ignore w)) (setf error e))))
+             (is (wait-until (lambda () (or opened error)) 8))
+             (is (null error))
+             (is (not (null opened)))
+             ;; TEXT echo
+             (balkort:websocket-send-text ws "hello")
+             (is (wait-until (lambda () text-msg) 5))
+             (is (string= "hello" text-msg))
+             ;; BINARY echo
+             (balkort:websocket-send-binary ws #(1 2 3 4))
+             (is (wait-until (lambda () bin-msg) 5))
+             (is (equalp #(1 2 3 4) bin-msg))
+             ;; Close: the server answers the close frame, the client sees it.
+             (balkort:websocket-close ws 1000 "bye")
+             (is (wait-until (lambda () closed) 5))
+             (is (consp closed)))
+        (ignore-errors (pesekey:stop-quic-server sock))
+        (ignore-errors (cl-pnet:event-loop-stop))
+        (ignore-errors (bt:join-thread loop-thread))))))
+
 (defun run-tests ()
 
   (let ((result (run 'balkort-suite)))

@@ -10,6 +10,8 @@
                "cl-pnet-quic"
                "cl-http1-codec"
                "cl-http2-codec"
+               "cl-base64"
+               "ironclad-unsafe"
                "flexi-streams"
                "bordeaux-threads")
   :serial t
@@ -26,5 +28,7 @@
                              (:file "http2-client")
                              ;; HTTP/3 client
                              (:file "http3-client")
+                             ;; WebSocket over HTTP/3 Extended CONNECT (RFC 9220)
+                             (:file "websocket")
                              ;; Unified facade
                              (:file "client")))))

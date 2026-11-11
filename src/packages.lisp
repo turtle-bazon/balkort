@@ -141,6 +141,20 @@
   (:use #:cl)
   (:export #:http3-request))
 
+;;; WebSocket client over HTTP/3 Extended CONNECT (RFC 9220)
+
+(defpackage #:balkort.websocket
+  (:use #:cl)
+  (:export #:websocket-connect
+           #:websocket-send-text
+           #:websocket-send-binary
+           #:websocket-send-ping
+           #:websocket-close
+           #:ws
+           #:ws-open
+           #:ws-closed
+           #:ws-subprotocol))
+
 ;;; Unified client facade
 
 (defpackage #:balkort
@@ -149,6 +163,9 @@
   (:import-from #:balkort.http2 #:http2-request
                 #:http2-get #:http2-post #:http2-head #:http2-put #:http2-delete)
   (:import-from #:balkort.http3 #:http3-request)
+  (:import-from #:balkort.websocket #:websocket-connect
+                #:websocket-send-text #:websocket-send-binary
+                #:websocket-send-ping #:websocket-close)
   (:export #:http-request
            #:http-get
            #:http-post
@@ -159,4 +176,9 @@
            #:http1-request
            #:http2-request #:http2-get #:http2-post
            #:http2-head #:http2-put #:http2-delete
-           #:http3-request))
+           #:http3-request
+           #:websocket-connect
+           #:websocket-send-text
+           #:websocket-send-binary
+           #:websocket-send-ping
+           #:websocket-close))
