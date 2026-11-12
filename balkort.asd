@@ -2,7 +2,7 @@
   :description "Unified async HTTP client (HTTP/1.1, HTTP/2, HTTP/3) over cl-pnet."
   :version "0.0.1.0"
   :author "turtle"
-  :license "GPL-3.0"
+  :license "GPL-3.0-or-later"
   :depends-on ("balkort-resolve"
                "cl-cht"
                "cl-pnet"
