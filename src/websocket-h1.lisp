@@ -3,6 +3,35 @@
 (defparameter +crlf+ (vector 13 10))
 (defparameter +crlfcrlf+ (vector 13 10 13 10))
 
+(defun %h1-response-head (head)
+  "Parse a raw HTTP/1.1 response head into (values status headers).
+HEAD is the text before the blank line that ends the head. STATUS is the
+numeric code off the first line, HEADERS an alist of downcased name/value
+strings - the shape ON-HANDSHAKE gets from the H3 transport, so a callback
+sees the same arguments whichever transport carried the handshake."
+  (let* ((crlf (format nil "~C~C" #\Return #\Linefeed))
+         (eol (search crlf head))
+         (status-line (subseq head 0 (or eol (length head))))
+         (first-space (position #\Space status-line))
+         (status (when first-space
+                   (parse-integer status-line :start (1+ first-space)
+                                  :end (position #\Space status-line
+                                                 :start (1+ first-space))
+                                  :junk-allowed t)))
+         (headers '())
+         (pos (if eol (+ eol 2) (length head))))
+    (loop while (< pos (length head))
+          do (let* ((next (search crlf head :start2 pos))
+                    (line (subseq head pos (or next (length head))))
+                    (colon (position #\: line)))
+               (setf pos (if next (+ next 2) (length head)))
+               (when colon
+                 (push (cons (string-downcase
+                              (string-trim " " (subseq line 0 colon)))
+                             (string-trim " " (subseq line (1+ colon))))
+                       headers))))
+    (values status (nreverse headers))))
+
 (defun %ws-connect-h1 (scheme host port path url orig-scheme is-tls
                         &key on-open on-message on-close on-error
                           on-handshake on-ping subprotocol
@@ -48,9 +77,13 @@
                (setf (ws-conn-open ws) t)
                (setf (ws-conn-handshake-done ws) t)
                (when on-open (ignore-errors (funcall on-open ws)))
-               (when (and data-after (plusp (length data-after)))
-                         (not (ws-conn-closed ws)))
-                 (ws-feed-data ws data-after)))
+               ;; Feed whatever rode along behind the handshake headers, but
+               ;; only while the connection is still open. The closed check was
+               ;; a second body form whose value was discarded, so a connection
+               ;; closed mid-handshake still got data pushed into it.
+               (when (and data-after (plusp (length data-after))
+                          (not (ws-conn-closed ws)))
+                 (ws-feed-data ws data-after))))
       (let* ((host-header (if (and port (not (or (and (not is-tls) (= port 80))
                                                    (and is-tls (= port 443)))))
                               (format nil "~A:~A" host port)
@@ -62,8 +95,10 @@
                                 (format s "~A: ~A\r\n" (car h) (cdr h)))))
              (req (format nil "GET ~A HTTP/1.1\r\nHost: ~A\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ~A\r\nSec-WebSocket-Version: 13\r\n~A\r\n"
                           path host-header key extra-headers)))
-        (flet ((on-raw-data (c data)
-                 (declare (ignore c))
+        ;; LABELS, not FLET: CONNECT-FN's :on-open/:on-connect callbacks take
+        ;; #'ON-RAW-DATA, and FLET sibling bindings cannot see each other -
+        ;; only LABELS makes a later binding visible to an earlier one.
+        (labels ((on-raw-data (c data)
                  (if upgraded
                      (ws-feed-data ws data)
                      (progn
@@ -79,6 +114,16 @@
                              (if (search "101" head-str)
                                  (progn
                                    (setf (fill-pointer header-buf) 0)
+                                   ;; The H3 transport reports the handshake
+                                   ;; response to ON-HANDSHAKE before ON-OPEN;
+                                   ;; do the same here with what the status line
+                                   ;; and headers say (RFC 6455 1.3).
+                                   (when on-handshake
+                                     (multiple-value-bind (status response-headers)
+                                         (%h1-response-head head-str)
+                                       (ignore-errors
+                                         (funcall on-handshake ws (or status 101)
+                                                  response-headers))))
                                    (start-raw c rest))
                                  (fail (list :handshake-rejected head-str)))))))))
                (connect-fn ()

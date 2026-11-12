@@ -706,7 +706,7 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                                    (follow-redirects t) (max-redirects 5)
                                    (retries 0) ca-certificates server-name
                                    connect-address resolver)
-  (declare (ignore keep-alive))
+
   (multiple-value-bind (scheme host port path) (%parse-url url)
     (when (and (null connect-address)
                (not (balkort.resolve:numeric-address-p host)))

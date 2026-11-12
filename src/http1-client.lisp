@@ -464,9 +464,15 @@ chunked and close-delimited bodies are handled."
 return a handler (EVENT ARGUMENT) for :DATA, :ERROR and :CLOSE. The caller
 owns redirects and pooling."
   (declare (ignore verify keep-alive))
-  (let* ((cookie-header (%request-cookie-header cookie-jar host))
+  ;; Host carries the port when it is not the scheme default: this is the
+  ;; TLS path, so the default is 443 (RFC 9110 4.3.4, 7.2). The cookie jar
+  ;; keys on the origin host name, so it keeps HOST alone.
+  (let* ((host-hdr (if (or (null port) (eql port 443))
+                       host
+                       (format nil "~A:~A" host port)))
+         (cookie-header (%request-cookie-header cookie-jar host))
          (all-headers (if cookie-header (append headers (list cookie-header)) headers))
-         (req (%build-request method path all-headers host body))
+         (req (%build-request method path all-headers host-hdr body))
          (delivered nil)
          (timer nil)
          (parser (make-http1-response-parser
@@ -516,6 +522,9 @@ owns redirects and pooling."
                                         connect-address resolver)
   "HTTPS/1.1 variant of %http1-request-raw: negotiate http/1.1 explicitly."
   (declare (ignore proxy))
+  ;; RESOLVER is not used here: %http1-request-raw already ran the
+  ;; resolution before calling in, passing the answer as CONNECT-ADDRESS.
+  (declare (ignore resolver))
   (multiple-value-bind (scheme host port path) (%parse-url url)
     (declare (ignore scheme))
     (let ((handler nil))

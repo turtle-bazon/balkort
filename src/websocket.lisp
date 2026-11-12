@@ -217,7 +217,7 @@
                           server-name ca-certificates
                           connect-address
                           (max-message-size (* 16 1024 1024)))
-  (declare (ignore scheme url orig-scheme is-tls on-open on-message on-close on-error
+  (declare (ignore scheme host port path url orig-scheme is-tls on-open on-message on-close on-error
                    on-handshake on-ping subprotocol headers timeout verify
                    server-name ca-certificates connect-address max-message-size))
   (error "HTTP/2 WebSocket transport not yet implemented in unified API"))
