@@ -152,7 +152,7 @@
                                         (cons "sec-websocket-version" "13"))
                                   (when subprotocol
                                     (list (cons "sec-websocket-protocol" subprotocol)))
-                                  (or headers '()))
+                                  headers)
                                  :callback
                                  (lambda (sid status response-headers
                                           &optional body)

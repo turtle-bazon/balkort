@@ -115,7 +115,7 @@ and for the directory of a path-relative target."
                         (t body)))
          (all-headers (append (list (cons "Host" host)
                                     (cons "Connection" (if keep-alive "keep-alive" "close")))
-                              (or headers '())))
+                              headers))
          (req (cl-http1-codec:%make-http-request
                :method (string method)
                :uri path

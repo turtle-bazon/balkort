@@ -50,13 +50,11 @@ sees the same arguments whichever transport carried the handshake."
                           :max-message-size max-message-size))
         (finished nil)
         (upgraded nil)
-        (poll-timer nil)
         (timeout-timer nil)
         (tcp-conn nil)
         (header-buf (make-array 0 :element-type '(unsigned-byte 8)
                                   :fill-pointer 0 :adjustable t)))
     (labels ((stop-timers ()
-               (when poll-timer (ignore-errors (cl-pnet:timer-stop poll-timer)))
                (when timeout-timer (ignore-errors (cl-pnet:timer-stop timeout-timer))))
              (fail (reason)
                (unless finished
