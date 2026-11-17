@@ -138,7 +138,9 @@ and for the directory of a path-relative target."
   "Serialize an HTTP/1.1 request via cl-http1-codec. Returns octets."
   (let* ((body-octets (cond
                         ((null body) nil)
-                        ((stringp body) (map '(vector (unsigned-byte 8)) #'char-code body))
+                        ;; UTF-8: CHAR-CODE failed on any character above
+                        ;; 255 and sent 128-255 as Latin-1
+                        ((stringp body) (flexi-streams:string-to-octets body :external-format :utf-8))
                         (t body)))
          (all-headers (append (list (cons "Host" host)
                                     (cons "Connection" (if keep-alive "keep-alive" "close")))
