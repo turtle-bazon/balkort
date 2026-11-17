@@ -10,6 +10,33 @@ A connection belongs to the event loop that created it. Pooling across psps
 worker loops would hand a connection to a thread whose loop does not own its
 read callback, so each caller keeps its own pool.")
 
+;;; Cancelling a request (BALKORT:CANCEL-REQUEST)
+;;;
+;;; HTTP-REQUEST returns a REQUEST-HANDLE and binds *REQUEST-HANDLE* while it
+;;; starts the exchange. Each stage that owns a transport records how to abort
+;;; it (NOTE-REQUEST-ABORT), and each stage that continues later in a callback
+;;; captured the handle and binds it again there. A cancel runs the newest
+;;; abort and stops every callback the caller gave.
+
+(defstruct request-handle
+  (cancelled nil)
+  (abort nil))
+
+(defvar *request-handle* nil
+  "The handle of the request being started, or NIL.")
+
+(defun note-request-abort (fn)
+  "FN closes the transport of the request being started; a cancel calls it.
+A request cancelled already is aborted at once."
+  (let ((h *request-handle*))
+    (when h
+      (if (request-handle-cancelled h)
+          (ignore-errors (funcall fn))
+          (setf (request-handle-abort h) fn)))))
+
+(defun %request-cancelled-p (h)
+  (and h (request-handle-cancelled h)))
+
 (defun %current-thread ()
   (bt:current-thread))
 
@@ -339,6 +366,12 @@ chunked and close-delimited bodies are handled."
                    (funcall on-error
                             (make-condition 'error
                                             :format-control "request timeout"))))))))
+    (note-request-abort (lambda ()
+                          (unless delivered
+                            (setf delivered t)
+                            (when timer (ignore-errors (cl-pnet:timer-stop timer)))
+                            (%pool-remove host port conn owner)
+                            (cl-pnet:close-connection conn))))
     ;; Install the reader before sending. On a kept-alive connection the
     ;; previous request's reader is still attached until this replaces it, and
     ;; a response that arrives first would be consumed by the finished parser
@@ -374,7 +407,10 @@ chunked and close-delimited bodies are handled."
         (return-from %http1-request-raw
           (balkort.resolve:resolve-host
            host
-           (lambda (address)
+           (let ((h *request-handle*))
+            (lambda (address)
+             (unless (%request-cancelled-p h)
+              (let ((*request-handle* h))
              (%http1-request-raw method url
                                  :headers headers :body body
                                  :on-response on-response :on-error on-error
@@ -384,7 +420,7 @@ chunked and close-delimited bodies are handled."
                                  :ca-certificates ca-certificates
                                  :server-name server-name
                                  :connect-address address
-                                 :resolver resolver))
+                                 :resolver resolver)))))
            (lambda (e) (when on-error (funcall on-error e)))
            :resolver resolver)))
       (let ((connect-host (or connect-address host))
@@ -405,13 +441,17 @@ chunked and close-delimited bodies are handled."
               (%http1-do-request pooled host port method path headers body
                                  on-response on-error timeout cookie-jar verify
                                  on-data keep-alive owner)
-              (cl-pnet:tcp-connect connect-host port
+              (let ((h *request-handle*))
+               (cl-pnet:tcp-connect connect-host port
                 :on-connect (lambda (conn)
-                              (%http1-do-request conn host port method path headers body
-                                                 on-response on-error timeout cookie-jar
-                                                 verify on-data keep-alive owner))
+                              (if (%request-cancelled-p h)
+                                  (cl-pnet:close-connection conn)
+                                  (let ((*request-handle* h))
+                                    (%http1-do-request conn host port method path headers body
+                                                       on-response on-error timeout cookie-jar
+                                                       verify on-data keep-alive owner))))
                 :on-error (lambda (e)
-                            (when on-error (funcall on-error e))))))))))
+                            (when on-error (funcall on-error e)))))))))))
 
 (defun %retryable-method-p (method)
   "Requests safe to resend after a failure: methods with no side effects."
@@ -424,7 +464,10 @@ chunked and close-delimited bodies are handled."
                                  (keep-alive t) (retries 0) ca-certificates
                                  server-name resolver)
   "Async HTTP/1.1 request, following redirects when FOLLOW-REDIRECTS."
+  (let ((h *request-handle*))
   (labels ((do-req (m u hdrs bd depth attempt)
+            (unless (%request-cancelled-p h)
+             (let ((*request-handle* h))
              (%http1-request-raw m u
                :headers hdrs :body bd :timeout timeout :cookie-jar cookie-jar
                :verify verify :on-data on-data :proxy proxy
@@ -454,8 +497,8 @@ chunked and close-delimited bodies are handled."
                  (if (and (< attempt retries) (%retryable-method-p m))
                      (cl-pnet:timer-start 1 0 (lambda ()
                                                 (do-req m u hdrs bd depth (1+ attempt))))
-                     (when on-error (funcall on-error e)))))))
-    (do-req method url headers body max-redirects 0)))
+                     (when on-error (funcall on-error e)))))))))
+    (do-req method url headers body max-redirects 0))))
 
 (defun http1-request-on-client (client method host port path
                                 &key headers body on-response on-error on-data
@@ -527,7 +570,9 @@ owns redirects and pooling."
   (declare (ignore resolver))
   (multiple-value-bind (scheme host port path) (%parse-url url)
     (declare (ignore scheme))
-    (let ((handler nil))
+    (let ((handler nil)
+          (h *request-handle*))
+     (let ((client
       (cl-pnet-tls-client:make-tls-client
        (or connect-address host) port
        :verify-mode (if verify :peer :none)
@@ -540,13 +585,15 @@ owns redirects and pooling."
        :alpn '("http/1.1")
        :on-open (lambda (c alpn)
                   (declare (ignore alpn))
+                  (if (%request-cancelled-p h)
+                      (ignore-errors (cl-pnet-tls-client:tls-client-close c))
                   (setf handler
                         (http1-request-on-client
                          c method host port path
                          :headers headers :body body
                          :on-response on-response :on-error on-error
                          :on-data on-data :timeout timeout
-                         :cookie-jar cookie-jar :verify verify)))
+                         :cookie-jar cookie-jar :verify verify))))
        :on-data (lambda (c data)
                   (declare (ignore c))
                   (when handler (funcall handler :data data)))
@@ -557,4 +604,9 @@ owns redirects and pooling."
                        (when on-error (funcall on-error e))))
        :on-close (lambda (c reason)
                    (declare (ignore c reason))
-                   (when handler (funcall handler :close nil)))))))
+                   (when handler (funcall handler :close nil))))))
+       (when client
+         (let ((*request-handle* h))
+           (note-request-abort
+            (lambda () (ignore-errors (cl-pnet-tls-client:tls-client-close client))))))
+       client))))
