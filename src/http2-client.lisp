@@ -320,9 +320,9 @@ reuse a connection on the wrong loop.")
     (cond ((null body)
            (make-array 0 :element-type '(unsigned-byte 8)))
           ((stringp body)
-           (map '(vector (unsigned-byte 8)) #'char-code body))
+           (flexi-streams:string-to-octets body :external-format :utf-8))
           ((typep body '(vector (unsigned-byte 8))) body)
-          (t (map '(vector (unsigned-byte 8)) #'char-code (princ-to-string body))))))
+          (t (flexi-streams:string-to-octets (princ-to-string body) :external-format :utf-8)))))
 
 (defun %authority-string (host port use-tls)
   "The :authority value: the host, with the port only when it is not the

@@ -656,3 +656,35 @@ stays, nothing comes after it, and the connection is closed."
       (is (wait-until (lambda () done)))
       (sleep 0.5)
       (is (null (car calls)) "callbacks after the cancel: ~S" (car calls)))))
+
+(test string-bodies-go-out-as-utf-8
+  "A string body is sent as UTF-8: characters above 255 used to fail in
+CHAR-CODE, and 128-255 went out as Latin-1."
+  (let* ((got (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+         (listener (cl-pnet:make-tcp-listener
+                    "127.0.0.1" 0
+                    :read-cb (lambda (conn data)
+                               (declare (ignore conn))
+                               (when data (loop for b across data do (vector-push-extend b got))))))
+         (port (cl-pnet:listener-bound-port listener))
+         (loop-thread (bt:make-thread (lambda () (cl-pnet:event-loop-run)) :name "utf8-loop"))
+         (body (format nil "ж~C✓" (code-char 233)))
+         (failed nil))
+    (sleep 0.3)
+    (unwind-protect
+         (progn
+           (cl-pnet:call-on-loop
+            (lambda ()
+              (handler-case
+                  (balkort:http-post (format nil "http://127.0.0.1:~A/" port)
+                                     :version :1.1 :body body
+                                     :on-error (lambda (e) (declare (ignore e))))
+                (error (e) (setf failed e)))))
+           (is (wait-until (lambda () (search (flexi-streams:string-to-octets body :external-format :utf-8) got)) 3)
+               "the body did not arrive as UTF-8")
+           (is (null failed) "sending failed: ~A" failed)
+           (is (search (map '(vector (unsigned-byte 8)) #'char-code "Content-Length: 7") got)
+               "Content-Length is not the UTF-8 length"))
+      (ignore-errors (cl-pnet:close-listener listener))
+      (ignore-errors (cl-pnet:event-loop-stop))
+      (ignore-errors (bt:join-thread loop-thread)))))
