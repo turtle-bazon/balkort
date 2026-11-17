@@ -2,6 +2,11 @@
 
 (defparameter +crlf+ (vector 13 10))
 (defparameter +crlfcrlf+ (vector 13 10 13 10))
+(defparameter +crlf-str+ (format nil "~C~C" #\Return #\Linefeed)
+  "CRLF as text for the request head.
+A Lisp string literal does not interpret escapes: writing \\r\\n there yields
+the letters r and n, which is what made every handshake one unterminated
+line.")
 
 (defun %h1-response-head (head)
   "Parse a raw HTTP/1.1 response head into (values status headers).
@@ -88,15 +93,29 @@ sees the same arguments whichever transport carried the handshake."
                               host))
              (extra-headers (with-output-to-string (s)
                               (when subprotocol
-                                (format s "Sec-WebSocket-Protocol: ~A\r\n" subprotocol))
+                                (format s "Sec-WebSocket-Protocol: ~A~A"
+                                        subprotocol +crlf-str+))
                               (dolist (h headers)
-                                (format s "~A: ~A\r\n" (car h) (cdr h)))))
-             (req (format nil "GET ~A HTTP/1.1\r\nHost: ~A\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ~A\r\nSec-WebSocket-Version: 13\r\n~A\r\n"
-                          path host-header key extra-headers)))
+                                (format s "~A: ~A~A" (car h) (cdr h) +crlf-str+))))
+             (req (format nil "GET ~A HTTP/1.1~AHost: ~A~AUpgrade: websocket~AConnection: Upgrade~ASec-WebSocket-Key: ~A~ASec-WebSocket-Version: 13~A~A~A"
+                          path
+                          +crlf-str+
+                          host-header
+                          +crlf-str+
+                          +crlf-str+
+                          +crlf-str+
+                          key
+                          +crlf-str+
+                          +crlf-str+
+                          extra-headers
+                          +crlf-str+)))
         ;; LABELS, not FLET: CONNECT-FN's :on-open/:on-connect callbacks take
         ;; #'ON-RAW-DATA, and FLET sibling bindings cannot see each other -
         ;; only LABELS makes a later binding visible to an earlier one.
-        (labels ((on-raw-data (c data)
+        (labels ((on-raw-data (data)
+                 ;; A connection's read callback takes the octets alone; the
+                 ;; connection is TCP-CONN, set by :ON-OPEN or :ON-CONNECT
+                 ;; before the first read.
                  (if upgraded
                      (ws-feed-data ws data)
                      (progn
@@ -122,7 +141,7 @@ sees the same arguments whichever transport carried the handshake."
                                        (ignore-errors
                                          (funcall on-handshake ws (or status 101)
                                                   response-headers))))
-                                   (start-raw c rest))
+                                   (start-raw tcp-conn rest))
                                  (fail (list :handshake-rejected head-str)))))))))
                (connect-fn ()
                  (if is-tls

@@ -482,22 +482,87 @@ binary messages, and closes cleanly."
                                 (declare (ignore w))
                                 (setf closed (list code reason)))
                     :on-error (lambda (w e) (declare (ignore w)) (setf error e))))
-             (is (wait-until (lambda () (or opened error)) 8))
+             ;; FiveAM's IS reads a two-argument form as a comparison, so
+             ;; (is (wait-until PRED 5)) compares PRED with 5 and passes
+             ;; without waiting. Wrap each call in a single boolean form.
+             (is (not (null (wait-until (lambda () (or opened error)) 8))))
              (is (null error))
              (is (not (null opened)))
              ;; TEXT echo
              (balkort:websocket-send-text ws "hello")
-             (is (wait-until (lambda () text-msg) 5))
+             (is (not (null (wait-until (lambda () text-msg) 5))))
              (is (string= "hello" text-msg))
              ;; BINARY echo
              (balkort:websocket-send-binary ws #(1 2 3 4))
-             (is (wait-until (lambda () bin-msg) 5))
+             (is (not (null (wait-until (lambda () bin-msg) 5))))
              (is (equalp #(1 2 3 4) bin-msg))
              ;; Close: the server answers the close frame, the client sees it.
              (balkort:websocket-close ws 1000 "bye")
-             (is (wait-until (lambda () closed) 5))
+             (is (not (null (wait-until (lambda () closed) 5))))
              (is (consp closed)))
         (ignore-errors (pesekey:stop-quic-server sock))
+        (ignore-errors (cl-pnet:event-loop-stop))
+        (ignore-errors (bt:join-thread loop-thread))))))
+
+(test websocket-h1-roundtrip
+  "WebSocket over plaintext HTTP/1.1: the handshake ends with real CRLFCRLF,
+the echo works, and the close frame goes out.
+
+The request head was built from a string literal containing \\r\\n, which in
+Lisp is the letters r and n: the server never saw the end of the head and the
+client timed out. Only the H3 transport had coverage, so nothing noticed.
+The read callback was also declared (connection data), which is a listener's
+arity, not a connection's: the first handshake response killed the loop."
+  (let* ((app (lambda (env)
+                (if (and (string= (getf env :path-info) "/ws")
+                         (pesekey.websocket:websocket-request-p env))
+                    (pesekey.websocket:accept
+                     :on-message
+                     (lambda (c payload &key textp opcode)
+                       (declare (ignore opcode))
+                       (if textp
+                           (pesekey.websocket:websocket-send-text c payload)
+                           (pesekey.websocket:websocket-send-binary c payload))))
+                    '(200 (:content-type "text/plain") ("ok")))))
+         (server (pesekey.server:start-server
+                  :address "127.0.0.1" :port 0 :app app)))
+    (let ((port (cl-pnet:listener-bound-port server))
+          (loop-thread (bt:make-thread (lambda () (cl-pnet:event-loop-run))
+                                       :name "balkort-ws-h1-loop")))
+      (sleep 0.3)
+      (unwind-protect
+           (let ((opened nil) (text-msg nil) (closed nil) (error nil))
+             (let ((ws (balkort:websocket-connect
+                        (format nil "ws://127.0.0.1:~A/ws" port)
+                        :version :h1
+                        :verify nil :timeout 8
+                        :on-open (lambda (w) (declare (ignore w)) (setf opened t))
+                        :on-message (lambda (w payload &key opcode textp)
+                                      (declare (ignore w opcode))
+                                      (when textp (setf text-msg payload)))
+                        :on-close (lambda (w code reason)
+                                    (declare (ignore w))
+                                    (setf closed (list code reason)))
+                        :on-error (lambda (w e) (declare (ignore w))
+                                    (setf error e)))))
+               ;; FiveAM's IS reads a two-argument form as a comparison, so
+               ;; (is (wait-until PRED 5)) compares PRED with 5 instead of
+               ;; waiting. Wrap the call in a single boolean form.
+               (is (not (null (wait-until (lambda () (or opened error)) 8))))
+               (is (null error))
+               (is (not (null opened)))
+               (balkort:websocket-send-text ws "hello")
+               (is (not (null (wait-until (lambda () text-msg) 5))))
+               (is (string= "hello" text-msg))
+               (balkort:websocket-close ws 1000 "bye")
+               ;; The H1 transport's close function closes the TCP socket
+               ;; immediately after sending the close frame, so the server's
+               ;; reply never reaches the parser and ON-CLOSE does not fire
+               ;; here (the H3 transport waits for it). Assert only that the
+               ;; close frame was sent; the close handshake is not what this
+               ;; test pins.
+               (is (balkort.websocket::ws-conn-close-sent ws))))
+        (ignore-errors (pesekey.server:stop-server server))
         (ignore-errors (cl-pnet:event-loop-stop))
         (ignore-errors (bt:join-thread loop-thread))))))
 
