@@ -571,3 +571,88 @@ arity, not a connection's: the first handshake response killed the loop."
   (let ((result (run 'balkort-suite)))
     (explain! result)
     (if (results-status result) 0 1)))
+
+;;; ---- cancelling a request ----
+;;; An LLM answer streams for minutes; the user who stops it must stop it at
+;;; the server too, and no callback may arrive after the cancel.
+
+(defmacro with-stalling-listener ((port closed &key send) &body body)
+  "A raw listener that answers with SEND (or nothing) and then stalls; CLOSED
+becomes T when the client closes its end. The loop runs in its own thread."
+  (let ((listener (gensym)) (loop-thread (gensym)))
+    `(let* ((,closed nil)
+            (,listener (cl-pnet:make-tcp-listener
+                        "127.0.0.1" 0
+                        :read-cb (lambda (conn data)
+                                   (cond ((null data) (setf ,closed t))
+                                         (,send (cl-pnet:send-data conn ,send))))))
+            (,port (cl-pnet:listener-bound-port ,listener))
+            (,loop-thread (bt:make-thread (lambda () (cl-pnet:event-loop-run))
+                                          :name "balkort-cancel-loop")))
+       (sleep 0.3)
+       (unwind-protect (progn ,@body)
+         (ignore-errors (cl-pnet:close-listener ,listener))
+         (ignore-errors (cl-pnet:event-loop-stop))
+         (ignore-errors (bt:join-thread ,loop-thread))))))
+
+(defun %start-get (url calls)
+  "Start a GET of URL on the loop; CALLS (a cons) collects every callback."
+  (let ((handle nil) (started nil))
+    (cl-pnet:call-on-loop
+     (lambda ()
+       (setf handle
+             (balkort:http-get url :version :1.1 :follow-redirects nil
+                                   :on-data (lambda (o) (push (list :data (length o)) (car calls)))
+                                   :on-response (lambda (&rest a) (declare (ignore a))
+                                                  (push :response (car calls)))
+                                   :on-error (lambda (e) (push (list :error e) (car calls))))
+             started t)))
+    (wait-until (lambda () started))
+    handle))
+
+(test cancel-stops-a-waiting-request
+  "A cancelled request calls nothing back and closes its connection."
+  (with-stalling-listener (port closed)
+    (let* ((calls (list nil))
+           (handle (%start-get (format nil "http://127.0.0.1:~A/" port) calls)))
+      (is (balkort:request-handle-p handle))
+      (sleep 0.3)
+      (cl-pnet:call-on-loop (lambda () (balkort:cancel-request handle)))
+      (is (wait-until (lambda () closed) 3) "the server never saw the close")
+      (sleep 0.3)
+      (is (null (car calls)) "callbacks after the cancel: ~S" (car calls))
+      (is-true (balkort:request-handle-cancelled handle)))))
+
+(test cancel-stops-a-streaming-response
+  "Cancelled part way through a streamed body: the data seen before the cancel
+stays, nothing comes after it, and the connection is closed."
+  (with-stalling-listener (port closed
+                           :send (map '(vector (unsigned-byte 8)) #'char-code
+                                      (format nil "HTTP/1.1 200 OK~C~CTransfer-Encoding: chunked~C~C~C~C5~C~Chello~C~C"
+                                              #\Return #\Newline #\Return #\Newline #\Return #\Newline
+                                              #\Return #\Newline #\Return #\Newline)))
+    (let* ((calls (list nil))
+           (handle (%start-get (format nil "http://127.0.0.1:~A/" port) calls)))
+      (is (wait-until (lambda () (find :data (car calls) :key (lambda (c) (and (consp c) (car c))))) 3)
+          "the first chunk never arrived")
+      (let ((before (length (car calls))))
+        (cl-pnet:call-on-loop (lambda () (balkort:cancel-request handle)))
+        (is (wait-until (lambda () closed) 3) "the server never saw the close")
+        (sleep 0.3)
+        (is (= before (length (car calls))) "callbacks after the cancel: ~S" (car calls))))))
+
+(test cancel-before-connecting
+  "Cancelled in the same loop turn that started it: no callback, ever."
+  (with-stalling-listener (port closed)
+    (let ((calls (list nil)) (done nil))
+      (cl-pnet:call-on-loop
+       (lambda ()
+         (balkort:cancel-request
+          (balkort:http-get (format nil "http://127.0.0.1:~A/" port)
+                            :version :1.1
+                            :on-response (lambda (&rest a) (declare (ignore a)) (push :response (car calls)))
+                            :on-error (lambda (e) (push (list :error e) (car calls)))))
+         (setf done t)))
+      (is (wait-until (lambda () done)))
+      (sleep 0.5)
+      (is (null (car calls)) "callbacks after the cancel: ~S" (car calls)))))

@@ -313,12 +313,24 @@ cannot be made at all, drop the alternative and fall back to ALPN."
                        (when on-error (funcall on-error reason)))))))
             (alpn-path))))))
 
+(defun cancel-request (handle)
+  "Cancel the request HANDLE (what HTTP-REQUEST returned): none of its
+callbacks runs after this, and its connection is closed - fully on the
+HTTP/1.1 path; over HTTP/2 and HTTP/3 the callbacks stop but the exchange
+runs on. Idempotent; call it on the loop's thread."
+  (when (and handle (not (request-handle-cancelled handle)))
+    (setf (request-handle-cancelled handle) t)
+    (let ((abort (balkort.http1::request-handle-abort handle)))
+      (setf (balkort.http1::request-handle-abort handle) nil)
+      (when abort (ignore-errors (funcall abort)))))
+  nil)
+
 (defun http-request (method url &key headers body on-response on-error
                                    timeout cookie-jar verify on-data proxy
                                    (keep-alive t) (follow-redirects t)
                                    (max-redirects 5) (retries 0)
                                    (version :auto) ca-certificates server-name resolver)
-  "Unified async HTTP request.
+  "Unified async HTTP request. Returns a REQUEST-HANDLE for CANCEL-REQUEST.
 
 VERSION is :AUTO (default), :1.1, :2 or :3. :AUTO offers \"h2\" and
 \"http/1.1\" through TLS ALPN over HTTPS, speaks the result, and follows an
@@ -327,6 +339,37 @@ Alt-Svc HTTP/3 advertisement on later requests; over HTTP it uses HTTP/1.1.
 
 HTTP/3 does not take a cookie jar, proxy, redirect or keep-alive policy in
 this client; only the connection-level keywords (:TIMEOUT, :VERIFY) apply."
+  (let* ((handle (balkort.http1::make-request-handle))
+         (*request-handle* handle)
+         (on-response (and on-response
+                           (lambda (&rest args)
+                             (unless (request-handle-cancelled handle)
+                               (apply on-response args)))))
+         (on-error (and on-error
+                        (lambda (&rest args)
+                          (unless (request-handle-cancelled handle)
+                            (apply on-error args)))))
+         (on-data (and on-data
+                       (lambda (&rest args)
+                         (unless (request-handle-cancelled handle)
+                           (apply on-data args))))))
+   (%http-request-start method url version
+                        :headers headers :body body
+                        :on-response on-response :on-error on-error
+                        :timeout timeout :cookie-jar cookie-jar :verify verify
+                        :on-data on-data :proxy proxy :keep-alive keep-alive
+                        :follow-redirects follow-redirects
+                        :max-redirects max-redirects :retries retries
+                        :ca-certificates ca-certificates
+                        :server-name server-name :resolver resolver)
+   handle))
+
+(defun %http-request-start (method url version &key headers body on-response on-error
+                                                 timeout cookie-jar verify on-data proxy
+                                                 keep-alive follow-redirects
+                                                 max-redirects retries
+                                                 ca-certificates server-name resolver)
+  "Start the exchange for HTTP-REQUEST, which made the handle."
   (if (eq version :auto)
       (multiple-value-bind (scheme host port path) (%url-parts url)
         (declare (ignore host port path))

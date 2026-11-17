@@ -2,7 +2,12 @@
 
 (defpackage #:balkort.http1
   (:use #:cl)
-  (:export #:http1-request
+  (:export #:*request-handle*
+           #:request-handle
+           #:request-handle-p
+           #:request-handle-cancelled
+           #:note-request-abort
+           #:http1-request
            #:http1-request-on-client))
 
 (defpackage #:balkort.h2
@@ -159,7 +164,9 @@
 
 (defpackage #:balkort
   (:use #:cl)
-  (:import-from #:balkort.http1 #:http1-request)
+  (:import-from #:balkort.http1 #:http1-request
+                #:*request-handle* #:request-handle #:request-handle-p
+                #:request-handle-cancelled #:note-request-abort)
   (:import-from #:balkort.http2 #:http2-request
                 #:http2-get #:http2-post #:http2-head #:http2-put #:http2-delete)
   (:import-from #:balkort.http3 #:http3-request)
@@ -167,6 +174,10 @@
                 #:websocket-send-text #:websocket-send-binary
                 #:websocket-send-ping #:websocket-close)
   (:export #:http-request
+           #:cancel-request
+           #:request-handle
+           #:request-handle-p
+           #:request-handle-cancelled
            #:http-get
            #:http-post
            #:http-head
