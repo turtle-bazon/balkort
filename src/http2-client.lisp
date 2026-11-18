@@ -2,6 +2,33 @@
 
 ;;; ---- connection pool ----
 
+;;; Error codes of GOAWAY and RST_STREAM (RFC 9113 section 7), for messages.
+(defparameter +h2-error-code-names+
+  #("NO_ERROR" "PROTOCOL_ERROR" "INTERNAL_ERROR" "FLOW_CONTROL_ERROR"
+    "SETTINGS_TIMEOUT" "STREAM_CLOSED" "FRAME_SIZE_ERROR" "REFUSED_STREAM"
+    "CANCEL" "COMPRESSION_ERROR" "CONNECT_ERROR" "ENHANCE_YOUR_CALM"
+    "INADEQUATE_SECURITY" "HTTP_1_1_REQUIRED"))
+
+(defun %payload-u32 (payload start)
+  "The big-endian 32-bit number at START of PAYLOAD, or NIL when short."
+  (when (and payload (<= (+ start 4) (length payload)))
+    (logior (ash (aref payload start) 24) (ash (aref payload (+ start 1)) 16)
+            (ash (aref payload (+ start 2)) 8) (aref payload (+ start 3)))))
+
+(defun %h2-error-code-name (code)
+  (cond ((null code) "no error code")
+        ((< code (length +h2-error-code-names+)) (aref +h2-error-code-names+ code))
+        (t (format nil "error code ~D" code))))
+
+(defun %h2-debug-text (payload start)
+  "GOAWAY's debug data from START as text, or NIL when there is none."
+  (when (and payload (< start (length payload)))
+    (ignore-errors
+     (let ((text (sb-ext:octets-to-string (coerce (subseq payload start (min (length payload) (+ start 200)))
+                                                  '(vector (unsigned-byte 8)))
+                                          :external-format :utf-8)))
+       (and (plusp (length text)) text)))))
+
 (defstruct h2-stream
   (stream-id 0)
   (status (list nil))
@@ -493,8 +520,11 @@ window and the stream send window."
                        ((= ftype 7)
                         (%h2-fail-connection
                          conn (make-condition
-                               'error
-                               :format-control "connection closed by GOAWAY")))
+                               'simple-error
+                               :format-control "connection closed by GOAWAY (~A~@[: ~A~])"
+                               :format-arguments
+                               (list (%h2-error-code-name (%payload-u32 payload 4))
+                                     (%h2-debug-text payload 8)))))
                        ((= ftype 3)
                         (let ((stream (gethash stream-id (h2-conn-streams conn))))
                           (when stream
@@ -507,8 +537,11 @@ window and the stream send window."
                                 (when oe
                                   (funcall oe
                                            (make-condition
-                                            'error
-                                            :format-control "stream reset")))))
+                                            'simple-error
+                                            :format-control "stream reset by the server (~A)"
+                                            :format-arguments
+                                            (list (%h2-error-code-name
+                                                   (%payload-u32 payload 0))))))))
                             (remhash stream-id (h2-conn-streams conn))
                             (when (zerop (hash-table-count (h2-conn-streams conn)))
                               (%h2-pool-put conn)))))
@@ -557,19 +590,21 @@ window and the stream send window."
                                     (cl-pnet:timer-stop (h2-stream-timer stream))))
                                 (%stream-complete stream conn))))))
                        (t nil))
-                     (incf pos (+ 9 flen)))))
+                     (incf pos (+ 9 flen))))))
       ;; Drop what was consumed, or the next read decodes HPACK blocks twice.
+      ;; After the loop: inside it, the first frame's compaction moved the
+      ;; rest of the buffer under POS, and every read handled one frame.
       (let ((remaining (- (length buf) pos)))
         (if (zerop remaining)
             (setf (fill-pointer buf) 0)
             (let ((tail (subseq buf pos)))
               (setf (fill-pointer buf) 0)
-              (loop for b across tail do (vector-push-extend b buf)))))))))
+              (loop for b across tail do (vector-push-extend b buf))))))))
 
 (defun %conn-read-data (conn data)
   (if (null data)
       (%h2-fail-connection
-       conn (make-condition 'error :format-control "connection closed"))
+       conn (make-condition 'simple-error :format-control "connection closed"))
       (progn
         (loop for b across data do (vector-push-extend b (h2-conn-buf conn)))
         (%process-frames conn))))
@@ -687,7 +722,7 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                  (%h2-abandon-connection conn)
                  (when on-error
                    (funcall on-error
-                            (make-condition 'error
+                            (make-condition 'simple-error
                                             :format-control "request timeout"))))))))
     (%h2-send-preface conn)
     (%send-request conn stream)
@@ -697,11 +732,11 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
         (:error (%h2-fail-connection conn argument))
         (:close (unless (h2-conn-closed conn)
                   (%h2-fail-connection
-                   conn (make-condition 'error
+                   conn (make-condition 'simple-error
                                         :format-control "connection closed"))))))))
 
 (defun http2-request (method url &key headers body on-response on-error
-                                   timeout cookie-jar verify on-data proxy
+                                   timeout cookie-jar (verify t) on-data proxy
                                    (keep-alive t) (tls nil)
                                    (follow-redirects t) (max-redirects 5)
                                    (retries 0) ca-certificates server-name
@@ -798,7 +833,7 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                  timeout 0
                  (lambda ()
                    (unless (car (h2-stream-delivered stream))
-                     (let ((reason (make-condition 'error
+                     (let ((reason (make-condition 'simple-error
                                                    :format-control "request timeout")))
                        (if (and (plusp retries)
                                 (%retryable-method-p method)
@@ -835,10 +870,21 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
             :hostname (or server-name host)
             :alpn (list "h2")
             :on-open (lambda (c alpn)
-                       (declare (ignore alpn))
                        (setf (h2-conn-tcp-conn conn) c)
-                       (%h2-send-preface conn)
-                       (%send-request conn stream))
+                       (if (equal alpn "h2")
+                           (progn
+                             (%h2-send-preface conn)
+                             (%send-request conn stream))
+                           ;; the server did not agree to HTTP/2: the
+                           ;; preface would be read as a bad HTTP/1.1
+                           ;; request, and its 400 answer as frames
+                           (progn
+                             (%h2-fail-connection
+                              conn (make-condition
+                                    'simple-error
+                                    :format-control "the server did not negotiate HTTP/2 (ALPN ~:[none~;~:*~S~]); use :version :auto or :1.1"
+                                    :format-arguments (list alpn)))
+                             (ignore-errors (cl-pnet-tls-client:tls-client-close c)))))
             :on-data (lambda (c data)
                        (declare (ignore c))
                        (%conn-read-data conn data)
@@ -851,7 +897,7 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                         (unless (h2-conn-closed conn)
                           (%h2-fail-connection
                            conn (make-condition
-                                 'error
+                                 'simple-error
                                  :format-control "connection closed"))))))
           (t
            (cl-pnet:tcp-connect
@@ -863,18 +909,18 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                           (cl-pnet:tcp-read
                            c (lambda (data) (%conn-read-data conn data))))
             :on-error (lambda (e) (retry-or-fail e)))))))))
-(defun http2-get (url &key headers on-response on-error timeout cookie-jar verify on-data proxy (follow-redirects t) (max-redirects 5) (retries 0))
+(defun http2-get (url &key headers on-response on-error timeout cookie-jar (verify t) on-data proxy (follow-redirects t) (max-redirects 5) (retries 0))
   (http2-request "GET" url :headers headers :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy :follow-redirects follow-redirects :max-redirects max-redirects :retries retries))
 
-(defun http2-post (url &key headers body on-response on-error timeout cookie-jar verify on-data proxy (follow-redirects t) (max-redirects 5) (retries 0))
+(defun http2-post (url &key headers body on-response on-error timeout cookie-jar (verify t) on-data proxy (follow-redirects t) (max-redirects 5) (retries 0))
   (http2-request "POST" url :headers headers :body body :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy :follow-redirects follow-redirects :max-redirects max-redirects :retries retries))
 
-(defun http2-head (url &key headers on-response on-error timeout cookie-jar verify on-data proxy (follow-redirects t) (max-redirects 5) (retries 0))
+(defun http2-head (url &key headers on-response on-error timeout cookie-jar (verify t) on-data proxy (follow-redirects t) (max-redirects 5) (retries 0))
   (http2-request "HEAD" url :headers headers :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy :follow-redirects follow-redirects :max-redirects max-redirects :retries retries))
 
-(defun http2-put (url &key headers body on-response on-error timeout cookie-jar verify on-data proxy (follow-redirects t) (max-redirects 5) (retries 0))
+(defun http2-put (url &key headers body on-response on-error timeout cookie-jar (verify t) on-data proxy (follow-redirects t) (max-redirects 5) (retries 0))
   (http2-request "PUT" url :headers headers :body body :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy :follow-redirects follow-redirects :max-redirects max-redirects :retries retries))
 
-(defun http2-delete (url &key headers body on-response on-error timeout cookie-jar verify on-data proxy (follow-redirects t) (max-redirects 5) (retries 0))
+(defun http2-delete (url &key headers body on-response on-error timeout cookie-jar (verify t) on-data proxy (follow-redirects t) (max-redirects 5) (retries 0))
   (http2-request "DELETE" url :headers headers :body body :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy :follow-redirects follow-redirects :max-redirects max-redirects :retries retries))
 

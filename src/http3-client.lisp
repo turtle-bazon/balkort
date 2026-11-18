@@ -29,7 +29,7 @@ reads the value from the CDR, so a two-element list would hand it a list."
           headers))
 
 (defun http3-request (method url &key headers body on-response on-error
-                                 (timeout 5) (verify nil) server-name
+                                 (timeout 5) (verify t) server-name
                                  ca-certificates connect-address resolver)
   "Send an HTTP/3 request asynchronously.
 

@@ -5,7 +5,7 @@
 
 (defun websocket-connect (url &key on-open on-message on-close on-error
                                  on-handshake on-ping subprotocol
-                                 headers (timeout 10) (verify nil)
+                                 headers (timeout 10) (verify t)
                                  server-name ca-certificates
                                  connect-address resolver
                                  (max-message-size (* 16 1024 1024))
@@ -98,7 +98,7 @@
 (defun %ws-connect-h3 (scheme host port path url orig-scheme is-tls
                         &key on-open on-message on-close on-error
                           on-handshake on-ping subprotocol
-                          headers (timeout 10) (verify nil)
+                          headers (timeout 10) (verify t)
                           server-name ca-certificates
                           connect-address
                           (max-message-size (* 16 1024 1024)))
@@ -213,7 +213,7 @@
 (defun %ws-connect-h2 (scheme host port path url orig-scheme is-tls
                         &key on-open on-message on-close on-error
                           on-handshake on-ping subprotocol
-                          headers (timeout 10) (verify nil)
+                          headers (timeout 10) (verify t)
                           server-name ca-certificates
                           connect-address
                           (max-message-size (* 16 1024 1024)))

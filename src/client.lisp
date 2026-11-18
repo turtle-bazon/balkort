@@ -326,7 +326,7 @@ runs on. Idempotent; call it on the loop's thread."
   nil)
 
 (defun http-request (method url &key headers body on-response on-error
-                                   timeout cookie-jar verify on-data proxy
+                                   timeout cookie-jar (verify t) on-data proxy
                                    (keep-alive t) (follow-redirects t)
                                    (max-redirects 5) (retries 0)
                                    (version :auto) ca-certificates server-name resolver)
@@ -338,7 +338,11 @@ Alt-Svc HTTP/3 advertisement on later requests; over HTTP it uses HTTP/1.1.
 :1.1, :2 and :3 pin the protocol.
 
 HTTP/3 does not take a cookie jar, proxy, redirect or keep-alive policy in
-this client; only the connection-level keywords (:TIMEOUT, :VERIFY) apply."
+this client; only the connection-level keywords (:TIMEOUT, :VERIFY) apply.
+
+:VERIFY (default T) checks the server's certificate against the system CA
+bundle, or :CA-CERTIFICATES, and its name; :VERIFY NIL accepts any
+certificate and is for tests and known self-signed peers only."
   (let* ((handle (balkort.http1::make-request-handle))
          (*request-handle* handle)
          (on-response (and on-response
@@ -410,7 +414,7 @@ this client; only the connection-level keywords (:TIMEOUT, :VERIFY) apply."
 starts the exchange and returns; the callback delivers the response."
   (apply #'http-request method url args))
 
-(defun http-get (url &key headers on-response on-error timeout cookie-jar verify
+(defun http-get (url &key headers on-response on-error timeout cookie-jar (verify t)
                          on-data proxy (keep-alive t) (follow-redirects t)
                          (max-redirects 5) (version :auto) ca-certificates server-name resolver)
   (http-request "GET" url :headers headers :on-response on-response
@@ -420,7 +424,7 @@ starts the exchange and returns; the callback delivers the response."
                 :max-redirects max-redirects :version version :ca-certificates ca-certificates :server-name server-name :resolver resolver))
 
 (defun http-post (url &key headers body on-response on-error timeout cookie-jar
-                          verify on-data proxy (keep-alive t) (follow-redirects t)
+                          (verify t) on-data proxy (keep-alive t) (follow-redirects t)
                           (max-redirects 5) (version :auto) ca-certificates server-name resolver)
   (http-request "POST" url :headers headers :body body
                 :on-response on-response :on-error on-error
@@ -429,7 +433,7 @@ starts the exchange and returns; the callback delivers the response."
                 :follow-redirects follow-redirects
                 :max-redirects max-redirects :version version :ca-certificates ca-certificates :server-name server-name :resolver resolver))
 
-(defun http-head (url &key headers on-response on-error timeout cookie-jar verify
+(defun http-head (url &key headers on-response on-error timeout cookie-jar (verify t)
                           on-data proxy (keep-alive t) (follow-redirects t)
                           (max-redirects 5) (version :auto) ca-certificates server-name resolver)
   (http-request "HEAD" url :headers headers :on-response on-response
@@ -439,7 +443,7 @@ starts the exchange and returns; the callback delivers the response."
                 :max-redirects max-redirects :version version :ca-certificates ca-certificates :server-name server-name :resolver resolver))
 
 (defun http-put (url &key headers body on-response on-error timeout cookie-jar
-                         verify on-data proxy (keep-alive t) (follow-redirects t)
+                         (verify t) on-data proxy (keep-alive t) (follow-redirects t)
                          (max-redirects 5) (version :auto) ca-certificates server-name resolver)
   (http-request "PUT" url :headers headers :body body
                 :on-response on-response :on-error on-error
@@ -449,7 +453,7 @@ starts the exchange and returns; the callback delivers the response."
                 :max-redirects max-redirects :version version :ca-certificates ca-certificates :server-name server-name :resolver resolver))
 
 (defun http-delete (url &key headers body on-response on-error timeout cookie-jar
-                            verify on-data proxy (keep-alive t) (follow-redirects t)
+                            (verify t) on-data proxy (keep-alive t) (follow-redirects t)
                             (max-redirects 5) (version :auto) ca-certificates server-name resolver)
   (http-request "DELETE" url :headers headers :body body
                 :on-response on-response :on-error on-error
