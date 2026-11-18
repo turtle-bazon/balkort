@@ -380,15 +380,20 @@ and return :OK or :ERROR."
         (loop for b across rest do (vector-push-extend b buf))
         (funcall on-frames srv conn frames)))))
 
-(defun raw-h2-server (scenario)
+(defun raw-h2-server (scenario &key on-close (alpn '("h2")))
+  "A TLS server answering with SCENARIO (server connection plaintext);
+ON-CLOSE, when given, is called with no arguments when a connection drops."
   (let* ((server (cl-pnet-tls-server:make-tls-server
                   :address "127.0.0.1" :port 0
                   :cert-path (cert "server-cert.pem")
                   :key-path (cert "server-key.pem")
-                  :alpn '("h2")
+                  :alpn alpn
                   :on-data (lambda (srv conn alpn plain)
                              (declare (ignore alpn))
-                             (funcall scenario srv conn plain))))
+                             (funcall scenario srv conn plain))
+                  :on-close (lambda (srv conn reason)
+                              (declare (ignore srv conn reason))
+                              (when on-close (funcall on-close)))))
          (port (cl-pnet-tls-server:tls-server-port server)))
     (teardown-after (lambda () (ignore-errors (cl-pnet-tls-server:close-tls-server server))))
     port))
@@ -1160,3 +1165,190 @@ split into legal DATA frames and resumed by WINDOW_UPDATE."
       (is (null error))
       (is (eql 200 status))
       (is (equal "ok" body)))))
+
+
+;;; ---- cancelling over HTTP/2 and :AUTO ----
+
+(defun h2-frames-of (frames type &optional stream-id)
+  (remove-if-not (lambda (f) (and (= (getf f :type) type)
+                                  (or (null stream-id) (= (getf f :stream-id) stream-id))))
+                 frames))
+
+(defun frame-u32 (payload)
+  (logior (ash (aref payload 0) 24) (ash (aref payload 1) 16)
+          (ash (aref payload 2) 8) (aref payload 3)))
+
+(defun streaming-h2-scenario (state &key (redirect-first nil))
+  "A server for the cancel tests. Each request stream gets a 200 and one DATA
+\"hello\", and stays open - unless REDIRECT-FIRST, when stream 1 gets a 302 to
+/next. A RST_STREAM from the client is recorded in STATE (:resets) and
+answered the way a server already sending answers: late DATA, then trailers
+whose header goes into the shared HPACK table. Every frame seen is kept in
+STATE (:frames)."
+  (let ((hpack (balkort.hpack:make-hpack-context))
+        (greeted nil))
+    (make-h2-accumulator
+     (lambda (srv conn frames)
+       (unless greeted
+         (setf greeted t)
+         (send-h2-frame srv conn (balkort.h2:make-frame balkort.h2:+frame-settings+ 0 #() 0)))
+       (dolist (f frames)
+         (push f (getf (car state) :frames))
+         (let ((sid (getf f :stream-id)))
+           (cond
+             ((= (getf f :type) balkort.h2:+frame-headers+)
+              (cond
+                ((and redirect-first (= sid 1))
+                 (send-h2-headers srv conn hpack sid
+                                  (list (list ":status" "302") (list "location" "/next"))
+                                  :end-stream t))
+                ((getf (car state) :resets)
+                 ;; a request after a cancelled one: its headers repeat
+                 ;; the trailer field, now an index into the HPACK table
+                 (send-h2-headers srv conn hpack sid
+                                  (list (list ":status" "200") (list "x-late" "after-reset")))
+                 (send-h2-frame srv conn (balkort.h2:make-frame balkort.h2:+frame-data+ sid
+                                                                (bytes "second")
+                                                                balkort.h2:+flag-end-stream+)))
+                (t
+                 (send-h2-headers srv conn hpack sid (list (list ":status" "200")))
+                 (send-h2-frame srv conn (balkort.h2:make-frame balkort.h2:+frame-data+ sid
+                                                                (bytes "hello") 0)))))
+             ((= (getf f :type) balkort.h2:+frame-rst-stream+)
+              (push (list sid (frame-u32 (getf f :payload))) (getf (car state) :resets))
+              (send-h2-frame srv conn (balkort.h2:make-frame balkort.h2:+frame-data+ sid
+                                                             (bytes "late data") 0))
+              (send-h2-headers srv conn hpack sid (list (list "x-late" "after-reset"))
+                               :end-stream t)))))))))
+
+(defun start-streaming-request (url calls &key (version :2))
+  "Start a streamed GET of URL on the loop; CALLS (a list in a cons) gets
+every callback. Returns a cons whose car becomes the handle."
+  (let ((box (list nil)))
+    (cl-pnet:call-on-loop
+     (lambda ()
+       (setf (car box)
+             (balkort:http-request
+              "GET" url :version version :verify nil
+              :on-data (lambda (d) (push (list :data (map 'string #'code-char d)) (car calls)))
+              :on-response (lambda (&rest a) (declare (ignore a)) (push :response (car calls)))
+              :on-error (lambda (e) (push (list :error e) (car calls)))))))
+    box))
+
+(defun saw-data-p (calls)
+  (find :data (car calls) :key (lambda (c) (and (consp c) (car c)))))
+
+(test h2-cancel-resets-the-stream
+  "Cancelling an HTTP/2 request resets its stream with CANCEL, so the server
+stops - before, only the callbacks stopped and the answer ran on to its end.
+What the server had already sent stays harmless: late DATA still opens the
+connection's window, late trailers are still decoded (HPACK's table is the
+connection's), and the next request on the pooled connection works."
+  (with-raw-loop
+    (let* ((state (list nil))
+           (port (raw-h2-server (streaming-h2-scenario state)))
+           (url (format nil "https://127.0.0.1:~A/" port))
+           (calls (list nil))
+           (box (start-streaming-request url calls)))
+      (is (wait-until (lambda () (saw-data-p calls)) 5) "no data: ~S" (car calls))
+      (let ((before (length (car calls))))
+        (cl-pnet:call-on-loop (lambda () (balkort:cancel-request (car box))))
+        (is (wait-until (lambda () (getf (car state) :resets)) 3) "no RST_STREAM was sent")
+        (is (equal '((1 8)) (getf (car state) :resets)) "reset: ~S" (getf (car state) :resets))
+        (is (wait-until (lambda () (h2-frames-of (getf (car state) :frames)
+                                                 balkort.h2:+frame-window-update+ 0))
+                        3)
+            "the late DATA did not give the connection its window back")
+        (sleep 0.3)
+        (is (= before (length (car calls))) "callbacks after the cancel: ~S" (car calls)))
+      ;; the same connection, from the pool
+      (let ((status nil) (headers nil) (body nil) (error nil))
+        (cl-pnet:call-on-loop
+         (lambda ()
+           (balkort:http-request "GET" url :version :2 :verify nil
+                                 :on-response (lambda (s h b &rest more)
+                                                (declare (ignore more))
+                                                (setf status s headers h body b))
+                                 :on-error (lambda (e) (setf error e)))))
+        (is (wait-until (lambda () (or status error)) 5))
+        (is (null error) "~A" error)
+        (is (eql 200 status))
+        (is (equal "second" body))
+        (is (equal "after-reset" (cdr (assoc "x-late" headers :test #'string-equal)))
+            "headers after the reset decoded wrong: ~S" headers)
+        (is (= 1 (length (h2-frames-of (getf (car state) :frames) balkort.h2:+frame-headers+ 3)))
+            "the second request did not reuse the connection")))))
+
+(test h2-cancel-while-connecting-sends-nothing
+  "A request cancelled before its connection opened sends no request: the
+connection is closed once it opens."
+  (with-raw-loop
+    (let* ((state (list nil))
+           (closed nil)
+           (port (raw-h2-server (streaming-h2-scenario state)
+                                :on-close (lambda () (setf closed t))))
+           (calls (list nil))
+           (done nil))
+      (cl-pnet:call-on-loop
+       (lambda ()
+         (balkort:cancel-request
+          (balkort:http-request "GET" (format nil "https://127.0.0.1:~A/" port)
+                                :version :2 :verify nil
+                                :on-response (lambda (&rest a) (declare (ignore a))
+                                               (push :response (car calls)))
+                                :on-error (lambda (e) (push (list :error e) (car calls)))))
+         (setf done t)))
+      (is (wait-until (lambda () done)))
+      (is (wait-until (lambda () closed) 5) "the connection was left open")
+      (is (null (h2-frames-of (getf (car state) :frames) balkort.h2:+frame-headers+))
+          "a request went out after the cancel")
+      (is (null (car calls)) "callbacks after the cancel: ~S" (car calls)))))
+
+(test auto-cancel-closes-the-connection
+  "Over :AUTO the request has a connection of its own: a cancel closes it.
+Cancelling used to stop only the callbacks on this path."
+  (with-raw-loop
+    (let* ((state (list nil))
+           (closed nil)
+           (port (raw-h2-server (streaming-h2-scenario state)
+                                :on-close (lambda () (setf closed t))))
+           (calls (list nil))
+           (box (start-streaming-request (format nil "https://127.0.0.1:~A/" port) calls
+                                         :version :auto)))
+      (is (wait-until (lambda () (saw-data-p calls)) 5) "no data: ~S" (car calls))
+      (let ((before (length (car calls))))
+        (cl-pnet:call-on-loop (lambda () (balkort:cancel-request (car box))))
+        (is (wait-until (lambda () closed) 3) "the server never saw the close")
+        (sleep 0.3)
+        (is (= before (length (car calls))) "callbacks after the cancel: ~S" (car calls))))))
+
+(test auto-cancel-follows-a-redirect
+  "A redirect is the same request: cancelling it resets the redirected
+exchange. The redirect used to start a request with a handle of its own,
+which nothing could cancel."
+  (with-raw-loop
+    (let* ((state (list nil))
+           (port (raw-h2-server (streaming-h2-scenario state :redirect-first t)))
+           (calls (list nil))
+           (box (start-streaming-request (format nil "https://127.0.0.1:~A/" port) calls
+                                         :version :auto)))
+      (is (wait-until (lambda () (saw-data-p calls)) 5) "no data: ~S" (car calls))
+      (cl-pnet:call-on-loop (lambda () (balkort:cancel-request (car box))))
+      (is (wait-until (lambda () (getf (car state) :resets)) 3) "the redirected stream was not reset")
+      (is (equal '((3 8)) (getf (car state) :resets)) "reset: ~S" (getf (car state) :resets)))))
+
+(test auto-streaming-stays-off-http3
+  "A request with ON-DATA does not follow an Alt-Svc h3 advertisement: the
+HTTP/3 client hands over a body only once complete. It goes over ALPN."
+  (with-raw-loop
+    (let* ((state (list nil))
+           (port (raw-h2-server (streaming-h2-scenario state)))
+           (calls (list nil)))
+      ;; an advertisement for a port nothing listens on
+      (setf (cl-cht:cht-gethash (balkort::%origin-key "127.0.0.1" port) balkort::*alt-svc*)
+            (list "127.0.0.1" 1 (+ (get-universal-time) 600)))
+      (let ((box (start-streaming-request (format nil "https://127.0.0.1:~A/" port) calls
+                                          :version :auto)))
+        (is (wait-until (lambda () (saw-data-p calls)) 5) "no data: ~S" (car calls))
+        (is (equal "hello" (second (saw-data-p calls))))
+        (cl-pnet:call-on-loop (lambda () (balkort:cancel-request (car box))))))))

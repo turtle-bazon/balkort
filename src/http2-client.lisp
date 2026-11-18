@@ -64,7 +64,10 @@
   ;; window, or the max frame size) had no room.
   (send-window 65535 :type integer)
   (request-body nil)
-  (request-body-offset 0))
+  (request-body-offset 0)
+  ;; The caller's REQUEST-HANDLE, so a redirect or a retry started later,
+  ;; from a callback, is still the request a cancel stops.
+  (handle nil))
 
 (defstruct h2-conn
   (host nil)
@@ -208,6 +211,60 @@ reuse a connection on the wrong loop.")
           (ignore-errors (cl-pnet-tls-client:tls-client-close target))
           (ignore-errors (cl-pnet:close-connection target))))))
 
+(defun %h2-cancel-stream (conn stream)
+  "Stop STREAM for a cancelled request: no callback of it runs, and the
+server is told to stop with RST_STREAM (CANCEL), so it stops sending and,
+for a generated answer, stops generating. The connection stays for its
+other streams; one that has none and was never opened is dropped (its
+ON-OPEN then closes the transport instead of sending)."
+  (unless (car (h2-stream-delivered stream))
+    (setf (car (h2-stream-delivered stream)) t)
+    (when (h2-stream-timer stream)
+      (ignore-errors (cl-pnet:timer-stop (h2-stream-timer stream))))
+    (let ((sid (h2-stream-stream-id stream)))
+      (remhash sid (h2-conn-streams conn))
+      (cond
+        ((h2-conn-closed conn) nil)
+        ((null (h2-conn-tcp-conn conn))
+         (when (zerop (hash-table-count (h2-conn-streams conn)))
+           (%h2-abandon-connection conn)))
+        (t
+         (handler-case
+             (%send-frame conn (balkort.h2:make-frame
+                                balkort.h2:+frame-rst-stream+ sid
+                                (%u32-octets balkort.h2:+error-cancel+)))
+           (error () (%h2-abandon-connection conn)))
+         (when (and (not (h2-conn-closed conn))
+                    (zerop (hash-table-count (h2-conn-streams conn))))
+           (%h2-pool-put conn)))))))
+
+(defun %u32-octets (n)
+  (let ((v (make-array 4 :element-type '(unsigned-byte 8))))
+    (loop for i from 0 below 4
+          do (setf (aref v i) (ldb (byte 8 (* 8 (- 3 i))) n)))
+    v))
+
+(defun %h2-note-connection-window (conn payload-length)
+  "Replenish the connection's receive window only: DATA for a stream this
+side reset still counts against it, and a connection whose window ran
+out stalls every later stream."
+  (when (plusp payload-length)
+    (handler-case
+        (%send-frame conn (balkort.h2:make-frame
+                           balkort.h2:+frame-window-update+ 0
+                           (balkort.h2:encode-window-update payload-length)))
+      (error () nil))))
+
+(defun %h2-discard-header-block (conn)
+  "Decode the header block of a stream nobody waits for any more (it was
+reset by this side) and drop the result: HPACK's dynamic table is shared
+by the whole connection, so skipping a block would corrupt the next one."
+  (ignore-errors
+   (balkort.hpack:decode-headers
+    (balkort.h2stream:http2-connection-hpack-decode-context
+     (h2-conn-conn-state conn))
+    (h2-conn-header-block conn))))
+
 (defun %h2-note-window (conn stream-id payload-length)
   "Replenish both receive windows after PAYLOAD-LENGTH octets arrived."
   (when (plusp payload-length)
@@ -275,7 +332,8 @@ reuse a connection on the wrong loop.")
                                     :test #'string-equal)))))
     (if location
         ;; Follow it without handing the intermediate response to the caller.
-        (let ((next-url (%resolve-location (%h2-absolute-url stream) location)))
+        (let ((next-url (%resolve-location (%h2-absolute-url stream) location))
+              (balkort.http1:*request-handle* (h2-stream-handle stream)))
           (http2-request (if (= status 303) "GET" (h2-stream-method stream))
                          next-url
                          :headers (if (= status 303) nil (h2-stream-headers stream))
@@ -547,16 +605,19 @@ window and the stream send window."
                               (%h2-pool-put conn)))))
                        ((= ftype 1)
                         (let ((stream (gethash stream-id (h2-conn-streams conn))))
-                          (when stream
-                            (%reset-header-block
-                             conn (%frame-headers-payload payload flags))
-                            (setf (h2-conn-header-stream-id conn) stream-id
-                                  (h2-conn-header-end-stream conn)
-                                  (logtest flags balkort.h2:+flag-end-stream+))
-                            (when (logtest flags balkort.h2:+flag-end-headers+)
-                              (%process-header-block
-                               conn stream (h2-conn-header-end-stream conn))
-                              (setf (fill-pointer (h2-conn-header-block conn)) 0)))))
+                          ;; a stream this side reset still has its block
+                          ;; decoded: the HPACK table is the connection's
+                          (%reset-header-block
+                           conn (%frame-headers-payload payload flags))
+                          (setf (h2-conn-header-stream-id conn) stream-id
+                                (h2-conn-header-end-stream conn)
+                                (logtest flags balkort.h2:+flag-end-stream+))
+                          (when (logtest flags balkort.h2:+flag-end-headers+)
+                            (if stream
+                                (%process-header-block
+                                 conn stream (h2-conn-header-end-stream conn))
+                                (%h2-discard-header-block conn))
+                            (setf (fill-pointer (h2-conn-header-block conn)) 0))))
                        ((= ftype 9)
                         (when (eql (h2-conn-header-stream-id conn) stream-id)
                           (let ((block (h2-conn-header-block conn)))
@@ -565,12 +626,15 @@ window and the stream send window."
                             (when (logtest flags balkort.h2:+flag-end-headers+)
                               (let ((stream (gethash stream-id
                                                      (h2-conn-streams conn))))
-                                (when stream
-                                  (%process-header-block
-                                   conn stream (h2-conn-header-end-stream conn))))
+                                (if stream
+                                    (%process-header-block
+                                     conn stream (h2-conn-header-end-stream conn))
+                                    (%h2-discard-header-block conn)))
                               (setf (fill-pointer block) 0)))))
                        ((= ftype 0)
                         (let ((stream (gethash stream-id (h2-conn-streams conn))))
+                          (unless stream
+                            (%h2-note-connection-window conn (length payload)))
                           (when stream
                             (let ((body (%frame-data-payload payload flags)))
                               (when (plusp (length body))
@@ -740,8 +804,11 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                                    (keep-alive t) (tls nil)
                                    (follow-redirects t) (max-redirects 5)
                                    (retries 0) ca-certificates server-name
-                                   connect-address resolver)
-
+                                   connect-address resolver
+                                   (handle balkort.http1:*request-handle*))
+  "Send METHOD URL over HTTP/2, on a pooled connection when one is idle.
+HANDLE (the request handle being started, by default) is what a cancel
+stops: the stream is reset, the callbacks do not run."
   (multiple-value-bind (scheme host port path) (%parse-url url)
     (when (and (null connect-address)
                (not (balkort.resolve:numeric-address-p host)))
@@ -749,7 +816,7 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
         (balkort.resolve:resolve-host
          host
          (lambda (address)
-           (http2-request method url
+           (http2-request method url :handle handle
                           :headers headers :body body
                           :on-response on-response :on-error on-error
                           :timeout timeout :cookie-jar cookie-jar
@@ -801,7 +868,8 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                     :proxy proxy
                     :tls tls
                     :ca-certificates ca-certificates
-                    :server-name server-name)))
+                    :server-name server-name
+                    :handle handle)))
       (setf (h2-conn-pool-key conn) pool-key
             (h2-conn-pool-owner conn) owner)
       (setf (gethash (h2-stream-stream-id stream) (h2-conn-streams conn)) stream)
@@ -816,7 +884,7 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                         1 0
                         (lambda ()
                           (http2-request
-                           method url
+                           method url :handle handle
                            :headers headers :body body
                            :on-response on-response :on-error on-error
                            :timeout timeout :cookie-jar cookie-jar
@@ -844,7 +912,7 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                               1 0
                               (lambda ()
                                 (http2-request
-                                 method url
+                                 method url :handle handle
                                  :headers headers :body body
                                  :on-response on-response :on-error on-error
                                  :timeout timeout :cookie-jar cookie-jar
@@ -855,7 +923,12 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                                  :ca-certificates ca-certificates
                                  :server-name server-name))))
                            (%h2-fail-connection conn reason))))))))
+        (when handle
+          (let ((balkort.http1:*request-handle* handle))
+            (balkort.http1:note-request-abort
+             (lambda () (%h2-cancel-stream conn stream)))))
         (cond
+          ((car (h2-stream-delivered stream)) nil) ; cancelled already
           ((not new-connection)
            (%send-request conn stream))
           (use-tls
@@ -871,20 +944,23 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
             :alpn (list "h2")
             :on-open (lambda (c alpn)
                        (setf (h2-conn-tcp-conn conn) c)
-                       (if (equal alpn "h2")
-                           (progn
-                             (%h2-send-preface conn)
-                             (%send-request conn stream))
-                           ;; the server did not agree to HTTP/2: the
-                           ;; preface would be read as a bad HTTP/1.1
-                           ;; request, and its 400 answer as frames
-                           (progn
-                             (%h2-fail-connection
-                              conn (make-condition
-                                    'simple-error
-                                    :format-control "the server did not negotiate HTTP/2 (ALPN ~:[none~;~:*~S~]); use :version :auto or :1.1"
-                                    :format-arguments (list alpn)))
-                             (ignore-errors (cl-pnet-tls-client:tls-client-close c)))))
+                       (cond
+                         ;; every stream was cancelled while connecting
+                         ((h2-conn-closed conn)
+                          (ignore-errors (cl-pnet-tls-client:tls-client-close c)))
+                         ((equal alpn "h2")
+                          (%h2-send-preface conn)
+                          (%send-request conn stream))
+                         ;; the server did not agree to HTTP/2: the
+                         ;; preface would be read as a bad HTTP/1.1
+                         ;; request, and its 400 answer as frames
+                         (t
+                          (%h2-fail-connection
+                           conn (make-condition
+                                 'simple-error
+                                 :format-control "the server did not negotiate HTTP/2 (ALPN ~:[none~;~:*~S~]); use :version :auto or :1.1"
+                                 :format-arguments (list alpn)))
+                          (ignore-errors (cl-pnet-tls-client:tls-client-close c)))))
             :on-data (lambda (c data)
                        (declare (ignore c))
                        (%conn-read-data conn data)
@@ -904,10 +980,14 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
             (or connect-address host) port
             :on-connect (lambda (c)
                           (setf (h2-conn-tcp-conn conn) c)
-                          (%h2-send-preface conn)
-                          (%send-request conn stream)
-                          (cl-pnet:tcp-read
-                           c (lambda (data) (%conn-read-data conn data))))
+                          (if (h2-conn-closed conn)
+                              ;; every stream was cancelled while connecting
+                              (ignore-errors (cl-pnet:close-connection c))
+                              (progn
+                                (%h2-send-preface conn)
+                                (%send-request conn stream)
+                                (cl-pnet:tcp-read
+                                 c (lambda (data) (%conn-read-data conn data))))))
             :on-error (lambda (e) (retry-or-fail e)))))))))
 (defun http2-get (url &key headers on-response on-error timeout cookie-jar (verify t) on-data proxy (follow-redirects t) (max-redirects 5) (retries 0))
   (http2-request "GET" url :headers headers :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy :follow-redirects follow-redirects :max-redirects max-redirects :retries retries))

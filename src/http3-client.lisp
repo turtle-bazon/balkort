@@ -30,13 +30,17 @@ reads the value from the CDR, so a two-element list would hand it a list."
 
 (defun http3-request (method url &key headers body on-response on-error
                                  (timeout 5) (verify t) server-name
-                                 ca-certificates connect-address resolver)
+                                 ca-certificates connect-address resolver
+                                 (handle balkort.http1:*request-handle*))
   "Send an HTTP/3 request asynchronously.
 
 ON-RESPONSE is called as (STATUS HEADERS BODY-STRING TRAILERS); ON-ERROR with
 a reason. Returns T when the request was started, NIL when the connection
 could not be made. The QUIC handshake is polled on a short repeating timer, so
-the event loop must be running."
+the event loop must be running.
+
+HANDLE (the request handle being started, by default) is what a cancel
+stops: the request's QUIC connection is closed and no callback runs."
   (multiple-value-bind (scheme host port path) (%parse-url url)
     (declare (ignore scheme))
     (when (and (null connect-address)
@@ -45,7 +49,7 @@ the event loop must be running."
         (balkort.resolve:resolve-host
          host
          (lambda (address)
-           (http3-request method url
+           (http3-request method url :handle handle
                           :headers headers :body body
                           :on-response on-response :on-error on-error
                           :timeout timeout :verify verify
@@ -107,6 +111,12 @@ the event loop must be running."
                                       '(:1rtt :confirmed))
                               (send))
                              (t nil))))
+              (when handle
+                (let ((balkort.http1:*request-handle* handle))
+                  ;; one connection per request: closing it stops the request
+                  (balkort.http1:note-request-abort (lambda () (finish nil)))))
+              (when finished
+                (return-from http3-request t))
               (setf poll-timer (cl-pnet:timer-start 0.01 0.01 #'poll))
               (when (and timeout (plusp timeout))
                 (setf timeout-timer

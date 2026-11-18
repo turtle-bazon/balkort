@@ -161,13 +161,20 @@
                                   :resolver resolver))))
 
 (defun %auto-https (method url &key headers body on-response on-error timeout
-                                cookie-jar verify on-data proxy keep-alive
-                                follow-redirects max-redirects retries
-                                ca-certificates server-name connect-address resolver)
+                                 cookie-jar verify on-data proxy keep-alive
+                                 follow-redirects max-redirects retries
+                                 ca-certificates server-name connect-address resolver
+                                 (handle *request-handle*))
   "Negotiate the protocol, then run the request on the result.
 
 An Alt-Svc h3 alternative is tried first when fresh; if the QUIC connection
-cannot be made at all, drop the alternative and fall back to ALPN."
+cannot be made at all, drop the alternative and fall back to ALPN. A request
+with ON-DATA never takes it: the HTTP/3 client hands over the body only once
+complete, and a streamed answer would arrive all at the end.
+
+HANDLE is the request a cancel stops, on whichever protocol and connection
+it ends up - also after DNS, a redirect or a fallback, which run later from
+callbacks."
   (multiple-value-bind (scheme host port path) (%url-parts url)
     (declare (ignore scheme))
     (when (and (null connect-address)
@@ -176,7 +183,7 @@ cannot be made at all, drop the alternative and fall back to ALPN."
         (balkort.resolve:resolve-host
          host
          (lambda (address)
-           (%auto-https method url
+           (%auto-https method url :handle handle
                         :headers headers :body body
                         :on-response on-response :on-error on-error
                         :timeout timeout :cookie-jar cookie-jar :verify verify
@@ -206,21 +213,25 @@ cannot be made at all, drop the alternative and fall back to ALPN."
                              (next-method (if (= status 303) "GET" method))
                              (next-headers (if (= status 303) nil headers))
                              (next-body (if (= status 303) nil body)))
-                         (http-request next-method next-url
-                                       :headers next-headers :body next-body
-                                       :on-response on-response :on-error on-error
-                                       :timeout timeout :cookie-jar cookie-jar
-                                       :verify verify :on-data on-data
-                                       :proxy proxy :keep-alive keep-alive
-                                       :follow-redirects follow-redirects
-                                       :max-redirects (1- max-redirects)
-                                       :retries retries :version :auto
-                                       :ca-certificates ca-certificates
-                                       :server-name server-name
-                                       :resolver resolver))
+                         ;; the same request, so the same handle: a
+                         ;; cancel stops the redirected exchange too
+                         (let ((*request-handle* handle))
+                           (%http-request-start next-method next-url :auto
+                                                :headers next-headers :body next-body
+                                                :on-response on-response :on-error on-error
+                                                :timeout timeout :cookie-jar cookie-jar
+                                                :verify verify :on-data on-data
+                                                :proxy proxy :keep-alive keep-alive
+                                                :follow-redirects follow-redirects
+                                                :max-redirects (1- max-redirects)
+                                                :retries retries
+                                                :ca-certificates ca-certificates
+                                                :server-name server-name
+                                                :resolver resolver)))
                        (note-response status resp-headers resp-body))))
                (alpn-path ()
-                 (let ((cached (cl-cht:cht-gethash origin *negotiated-version*)))
+                 (let ((cached (cl-cht:cht-gethash origin *negotiated-version*))
+                       (*request-handle* handle))
                    (if cached
                        (%dispatch (if (eq cached :2) :2 :1.1) method url
                                   :headers headers :body body
@@ -239,57 +250,77 @@ cannot be made at all, drop the alternative and fall back to ALPN."
                                   :ca-certificates ca-certificates
                                   :server-name server-name
                                   :resolver resolver)
-                       (let ((handler nil))
-                         (cl-pnet-tls-client:make-tls-client
-                          (or connect-address host) port
-                          :verify-mode (if verify :peer :none)
-                          :ca-certificates
-                          (when verify
-                            (or ca-certificates
-                                (probe-file "/etc/ssl/certs/ca-certificates.crt")
-                                (probe-file "/etc/pki/tls/certs/ca-bundle.crt")))
-                          :hostname (or server-name host)
-                          :alpn '("h2" "http/1.1")
-                          :timeout timeout
-                          :on-open
-                          (lambda (client alpn)
-                            (let ((version (if (string= alpn "h2") :2 :1.1)))
-                              (setf (cl-cht:cht-gethash origin *negotiated-version*) version)
-                              (setf handler
-                                    (if (eq version :2)
-                                        (balkort.http2:http2-request-on-client
-                                         client method host port path
-                                         :headers headers :body body
-                                         :on-response #'wrap-response
-                                         :on-error on-error :on-data on-data
-                                         :timeout timeout :cookie-jar cookie-jar
-                                         :verify verify
-                                         :ca-certificates ca-certificates
-                                         :server-name server-name
-                                         :follow-redirects nil :max-redirects 0)
-                                        (balkort.http1:http1-request-on-client
-                                         client method host port path
-                                         :headers headers :body body
-                                         :on-response #'wrap-response
-                                         :on-error on-error :on-data on-data
-                                         :timeout timeout :cookie-jar cookie-jar
-                                         :verify verify)))))
-                          :on-data (lambda (client data)
-                                     (declare (ignore client))
-                                     (when handler (funcall handler :data data)))
-                          :on-error (lambda (client e)
-                                      (declare (ignore client))
-                                      (if handler
-                                          (funcall handler :error e)
-                                          (when on-error (funcall on-error e))))
-                          :on-close (lambda (client reason)
-                                      (declare (ignore client reason))
-                                      (when handler (funcall handler :close nil))))
-                         t)))))
-        (if alt
+                       (let ((handler nil)
+                             (client nil)
+                             ;; the response or the error was handed over:
+                             ;; a cancel after that must not close a
+                             ;; connection the pool may have reused
+                             (settled nil))
+                         (flet ((respond (status resp-headers resp-body &optional trailers)
+                                  (setf settled t)
+                                  (wrap-response status resp-headers resp-body trailers))
+                                (fail (e)
+                                  (setf settled t)
+                                  (when on-error (funcall on-error e))))
+                           (setf client
+                                 (cl-pnet-tls-client:make-tls-client
+                                  (or connect-address host) port
+                                  :verify-mode (if verify :peer :none)
+                                  :ca-certificates
+                                  (when verify
+                                    (or ca-certificates
+                                        (probe-file "/etc/ssl/certs/ca-certificates.crt")
+                                        (probe-file "/etc/pki/tls/certs/ca-bundle.crt")))
+                                  :hostname (or server-name host)
+                                  :alpn '("h2" "http/1.1")
+                                  :timeout timeout
+                                  :on-open
+                                  (lambda (client alpn)
+                                    (let ((version (if (string= alpn "h2") :2 :1.1)))
+                                      (setf (cl-cht:cht-gethash origin *negotiated-version*) version)
+                                      (setf handler
+                                            (if (eq version :2)
+                                                (balkort.http2:http2-request-on-client
+                                                 client method host port path
+                                                 :headers headers :body body
+                                                 :on-response #'respond
+                                                 :on-error #'fail :on-data on-data
+                                                 :timeout timeout :cookie-jar cookie-jar
+                                                 :verify verify
+                                                 :ca-certificates ca-certificates
+                                                 :server-name server-name
+                                                 :follow-redirects nil :max-redirects 0)
+                                                (balkort.http1:http1-request-on-client
+                                                 client method host port path
+                                                 :headers headers :body body
+                                                 :on-response #'respond
+                                                 :on-error #'fail :on-data on-data
+                                                 :timeout timeout :cookie-jar cookie-jar
+                                                 :verify verify)))))
+                                  :on-data (lambda (client data)
+                                             (declare (ignore client))
+                                             (when handler (funcall handler :data data)))
+                                  :on-error (lambda (client e)
+                                              (declare (ignore client))
+                                              (if handler
+                                                  (funcall handler :error e)
+                                                  (fail e)))
+                                  :on-close (lambda (client reason)
+                                              (declare (ignore client reason))
+                                              (when handler (funcall handler :close nil)))))
+                           ;; a fresh connection of this request alone:
+                           ;; closing it stops the exchange at the server
+                           (note-request-abort
+                            (lambda ()
+                              (unless settled
+                                (setf settled t)
+                                (ignore-errors
+                                  (cl-pnet-tls-client:tls-client-close client)))))
+                           t))))))
+        (if (and alt (null on-data))
             (let ((done nil))
               (balkort.http3:http3-request
-               method (%alt-url path alt)
+               method (%alt-url path alt) :handle handle
                :headers headers :body body :timeout timeout :verify verify
                :ca-certificates ca-certificates
                :server-name (or server-name host)
