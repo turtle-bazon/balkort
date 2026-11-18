@@ -366,7 +366,7 @@ chunked and close-delimited bodies are handled."
                  (cl-pnet:close-connection conn)
                  (when on-error
                    (funcall on-error
-                            (make-condition 'error
+                            (make-condition 'simple-error
                                             :format-control "request timeout"))))))))
     (note-request-abort (lambda ()
                           (unless delivered
@@ -462,7 +462,7 @@ chunked and close-delimited bodies are handled."
 
 (defun http1-request (method url &key headers body on-response on-error
                                  (follow-redirects t) (max-redirects 5)
-                                 timeout cookie-jar verify on-data proxy
+                                 timeout cookie-jar (verify t) on-data proxy
                                  (keep-alive t) (retries 0) ca-certificates
                                  server-name resolver)
   "Async HTTP/1.1 request, following redirects when FOLLOW-REDIRECTS."
@@ -548,7 +548,7 @@ owns redirects and pooling."
                  (ignore-errors (cl-pnet-tls-client:tls-client-close client))
                  (when on-error
                    (funcall on-error
-                            (make-condition 'error
+                            (make-condition 'simple-error
                                             :format-control "request timeout"))))))))
     (cl-pnet-tls-client:tls-client-send client req)
     (lambda (event argument)

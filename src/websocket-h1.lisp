@@ -40,7 +40,7 @@ sees the same arguments whichever transport carried the handshake."
 (defun %ws-connect-h1 (scheme host port path url orig-scheme is-tls
                         &key on-open on-message on-close on-error
                           on-handshake on-ping subprotocol
-                          headers (timeout 10) (verify nil)
+                          headers (timeout 10) (verify t)
                           server-name ca-certificates
                           connect-address
                           (max-message-size (* 16 1024 1024)))

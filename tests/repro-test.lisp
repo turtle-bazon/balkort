@@ -294,6 +294,50 @@ differs from the connect address."
       (is (null error))
       (is (eql 200 status)))))
 
+;;; ---- certificates are verified unless the caller says not to ----
+;;; :VERIFY defaulted to NIL: a request that did not ask accepted any
+;;; certificate, so a man in the middle went unnoticed. The test server's
+;;; certificate is self-signed - a request without :VERIFY must refuse it.
+
+(defun default-verify-outcome (send)
+  "Run SEND (lambda (url on-response on-error)) against a TLS test server
+and return :OK or :ERROR."
+  (let ((outcome nil))
+    (with-server-and-loop (server :alpn '("h2" "http/1.1"))
+      (funcall send (format nil "https://127.0.0.1:~A/" port)
+               (lambda (&rest args) (declare (ignore args)) (setf outcome :ok))
+               (lambda (e) (declare (ignore e)) (setf outcome :error)))
+      (wait-until (lambda () outcome) 4))
+    outcome))
+
+(test default-request-verifies-the-certificate
+  (is (eq :error
+          (default-verify-outcome
+           (lambda (url ok err)
+             (balkort:http-request "GET" url :timeout 3 :follow-redirects nil
+                                             :on-response ok :on-error err))))))
+
+(test default-h1-request-verifies-the-certificate
+  (is (eq :error
+          (default-verify-outcome
+           (lambda (url ok err)
+             (balkort.http1:http1-request "GET" url :timeout 3 :follow-redirects nil
+                                                    :on-response ok :on-error err))))))
+
+(test default-h2-request-verifies-the-certificate
+  (is (eq :error
+          (default-verify-outcome
+           (lambda (url ok err)
+             (balkort.http2:http2-request "GET" url :timeout 3 :follow-redirects nil
+                                                    :on-response ok :on-error err))))))
+
+(test verify-nil-still-accepts-the-certificate
+  (is (eq :ok
+          (default-verify-outcome
+           (lambda (url ok err)
+             (balkort:http-request "GET" url :timeout 3 :follow-redirects nil :verify nil
+                                             :on-response ok :on-error err))))))
+
 ;;; ---- HTTP/2 raw-server helpers ----
 
 (defparameter +h2-preface+
@@ -469,6 +513,62 @@ ON-DATA sees it in increments."
         (is (null error))
         (is (eql 200 status))
         (is (string= "ok" body))))))
+
+(test h2-frames-in-one-read
+  "Every frame of a read is handled. The buffer used to be compacted after
+the FIRST frame, inside the frame loop: the rest of a read waited for the
+next one, and the last frame of a response - END_STREAM - for a read that
+never came. example.com's empty closing DATA frame hung every request."
+  (with-raw-loop
+    (let ((responded nil) (status nil) (body nil) (error nil))
+      (let ((port (raw-h2-server
+                   (make-h2-accumulator
+                    (lambda (srv conn frames)
+                      (declare (ignore frames))
+                      (unless responded
+                        (setf responded t)
+                        (let* ((hpack (balkort.hpack:make-hpack-context))
+                               (block (balkort.hpack:encode-headers
+                                       hpack (list (list ":status" "200"))))
+                               (frames
+                                 (list (balkort.h2:make-frame balkort.h2:+frame-settings+ 0 #() 0)
+                                       (balkort.h2:make-frame balkort.h2:+frame-headers+ 1
+                                                              block balkort.h2:+flag-end-headers+)
+                                       (balkort.h2:make-frame balkort.h2:+frame-data+ 1
+                                                              (bytes "hello") 0)
+                                       (balkort.h2:make-frame balkort.h2:+frame-data+ 1
+                                                              (bytes "") balkort.h2:+flag-end-stream+))))
+                          ;; one write: the client reads them all at once
+                          (cl-pnet-tls-server:tls-server-send
+                           srv conn
+                           (apply #'concatenate '(vector (unsigned-byte 8))
+                                  (mapcar #'balkort.h2:encode-frame frames))))))))))
+        (balkort.http2:http2-request
+         "GET" (format nil "https://127.0.0.1:~A/" port)
+         :verify nil :timeout 3 :follow-redirects nil
+         :on-response (lambda (s h b &optional tr)
+                        (declare (ignore h tr))
+                        (setf status s body b))
+         :on-error (lambda (e) (setf error e)))
+        (is (wait-until (lambda () (or status error)) 5))
+        (is (null error))
+        (is (eql 200 status))
+        (is (string= "hello" body))))))
+
+(test h2-not-negotiated-fails-clearly
+  "A server that does not pick h2 in ALPN fails a pinned HTTP/2 request at
+once, saying so - the preface used to go out anyway and the server's
+HTTP/1.1 400 was read as frames."
+  (let ((outcome nil))
+    (with-server-and-loop (server :alpn '("http/1.1"))
+      (balkort.http2:http2-request
+       "GET" (format nil "https://127.0.0.1:~A/" port)
+       :verify nil :timeout 3 :follow-redirects nil
+       :on-response (lambda (&rest args) (declare (ignore args)) (setf outcome :ok))
+       :on-error (lambda (e) (setf outcome (princ-to-string e))))
+      (wait-until (lambda () outcome) 4))
+    (is (stringp outcome))
+    (is (search "did not negotiate HTTP/2" outcome))))
 
 (test h2-goaway-fails-request
   "GOAWAY fails the in-flight stream instead of leaving it to time out."
