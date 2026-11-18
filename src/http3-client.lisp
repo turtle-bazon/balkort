@@ -20,13 +20,11 @@
       (values scheme host port (if (string= path "") "/" path)))))
 
 (defun %headers (headers)
-  "Normalise (name . value) and (name value) to (name . value) pairs: QPACK
-reads the value from the CDR, so a two-element list would hand it a list."
-  (mapcar (lambda (h)
-            (if (consp (cdr h))
-                (cons (car h) (second h))
-                h))
-          headers))
+  "HEADERS as the (name . value) pairs QPACK reads (the value from the
+CDR), with HTTP/3's rules for request fields: lowercase names, no
+connection-specific fields (see BALKORT.HTTP2::REQUEST-FIELDS)."
+  (mapcar (lambda (f) (cons (first f) (second f)))
+          (balkort.http2::request-fields headers)))
 
 (defun http3-request (method url &key headers body on-response on-error
                                  (timeout 5) (verify t) server-name

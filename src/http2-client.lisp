@@ -673,6 +673,26 @@ window and the stream send window."
         (loop for b across data do (vector-push-extend b (h2-conn-buf conn)))
         (%process-frames conn))))
 
+(defparameter +connection-specific-fields+
+  '("connection" "keep-alive" "proxy-connection" "transfer-encoding" "upgrade" "host")
+  "Fields an HTTP/2 or HTTP/3 request must not carry (RFC 9113 8.2.2, RFC
+9114 4.2): the connection is the protocol's own, and Host is :authority.")
+
+(defun request-fields (headers)
+  "HEADERS - (name . value) or (name value) - as the (name value) fields of
+an HTTP/2 or HTTP/3 request: names in lowercase, the connection-specific
+ones left out, TE only as \"trailers\". A field name with an uppercase
+letter makes the request malformed (RFC 9113 8.2.1): a strict server
+resets the stream with PROTOCOL_ERROR - every request of a client that
+sent \"Content-Type\" failed against Cloudflare-fronted providers."
+  (loop for h in headers
+        for name = (string-downcase (string (car h)))
+        for value = (if (consp (cdr h)) (second h) (cdr h))
+        unless (or (member name +connection-specific-fields+ :test #'string=)
+                   (and (string= name "te")
+                        (not (string-equal (string-trim " " value) "trailers"))))
+          collect (list name value)))
+
 (defun %send-request (conn stream)
   (let* ((conn-state (h2-conn-conn-state conn))
          (method (h2-stream-method stream))
@@ -689,11 +709,7 @@ window and the stream send window."
                            (list ":scheme" (if use-tls "https" "http"))
                            (list ":authority"
                                  (%authority-string host (h2-conn-port conn) use-tls)))
-                     (mapcar (lambda (h)
-                               (if (consp (cdr h))
-                                   (list (car h) (second h))
-                                   (list (car h) (cdr h))))
-                             (h2-stream-headers stream))
+                     (request-fields (h2-stream-headers stream))
                      (when cookie-str (list (list "cookie" cookie-str)))))
            (hpack-ctx (balkort.h2stream:http2-connection-hpack-encode-context conn-state))
            (header-block (balkort.hpack:encode-headers hpack-ctx req-headers)))
@@ -751,8 +767,11 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                              :pool-key pool-key
                              :pool-owner (%current-thread)
                              :conn-state conn-state))
+         ;; allocated, not written as 1: the connection goes to the pool
+         ;; after this request, and the next one there used stream 1
+         ;; again - a protocol error the server answers with GOAWAY
          (stream (make-h2-stream
-                  :stream-id 1
+                  :stream-id (%alloc-stream-id conn)
                   :send-window (balkort.h2stream:peer-initial-window-size conn-state)
                   :status (list nil)
                   :response-body (make-array 0 :element-type '(unsigned-byte 8)

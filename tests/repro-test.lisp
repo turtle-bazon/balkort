@@ -1352,3 +1352,110 @@ HTTP/3 client hands over a body only once complete. It goes over ALPN."
         (is (wait-until (lambda () (saw-data-p calls)) 5) "no data: ~S" (car calls))
         (is (equal "hello" (second (saw-data-p calls))))
         (cl-pnet:call-on-loop (lambda () (balkort:cancel-request (car box))))))))
+
+;;; ---- request fields over HTTP/2 ----
+
+(test h2-request-fields-are-lowercase-and-hop-free
+  "An HTTP/2 request carries its field names in lowercase and no
+connection-specific fields (RFC 9113 8.2). Names were sent as given: a
+strict server (Cloudflare, for ai-gateway.kilo.ai) reset every request
+that had \"Content-Type\" with PROTOCOL_ERROR. The server here is as
+strict: an uppercase name or a connection field gets the same reset."
+  (with-raw-loop
+    (let ((names nil) (status nil) (error nil))
+      (let ((port
+              (raw-h2-server
+               (let ((hpack (balkort.hpack:make-hpack-context)) (greeted nil))
+                 (make-h2-accumulator
+                  (lambda (srv conn frames)
+                    (unless greeted
+                      (setf greeted t)
+                      (send-h2-frame srv conn (balkort.h2:make-frame balkort.h2:+frame-settings+ 0 #() 0)))
+                    (dolist (f frames)
+                      (when (= (getf f :type) balkort.h2:+frame-headers+)
+                        (let* ((decoded (balkort.hpack:decode-headers hpack (getf f :payload)))
+                               (sid (getf f :stream-id)))
+                          (setf names (mapcar #'first decoded))
+                          (if (some (lambda (n)
+                                      (or (some #'upper-case-p n)
+                                          (member n '("connection" "keep-alive" "transfer-encoding"
+                                                      "upgrade" "host" "te")
+                                                  :test #'string=)))
+                                    names)
+                              (send-h2-frame srv conn
+                                             (balkort.h2:make-frame
+                                              balkort.h2:+frame-rst-stream+ sid
+                                              (make-array 4 :element-type '(unsigned-byte 8)
+                                                            :initial-contents '(0 0 0 1))))
+                              (send-h2-response srv conn sid "ok")))))))))))
+        (cl-pnet:call-on-loop
+         (lambda ()
+           (balkort:http-request
+            "POST" (format nil "https://127.0.0.1:~A/v1/chat" port)
+            :version :auto :verify nil :timeout 3
+            :headers '(("Content-Type" . "application/json")
+                       ("Authorization" . "Bearer k")
+                       ("Connection" . "keep-alive")
+                       ("Transfer-Encoding" . "chunked")
+                       ("Host" . "elsewhere")
+                       ("TE" . "gzip")
+                       ("X-Custom" "two-element form"))
+            :body (map '(vector (unsigned-byte 8)) #'char-code "{}")
+            :on-response (lambda (s &rest more) (declare (ignore more)) (setf status s))
+            :on-error (lambda (e) (setf error e)))))
+        (is (wait-until (lambda () (or status error)) 5))
+        (is (null error) "~A" error)
+        (is (eql 200 status))
+        (is (member "content-type" names :test #'string=) "~S" names)
+        (is (member "authorization" names :test #'string=) "~S" names)
+        (is (member "x-custom" names :test #'string=) "~S" names)
+        (is (notany (lambda (n) (member n '("connection" "transfer-encoding" "host" "te")
+                                        :test #'string-equal))
+                    names)
+            "~S" names)))))
+
+(test request-fields-keep-te-trailers
+  (is (equal '(("te" "trailers") ("accept" "*/*"))
+             (balkort.http2::request-fields '(("TE" . "trailers") ("Accept" . "*/*"))))))
+
+(test auto-second-request-uses-the-next-stream
+  "The first :AUTO request opens the connection and the next one reuses it
+from the pool - on stream 3. The first request's stream id was written as 1
+without advancing the connection's counter, so the second went out on
+stream 1 again, and a server answered with GOAWAY (PROTOCOL_ERROR)."
+  (with-raw-loop
+    (let* ((streams nil)
+           (port (raw-h2-server
+                  (let ((greeted nil))
+                    (make-h2-accumulator
+                     (lambda (srv conn frames)
+                       (unless greeted
+                         (setf greeted t)
+                         (send-h2-frame srv conn (balkort.h2:make-frame balkort.h2:+frame-settings+ 0 #() 0)))
+                       (dolist (f frames)
+                         (when (= (getf f :type) balkort.h2:+frame-headers+)
+                           (let ((sid (getf f :stream-id)))
+                             (if (member sid streams)
+                                 ;; a reused stream id ends the connection
+                                 (send-h2-frame srv conn
+                                                (balkort.h2:make-frame
+                                                 balkort.h2:+frame-goaway+ 0
+                                                 (make-array 8 :element-type '(unsigned-byte 8)
+                                                               :initial-contents '(0 0 0 1 0 0 0 1))))
+                                 (progn (push sid streams)
+                                        (send-h2-response srv conn sid "ok")))))))))))
+           (url (format nil "https://127.0.0.1:~A/" port)))
+      (flet ((get-once ()
+               (let ((result nil))
+                 (cl-pnet:call-on-loop
+                  (lambda ()
+                    (balkort:http-request "GET" url :version :auto :verify nil :timeout 3
+                                          :on-response (lambda (s &rest more) (declare (ignore more))
+                                                         (setf result s))
+                                          :on-error (lambda (e) (setf result (list :error e))))))
+                 (wait-until (lambda () result) 5)
+                 result)))
+        (is (eql 200 (get-once)))
+        (let ((second (get-once)))
+          (is (eql 200 second) "~A" second))
+        (is (equal '(3 1) streams) "streams: ~S" streams)))))
