@@ -67,14 +67,21 @@ A request cancelled already is aborted at once."
     (setf (gethash (%pool-key host port) pool)
           (remove conn (gethash (%pool-key host port) pool) :test #'eq))))
 
-(defun %keep-alive-p (resp-headers keep-alive)
-  "True when the connection may carry another request."
+(defun %connection-token-p (value token)
+  "True when the comma-separated Connection header VALUE lists TOKEN."
+  (and value
+       (some (lambda (part) (string-equal (string-trim " " part) token))
+             (%split #\, value))))
+
+(defun %keep-alive-p (resp-headers keep-alive &optional version)
+  "True when the connection may carry another request. HTTP/1.1 persists
+unless the response says Connection: close; HTTP/1.0 (and an unknown
+version) closes unless it says Connection: keep-alive (RFC 9112 9.3)."
   (and keep-alive
        (let ((ka (cdr (assoc "connection" resp-headers :test #'string-equal))))
-         (cond
-           ((null ka) t)
-           ((string-equal ka "keep-alive") t)
-           (t nil)))))
+         (if (and version (string-equal version "HTTP/1.1"))
+             (not (%connection-token-p ka "close"))
+             (%connection-token-p ka "keep-alive")))))
 
 (defun %process-response-headers (resp-headers cookie-jar host)
   "Update the cookie jar from response headers."
@@ -165,14 +172,17 @@ and for the directory of a path-relative target."
   "Return (lambda (octets eof-p)) that parses one HTTP/1.1 response.
 
 ON-BODY gets decoded entity octets as they arrive. ON-COMPLETE gets (status
-headers body-string) once the framing says the message is whole, without
-waiting for the peer to close. ON-ERROR gets a reason for a malformed
-message. HEAD, 1xx, 204 and 304 carry no body regardless of Content-Length;
-chunked and close-delimited bodies are handled."
+headers body-string version) once the framing says the message is whole,
+without waiting for the peer to close; VERSION is the status line's
+protocol, e.g. \"HTTP/1.1\". ON-ERROR gets a reason for a malformed message
+or for a peer that closed before the message was whole. HEAD, 1xx, 204 and
+304 carry no body regardless of Content-Length; chunked and close-delimited
+bodies are handled."
   (let ((state :head)
         (buf (make-array 0 :element-type '(unsigned-byte 8)
                            :adjustable t :fill-pointer 0))
         (status nil)
+        (version nil)
         (headers nil)
         (remaining 0)
         (body (make-array 0 :element-type '(unsigned-byte 8)
@@ -190,7 +200,7 @@ chunked and close-delimited bodies are handled."
                (unless done
                  (setf done t)
                  (when on-complete
-                   (funcall on-complete status headers (%octets-string body)))))
+                   (funcall on-complete status headers (%octets-string body) version))))
              (consume (n)
                (let ((rest (subseq buf n)))
                  (setf (fill-pointer buf) 0)
@@ -266,6 +276,7 @@ chunked and close-delimited bodies are handled."
                        (feed-head)
                        (return-from feed-head))
                      (setf status code
+                           version (first parts)
                            headers (loop for line in (rest lines)
                                          for colon = (position #\: line)
                                          when colon
@@ -303,8 +314,12 @@ chunked and close-delimited bodies are handled."
                  (when octets
                    (loop for b across octets do (vector-push-extend b buf)))
                  (case state
-                   (:head (feed-head))
-                   (:length (feed-length))
+                   (:head (feed-head)
+                          (when (and eof (not done))
+                            (fail "connection closed before the response head")))
+                   (:length (feed-length)
+                            (when (and eof (not done))
+                              (fail "connection closed before the response body was complete")))
                    (:none nil)
                    (:close (feed-close)
                            (when (and eof (not done)) (complete)))
@@ -324,37 +339,49 @@ chunked and close-delimited bodies are handled."
 
 (defun %http1-do-request (conn host port method path headers body
                           on-response on-error timeout cookie-jar verify
-                          on-data keep-alive owner)
-  "Send a request on CONN and feed the response through the framing parser."
+                          on-data keep-alive owner &key on-stale)
+  "Send a request on CONN and feed the response through the framing parser.
+
+ON-STALE, given for a connection taken from the pool, is called instead of
+ON-ERROR when the connection fails before any response byte arrives: the
+peer closed it while it sat idle, so the request never reached a live
+server and is resent on a fresh connection."
   (declare (ignore verify))
   (let* ((cookie-header (%request-cookie-header cookie-jar host))
          (all-headers (if cookie-header (append headers (list cookie-header)) headers))
          (req (%build-request method path all-headers host body :keep-alive keep-alive))
          (delivered nil)
+         (received nil)
          (timer nil)
-         (parser (make-http1-response-parser
+         (parser nil))
+    (labels ((fail-request (reason)
+               (unless delivered
+                 (setf delivered t)
+                 (when timer (ignore-errors (cl-pnet:timer-stop timer)))
+                 (%pool-remove host port conn owner)
+                 (cl-pnet:close-connection conn)
+                 (if (and on-stale (not received))
+                     (funcall on-stale)
+                     (when on-error (funcall on-error reason))))))
+    (setf parser
+          (make-http1-response-parser
                   method
                   :on-body (lambda (octets)
                              (when on-data (funcall on-data octets)))
                   :on-complete
-                  (lambda (status resp-headers body-str)
+                  (lambda (status resp-headers body-str &optional version)
                     (unless delivered
                       (setf delivered t)
                       (when timer (ignore-errors (cl-pnet:timer-stop timer)))
                       (%process-response-headers resp-headers cookie-jar host)
-                      (if (%keep-alive-p resp-headers keep-alive)
+                      (if (%keep-alive-p resp-headers keep-alive version)
                           (%pool-put host port conn owner)
                           (cl-pnet:close-connection conn))
                       (when on-response
                         (funcall on-response status resp-headers body-str))))
                   :on-error
                   (lambda (reason)
-                    (unless delivered
-                      (setf delivered t)
-                      (when timer (ignore-errors (cl-pnet:timer-stop timer)))
-                      (%pool-remove host port conn owner)
-                      (cl-pnet:close-connection conn)
-                      (when on-error (funcall on-error reason)))))))
+                    (fail-request reason))))
     (setf timer
           (when timeout
             (cl-pnet:timer-start
@@ -383,12 +410,10 @@ chunked and close-delimited bodies are handled."
                         (if (null data)
                             (progn (funcall parser nil t)
                                    (cl-pnet:close-connection conn))
-                            (funcall parser data nil))))
+                            (progn (setf received t)
+                                   (funcall parser data nil)))))
     (cl-pnet:send-data conn req
-                       :on-error (lambda (e)
-                                   (%pool-remove host port conn owner)
-                                   (cl-pnet:close-connection conn)
-                                   (when on-error (funcall on-error e))))))
+                       :on-error (lambda (e) (fail-request e))))))
 
 (defun %http1-request-raw (method url &key headers body on-response on-error
                                       timeout cookie-jar verify on-data proxy
@@ -438,22 +463,28 @@ chunked and close-delimited bodies are handled."
                                   :server-name server-name
                                   :connect-address connect-address
                                   :resolver resolver)))
-        (let ((pooled (when keep-alive (%pool-get host port owner))))
-          (if pooled
-              (%http1-do-request pooled host port method path headers body
-                                 on-response on-error timeout cookie-jar verify
-                                 on-data keep-alive owner)
-              (let ((h *request-handle*))
-               (cl-pnet:tcp-connect connect-host port
-                :on-connect (lambda (conn)
-                              (if (%request-cancelled-p h)
-                                  (cl-pnet:close-connection conn)
-                                  (let ((*request-handle* h))
-                                    (%http1-do-request conn host port method path headers body
-                                                       on-response on-error timeout cookie-jar
-                                                       verify on-data keep-alive owner))))
-                :on-error (lambda (e)
-                            (when on-error (funcall on-error e)))))))))))
+        (let ((pooled (when keep-alive (%pool-get host port owner)))
+              (h *request-handle*))
+          (flet ((connect-fresh ()
+                   (cl-pnet:tcp-connect connect-host port
+                    :on-connect (lambda (conn)
+                                  (if (%request-cancelled-p h)
+                                      (cl-pnet:close-connection conn)
+                                      (let ((*request-handle* h))
+                                        (%http1-do-request conn host port method path headers body
+                                                           on-response on-error timeout cookie-jar
+                                                           verify on-data keep-alive owner))))
+                    :on-error (lambda (e)
+                                (when on-error (funcall on-error e))))))
+            (if pooled
+                (%http1-do-request pooled host port method path headers body
+                                   on-response on-error timeout cookie-jar verify
+                                   on-data keep-alive owner
+                                   :on-stale (lambda ()
+                                               (unless (%request-cancelled-p h)
+                                                 (let ((*request-handle* h))
+                                                   (connect-fresh)))))
+                (connect-fresh))))))))
 
 (defun %retryable-method-p (method)
   "Requests safe to resend after a failure: methods with no side effects."
@@ -525,7 +556,8 @@ owns redirects and pooling."
                   :on-body (lambda (octets)
                              (when on-data (funcall on-data octets)))
                   :on-complete
-                  (lambda (status resp-headers body-str)
+                  (lambda (status resp-headers body-str &optional version)
+                    (declare (ignore version))
                     (unless delivered
                       (setf delivered t)
                       (when timer (ignore-errors (cl-pnet:timer-stop timer)))

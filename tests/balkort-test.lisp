@@ -688,3 +688,107 @@ CHAR-CODE, and 128-255 went out as Latin-1."
       (ignore-errors (cl-pnet:close-listener listener))
       (ignore-errors (cl-pnet:event-loop-stop))
       (ignore-errors (bt:join-thread loop-thread)))))
+
+;;; ---- keep-alive and early close ----
+;;; A pooled connection the peer has closed used to take the next request and
+;;; never answer it: HTTP/1.0 replies were pooled, and EOF before the response
+;;; head was ignored by the parser.
+
+(defun %ascii-octets (string)
+  (map '(vector (unsigned-byte 8)) #'char-code string))
+
+(defun %crlf (format-string &rest args)
+  "FORMAT-STRING formatted, with each | written as CRLF."
+  (let ((text (apply #'format nil format-string args)))
+    (with-output-to-string (out)
+      (loop for c across text
+            do (if (char= c #\|)
+                   (progn (write-char #\Return out) (write-char #\Newline out))
+                   (write-char c out))))))
+
+(defmacro with-scripted-listener ((port connections respond) &body body)
+  "A raw listener whose RESPOND function gets (conn index) for each request,
+INDEX counting requests on that connection from 0. CONNECTIONS is the list
+of distinct connections that sent a request."
+  (let ((listener (gensym)) (loop-thread (gensym)) (counts (gensym)))
+    `(let* ((,counts (make-hash-table :test 'eq))
+            (,connections nil)
+            (,listener (cl-pnet:make-tcp-listener
+                        "127.0.0.1" 0
+                        :read-cb (lambda (conn data)
+                                   (when (and data (search (%ascii-octets (%crlf "||")) data))
+                                     (pushnew conn ,connections)
+                                     (let ((index (gethash conn ,counts 0)))
+                                       (setf (gethash conn ,counts) (1+ index))
+                                       (funcall ,respond conn index))))))
+            (,port (cl-pnet:listener-bound-port ,listener))
+            (,loop-thread (bt:make-thread (lambda () (cl-pnet:event-loop-run))
+                                          :name "balkort-keepalive-loop")))
+       (sleep 0.3)
+       (unwind-protect (progn ,@body)
+         (ignore-errors (cl-pnet:close-listener ,listener))
+         (ignore-errors (cl-pnet:event-loop-stop))
+         (ignore-errors (bt:join-thread ,loop-thread))))))
+
+(defun %get-on-loop (url)
+  "GET URL on the loop with keep-alive; return (status) or (:error reason),
+or :timeout when no callback arrives."
+  (let ((result nil))
+    (cl-pnet:call-on-loop
+     (lambda ()
+       (balkort:http-get url :version :1.1 :follow-redirects nil :keep-alive t
+                             :on-response (lambda (s &rest a) (declare (ignore a))
+                                            (setf result (list s)))
+                             :on-error (lambda (e) (setf result (list :error e))))))
+    (if (wait-until (lambda () result) 5) result :timeout)))
+
+(test http10-reply-is-not-pooled
+  "An HTTP/1.0 reply without Connection: keep-alive ends the connection, even
+when the server leaves the socket open: the next request opens a new one."
+  (with-scripted-listener (port connections
+                           (lambda (conn index)
+                             (declare (ignore index))
+                             (cl-pnet:send-data conn (%ascii-octets
+                                                      (%crlf "HTTP/1.0 200 OK|Content-Length: 2||ok")))))
+    (let ((url (format nil "http://127.0.0.1:~A/" port)))
+      (is (equal '(200) (%get-on-loop url)))
+      (is (equal '(200) (%get-on-loop url)))
+      (is (= 2 (length connections)) "requests shared a connection: ~A" (length connections)))))
+
+(test http11-reply-is-pooled
+  "An HTTP/1.1 reply without Connection: close keeps the connection for the
+next request."
+  (with-scripted-listener (port connections
+                           (lambda (conn index)
+                             (declare (ignore index))
+                             (cl-pnet:send-data conn (%ascii-octets
+                                                      (%crlf "HTTP/1.1 200 OK|Content-Length: 2||ok")))))
+    (let ((url (format nil "http://127.0.0.1:~A/" port)))
+      (is (equal '(200) (%get-on-loop url)))
+      (is (equal '(200) (%get-on-loop url)))
+      (is (= 1 (length connections))))))
+
+(test close-before-response-head-fails
+  "A peer that closes without answering fails the request instead of leaving
+it waiting forever."
+  (with-scripted-listener (port connections
+                           (lambda (conn index)
+                             (declare (ignore index))
+                             (cl-pnet:close-connection conn)))
+    (let ((result (%get-on-loop (format nil "http://127.0.0.1:~A/" port))))
+      (is (and (consp result) (eq :error (first result))) "got ~S" result)
+      (is (= 1 (length connections)) "a fresh connection is not retried"))))
+
+(test stale-pooled-connection-is-retried
+  "A pooled connection the server drops before answering is replaced: the
+request is resent on a fresh connection and succeeds."
+  (with-scripted-listener (port connections
+                           (lambda (conn index)
+                             (if (zerop index)
+                                 (cl-pnet:send-data conn (%ascii-octets
+                                                          (%crlf "HTTP/1.1 200 OK|Content-Length: 2||ok")))
+                                 (cl-pnet:close-connection conn))))
+    (let ((url (format nil "http://127.0.0.1:~A/" port)))
+      (is (equal '(200) (%get-on-loop url)))
+      (is (equal '(200) (%get-on-loop url)))
+      (is (= 2 (length connections))))))
