@@ -3,7 +3,7 @@
   :version "0.0.1.1"
   :author "turtle"
   :license "GPL-3.0-or-later"
-  :depends-on ("balkort-resolve"
+  :depends-on ("burzay"
                "cl-cht"
                "cl-pnet"
                "cl-pnet-tls"

@@ -17,9 +17,9 @@
       (when (or (string-equal scheme "ws") (string-equal scheme "wss"))
         (setf scheme (if is-tls "https" "http")))
       (when (and (null connect-address)
-                 (not (balkort.resolve:numeric-address-p host)))
+                 (not (burzay:numeric-address-p host)))
         (return-from websocket-connect
-          (balkort.resolve:resolve-host
+          (burzay:resolve-host
            host
            (lambda (address)
              (websocket-connect url

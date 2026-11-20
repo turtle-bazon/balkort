@@ -830,9 +830,9 @@ HANDLE (the request handle being started, by default) is what a cancel
 stops: the stream is reset, the callbacks do not run."
   (multiple-value-bind (scheme host port path) (%parse-url url)
     (when (and (null connect-address)
-               (not (balkort.resolve:numeric-address-p host)))
+               (not (burzay:numeric-address-p host)))
       (return-from http2-request
-        (balkort.resolve:resolve-host
+        (burzay:resolve-host
          host
          (lambda (address)
            (http2-request method url :handle handle

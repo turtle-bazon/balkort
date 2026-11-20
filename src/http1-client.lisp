@@ -430,9 +430,9 @@ server and is resent on a fresh connection."
       ;; A name goes to the resolver; the answer comes back on the loop and
       ;; this function re-enters with CONNECT-ADDRESS set.
       (when (and (null connect-address)
-                 (not (balkort.resolve:numeric-address-p host)))
+                 (not (burzay:numeric-address-p host)))
         (return-from %http1-request-raw
-          (balkort.resolve:resolve-host
+          (burzay:resolve-host
            host
            (let ((h *request-handle*))
             (lambda (address)

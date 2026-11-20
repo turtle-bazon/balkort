@@ -238,21 +238,21 @@ that origin is sent over QUIC. Bodies name the server that answered."
 (test resolver-numeric-host-passthrough
   "Numeric and empty hosts are returned immediately without async resolution."
   (let ((got nil) (err nil))
-    (balkort.resolve:resolve-host "127.0.0.1"
+    (burzay:resolve-host "127.0.0.1"
                                   (lambda (a) (setf got a))
                                   (lambda (e) (setf err e))
                                   :resolver :system)
     (is (string= "127.0.0.1" got))
     (is (null err)))
   (let ((got :none) (err nil))
-    (balkort.resolve:resolve-host "::1"
+    (burzay:resolve-host "::1"
                                   (lambda (a) (setf got a))
                                   (lambda (e) (setf err e))
                                   :resolver :system)
     (is (string= "::1" got))
     (is (null err)))
   (let ((got :none) (err nil))
-    (balkort.resolve:resolve-host nil
+    (burzay:resolve-host nil
                                   (lambda (a) (setf got a))
                                   (lambda (e) (setf err e)))
     (is (null got))
@@ -261,7 +261,7 @@ that origin is sent over QUIC. Bodies name the server that answered."
 (test resolver-custom-function
   "A custom resolver function receives host and delivers result via callback."
   (let ((called nil) (got nil) (err nil))
-    (balkort.resolve:resolve-host "example.test"
+    (burzay:resolve-host "example.test"
                                   (lambda (a) (setf got a))
                                   (lambda (e) (setf err e))
                                   :resolver (lambda (host on-success on-error)
@@ -280,8 +280,8 @@ that origin is sent over QUIC. Bodies name the server that answered."
     (sleep 0.2)
     (unwind-protect
          (progn
-           (cl-cht:cht-remhash "localhost" balkort.resolve::*resolved*)
-           (balkort.resolve:resolve-host "localhost"
+           (cl-cht:cht-remhash "localhost" burzay::*resolved*)
+           (burzay:resolve-host "localhost"
                                          (lambda (a) (setf got a))
                                          (lambda (e) (setf err e))
                                          :resolver :system)
@@ -295,17 +295,17 @@ that origin is sent over QUIC. Bodies name the server that answered."
 (test resolver-dns-no-endpoint
   ":DNS without an endpoint reports an error."
   (let ((got nil) (err nil)
-        (old balkort.resolve::*dns-resolver-endpoint*))
-    (setf balkort.resolve::*dns-resolver-endpoint* nil)
+        (old burzay::*dns-resolver-endpoint*))
+    (setf burzay::*dns-resolver-endpoint* nil)
     (unwind-protect
          (progn
-           (balkort.resolve:resolve-host "example.test"
+           (burzay:resolve-host "example.test"
                                          (lambda (a) (setf got a))
                                          (lambda (e) (setf err e))
                                          :resolver :dns)
            (is (null got))
            (is (not (null err))))
-      (setf balkort.resolve::*dns-resolver-endpoint* old))))
+      (setf burzay::*dns-resolver-endpoint* old))))
 
 (defun %dns-a-rdata (dotted)
   "4-byte RDATA for an IPv4 dotted-quad string."
@@ -370,10 +370,10 @@ hit-counter stop-fn)."
                                   :protocol :udp :host "127.0.0.1"
                                   :port port :timeout 2))
                        (key (list "cache.test" endpoint)))
-                  (cl-cht:cht-remhash key balkort.resolve::*dns-cache*)
+                  (cl-cht:cht-remhash key burzay::*dns-cache*)
                   ;; First resolution goes to server.
                   (let ((got nil) (err nil))
-                    (balkort.resolve:resolve-host "cache.test"
+                    (burzay:resolve-host "cache.test"
                                                   (lambda (a) (setf got a))
                                                   (lambda (e) (setf err e))
                                                   :resolver (list :dns :endpoint endpoint))
@@ -384,7 +384,7 @@ hit-counter stop-fn)."
                   (let ((hits-after (first hits)))
                     ;; Second resolution served from TTL cache.
                     (let ((got nil) (err nil))
-                      (balkort.resolve:resolve-host "cache.test"
+                      (burzay:resolve-host "cache.test"
                                                     (lambda (a) (setf got a))
                                                     (lambda (e) (setf err e))
                                                     :resolver (list :dns :endpoint endpoint))
@@ -395,7 +395,7 @@ hit-counter stop-fn)."
                     ;; Cached even after server stops.
                     (funcall stop)
                     (let ((got nil) (err nil))
-                      (balkort.resolve:resolve-host "cache.test"
+                      (burzay:resolve-host "cache.test"
                                                     (lambda (a) (setf got a))
                                                     (lambda (e) (setf err e))
                                                     :resolver (list :dns :endpoint endpoint))
@@ -410,7 +410,7 @@ hit-counter stop-fn)."
   ":DNS uses *dns-resolver-endpoint* when no per-call endpoint is given."
   (let ((loop-thread (bt:make-thread (lambda () (cl-pnet:event-loop-run))
                                      :name "resolver-dns-default-loop"))
-        (old balkort.resolve::*dns-resolver-endpoint*))
+        (old burzay::*dns-resolver-endpoint*))
     (sleep 0.2)
     (unwind-protect
          (multiple-value-bind (sock port hits stop)
@@ -424,11 +424,11 @@ hit-counter stop-fn)."
                 (let ((endpoint (cl-pnet-dns:make-dns-endpoint
                                   :protocol :udp :host "127.0.0.1"
                                   :port port :timeout 2)))
-                  (setf balkort.resolve::*dns-resolver-endpoint* endpoint)
+                  (setf burzay::*dns-resolver-endpoint* endpoint)
                   (cl-cht:cht-remhash (list "default.test" endpoint)
-                                      balkort.resolve::*dns-cache*)
+                                      burzay::*dns-cache*)
                   (let ((got nil) (err nil))
-                    (balkort.resolve:resolve-host "default.test"
+                    (burzay:resolve-host "default.test"
                                                   (lambda (a) (setf got a))
                                                   (lambda (e) (setf err e))
                                                   :resolver :dns)
@@ -437,7 +437,7 @@ hit-counter stop-fn)."
                     (is (string= "203.0.113.8" got)))
                   (is (plusp (first hits))))
              (ignore-errors (funcall stop))))
-      (setf balkort.resolve::*dns-resolver-endpoint* old)
+      (setf burzay::*dns-resolver-endpoint* old)
       (ignore-errors (cl-pnet:event-loop-stop))
       (ignore-errors (bt:join-thread loop-thread)))))
 

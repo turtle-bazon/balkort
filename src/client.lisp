@@ -178,9 +178,9 @@ callbacks."
   (multiple-value-bind (scheme host port path) (%url-parts url)
     (declare (ignore scheme))
     (when (and (null connect-address)
-               (not (balkort.resolve:numeric-address-p host)))
+               (not (burzay:numeric-address-p host)))
       (return-from %auto-https
-        (balkort.resolve:resolve-host
+        (burzay:resolve-host
          host
          (lambda (address)
            (%auto-https method url :handle handle

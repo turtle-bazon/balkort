@@ -42,9 +42,9 @@ stops: the request's QUIC connection is closed and no callback runs."
   (multiple-value-bind (scheme host port path) (%parse-url url)
     (declare (ignore scheme))
     (when (and (null connect-address)
-               (not (balkort.resolve:numeric-address-p host)))
+               (not (burzay:numeric-address-p host)))
       (return-from http3-request
-        (balkort.resolve:resolve-host
+        (burzay:resolve-host
          host
          (lambda (address)
            (http3-request method url :handle handle
