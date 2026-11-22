@@ -313,6 +313,11 @@ that origin is sent over QUIC. Bodies name the server that answered."
                   (uiop:split-string dotted :separator '(#\.)))
           '(vector (unsigned-byte 8))))
 
+(defun %dns-aaaa-rdata ()
+  "16-byte RDATA for the IPv6 literal 2001:db8::1."
+  (coerce #(32 1 13 184 0 0 0 0 0 0 0 0 0 0 0 1)
+          '(vector (unsigned-byte 8))))
+
 (defun %start-test-dns-server (answers-fn)
   "Start a UDP DNS server on 127.0.0.1:0. ANSWERS-FN takes (name qtype) and
 returns (values rdata ttl) or NIL for no answer. Returns (values socket port
@@ -369,7 +374,7 @@ hit-counter stop-fn)."
                 (let* ((endpoint (cl-pnet-dns:make-dns-endpoint
                                   :protocol :udp :host "127.0.0.1"
                                   :port port :timeout 2))
-                       (key (list "cache.test" endpoint)))
+                       (key (list nil "cache.test" endpoint)))
                   (cl-cht:cht-remhash key burzay::*dns-cache*)
                   ;; First resolution goes to server.
                   (let ((got nil) (err nil))
@@ -425,7 +430,7 @@ hit-counter stop-fn)."
                                   :protocol :udp :host "127.0.0.1"
                                   :port port :timeout 2)))
                   (setf burzay::*dns-resolver-endpoint* endpoint)
-                  (cl-cht:cht-remhash (list "default.test" endpoint)
+                  (cl-cht:cht-remhash (list nil "default.test" endpoint)
                                       burzay::*dns-cache*)
                   (let ((got nil) (err nil))
                     (burzay:resolve-host "default.test"
@@ -438,6 +443,111 @@ hit-counter stop-fn)."
                   (is (plusp (first hits))))
              (ignore-errors (funcall stop))))
       (setf burzay::*dns-resolver-endpoint* old)
+      (ignore-errors (cl-pnet:event-loop-stop))
+      (ignore-errors (bt:join-thread loop-thread)))))
+
+(test resolver-dns-family
+  ":DNS asks AAAA for :INET6 and keeps the two families' caches apart."
+  (let ((loop-thread (bt:make-thread (lambda () (cl-pnet:event-loop-run))
+                                     :name "resolver-dns-family-loop"))
+        (queries nil))
+    (sleep 0.2)
+    (unwind-protect
+         (multiple-value-bind (sock port hits stop)
+             (%start-test-dns-server
+              (lambda (name qtype)
+                (when (string-equal name "family.test")
+                  (push qtype queries)
+                  (cond
+                    ((= qtype cl-pnet-dns:+dns-type-aaaa+)
+                     (values (%dns-aaaa-rdata) 60))
+                    ((= qtype cl-pnet-dns:+dns-type-a+)
+                     (values (%dns-a-rdata "203.0.113.9") 60))))))
+           (declare (ignore sock))
+           (unwind-protect
+                (let* ((endpoint (cl-pnet-dns:make-dns-endpoint
+                                  :protocol :udp :host "127.0.0.1"
+                                  :port port :timeout 2))
+                       (resolver (list :dns :endpoint endpoint)))
+                  (dolist (key (list (list :inet6 "family.test" endpoint)
+                                     (list :inet "family.test" endpoint)))
+                    (cl-cht:cht-remhash key burzay::*dns-cache*))
+                  (let ((got nil) (err nil))
+                    (burzay:resolve-host "family.test"
+                                         (lambda (a) (setf got a))
+                                         (lambda (e) (setf err e))
+                                         :resolver resolver
+                                         :family :inet6)
+                    (is (wait-until (lambda () (or got err)) 5))
+                    (is (null err))
+                    (is (string= "2001:DB8:0:0:0:0:0:1" got)))
+                  (is (equal (list cl-pnet-dns:+dns-type-aaaa+) queries))
+                  (let ((hits-after (first hits)))
+                    ;; A second :INET6 request is served from its own entry.
+                    (let ((got nil) (err nil))
+                      (burzay:resolve-host "family.test"
+                                           (lambda (a) (setf got a))
+                                           (lambda (e) (setf err e))
+                                           :resolver resolver
+                                           :family :inet6)
+                      (is (wait-until (lambda () (or got err)) 2))
+                      (is (string= "2001:DB8:0:0:0:0:0:1" got))
+                      (is (= hits-after (first hits))))
+                    ;; :INET must not receive the cached AAAA answer.
+                    (let ((got nil) (err nil))
+                      (burzay:resolve-host "family.test"
+                                           (lambda (a) (setf got a))
+                                           (lambda (e) (setf err e))
+                                           :resolver resolver
+                                           :family :inet)
+                      (is (wait-until (lambda () (or got err)) 5))
+                      (is (null err))
+                      (is (string= "203.0.113.9" got)))
+                    (is (equal (list cl-pnet-dns:+dns-type-a+
+                                     cl-pnet-dns:+dns-type-aaaa+)
+                               queries))))
+             (ignore-errors (funcall stop))))
+      (ignore-errors (cl-pnet:event-loop-stop))
+      (ignore-errors (bt:join-thread loop-thread)))))
+
+(test resolver-canonical-family
+  "Canonical resolution restricts the answer to :family and caches per family."
+  (unless (handler-case (cl-pnet-sockets:lookup-host-canonical "::1")
+            (error () nil))
+    (fiveam:skip "no IPv6 loopback on this host"))
+  (let ((loop-thread (bt:make-thread (lambda () (cl-pnet:event-loop-run))
+                                     :name "resolver-canonical-family-loop")))
+    (sleep 0.2)
+    (unwind-protect
+         (progn
+           (let ((got nil) (canonical :missing) (err nil))
+             (burzay:resolve-host-canonical
+              "localhost"
+              (lambda (address name)
+                (setf got address canonical name))
+              (lambda (e) (setf err e))
+              :family :inet)
+             (is (wait-until (lambda () (or got err)) 5))
+             (is (null err))
+             (is (string= "127.0.0.1" got))
+             (is (or (null canonical) (stringp canonical))))
+           (let ((got nil) (err nil))
+             (burzay:resolve-host-canonical
+              "localhost"
+              (lambda (address name)
+                (declare (ignore name))
+                (setf got address))
+              (lambda (e) (setf err e))
+              :family :inet6)
+             (is (wait-until (lambda () (or got err)) 5))
+             (is (null err))
+             (is (string= "::1" got)))
+           (is (string= "127.0.0.1"
+                        (cl-cht:cht-gethash (list :inet "localhost")
+                                            burzay::*resolved*)))
+           (is (string= "::1"
+                        (cl-cht:cht-gethash (list :inet6 "localhost")
+                                            burzay::*resolved*))))
       (ignore-errors (cl-pnet:event-loop-stop))
       (ignore-errors (bt:join-thread loop-thread)))))
 
