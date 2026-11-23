@@ -163,7 +163,8 @@
 (defun %auto-https (method url &key headers body on-response on-error timeout
                                  cookie-jar verify on-data proxy keep-alive
                                  follow-redirects max-redirects retries
-                                 ca-certificates server-name connect-address resolver
+                                 ca-certificates server-name connect-address
+                                 connect-addresses resolver
                                  (handle *request-handle*))
   "Negotiate the protocol, then run the request on the result.
 
@@ -180,9 +181,9 @@ callbacks."
     (when (and (null connect-address)
                (not (burzay:numeric-address-p host)))
       (return-from %auto-https
-        (burzay:resolve-host
+        (burzay:resolve-host-addresses
          host
-         (lambda (address)
+         (lambda (addresses)
            (%auto-https method url :handle handle
                         :headers headers :body body
                         :on-response on-response :on-error on-error
@@ -192,7 +193,8 @@ callbacks."
                         :max-redirects max-redirects :retries retries
                         :ca-certificates ca-certificates
                         :server-name server-name
-                        :connect-address address
+                        :connect-address (first addresses)
+                        :connect-addresses (rest addresses)
                         :resolver resolver))
          (lambda (e) (when on-error (funcall on-error e)))
          :resolver resolver)))
@@ -302,9 +304,40 @@ callbacks."
                                              (when handler (funcall handler :data data)))
                                   :on-error (lambda (client e)
                                               (declare (ignore client))
-                                              (if handler
-                                                  (funcall handler :error e)
-                                                  (fail e)))
+                                              (cond
+                                                (handler
+                                                 (funcall handler :error e))
+                                                ((and connect-addresses
+                                                      (not (and handle
+                                                                (balkort.http1:request-handle-cancelled
+                                                                 handle))))
+                                                 ;; The first address was
+                                                 ;; refused before the
+                                                 ;; connection opened, so
+                                                 ;; nothing reached a
+                                                 ;; server: try the next one
+                                                 ;; the resolver returned.
+                                                 (setf settled t)
+                                                 (let ((*request-handle* handle))
+                                                   (%auto-https
+                                                    method url :handle handle
+                                                    :headers headers :body body
+                                                    :on-response on-response
+                                                    :on-error on-error
+                                                    :timeout timeout
+                                                    :cookie-jar cookie-jar
+                                                    :verify verify
+                                                    :on-data on-data :proxy proxy
+                                                    :keep-alive keep-alive
+                                                    :follow-redirects follow-redirects
+                                                    :max-redirects max-redirects
+                                                    :retries retries
+                                                    :ca-certificates ca-certificates
+                                                    :server-name server-name
+                                                    :connect-address (first connect-addresses)
+                                                    :connect-addresses (rest connect-addresses)
+                                                    :resolver resolver)))
+                                                (t (fail e))))
                                   :on-close (lambda (client reason)
                                               (declare (ignore client reason))
                                               (when handler (funcall handler :close nil)))))

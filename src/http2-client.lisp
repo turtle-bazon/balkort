@@ -823,7 +823,7 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                                    (keep-alive t) (tls nil)
                                    (follow-redirects t) (max-redirects 5)
                                    (retries 0) ca-certificates server-name
-                                   connect-address resolver
+                                   connect-address connect-addresses resolver
                                    (handle balkort.http1:*request-handle*))
   "Send METHOD URL over HTTP/2, on a pooled connection when one is idle.
 HANDLE (the request handle being started, by default) is what a cancel
@@ -832,9 +832,9 @@ stops: the stream is reset, the callbacks do not run."
     (when (and (null connect-address)
                (not (burzay:numeric-address-p host)))
       (return-from http2-request
-        (burzay:resolve-host
+        (burzay:resolve-host-addresses
          host
-         (lambda (address)
+         (lambda (addresses)
            (http2-request method url :handle handle
                           :headers headers :body body
                           :on-response on-response :on-error on-error
@@ -845,7 +845,8 @@ stops: the stream is reset, the callbacks do not run."
                           :max-redirects max-redirects :retries retries
                           :ca-certificates ca-certificates
                           :server-name server-name
-                          :connect-address address
+                          :connect-address (first addresses)
+                          :connect-addresses (rest addresses)
                           :resolver resolver))
          (lambda (e) (when on-error (funcall on-error e)))
          :resolver resolver)))
@@ -893,27 +894,53 @@ stops: the stream is reset, the callbacks do not run."
             (h2-conn-pool-owner conn) owner)
       (setf (gethash (h2-stream-stream-id stream) (h2-conn-streams conn)) stream)
       (setf (h2-conn-use-tls conn) use-tls)
-      (labels ((retry-or-fail (reason)
-                 (if (and (plusp retries)
-                          (%retryable-method-p method)
-                          (<= (hash-table-count (h2-conn-streams conn)) 1))
-                     (progn
-                       (%h2-abandon-connection conn)
-                       (cl-pnet:timer-start
-                        1 0
-                        (lambda ()
-                          (http2-request
-                           method url :handle handle
-                           :headers headers :body body
-                           :on-response on-response :on-error on-error
-                           :timeout timeout :cookie-jar cookie-jar
-                           :verify verify :on-data on-data :proxy proxy
-                           :tls tls :follow-redirects follow-redirects
-                           :max-redirects max-redirects
-                           :retries (1- retries)
-                           :ca-certificates ca-certificates
-                           :server-name server-name))))
-                     (%h2-fail-connection conn reason))))
+      (labels ((retry-next-address ()
+                 ;; The first address was refused before the connection
+                 ;; opened: nothing reached a server, so the next address
+                 ;; the resolver returned is safe to try.
+                 (%h2-abandon-connection conn)
+                 (cl-pnet:timer-start
+                  0 0
+                  (lambda ()
+                    (http2-request
+                     method url :handle handle
+                     :headers headers :body body
+                     :on-response on-response :on-error on-error
+                     :timeout timeout :cookie-jar cookie-jar
+                     :verify verify :on-data on-data :proxy proxy
+                     :tls tls :follow-redirects follow-redirects
+                     :max-redirects max-redirects
+                     :retries retries
+                     :ca-certificates ca-certificates
+                     :server-name server-name
+                     :connect-address (first connect-addresses)
+                     :connect-addresses (rest connect-addresses)))))
+               (retry-or-fail (reason)
+                 (cond
+                   ((and connect-addresses
+                         (null (h2-conn-tcp-conn conn))
+                         (not (and handle
+                                   (balkort.http1:request-handle-cancelled handle))))
+                    (retry-next-address))
+                   ((and (plusp retries)
+                         (%retryable-method-p method)
+                         (<= (hash-table-count (h2-conn-streams conn)) 1))
+                    (%h2-abandon-connection conn)
+                    (cl-pnet:timer-start
+                     1 0
+                     (lambda ()
+                       (http2-request
+                        method url :handle handle
+                        :headers headers :body body
+                        :on-response on-response :on-error on-error
+                        :timeout timeout :cookie-jar cookie-jar
+                        :verify verify :on-data on-data :proxy proxy
+                        :tls tls :follow-redirects follow-redirects
+                        :max-redirects max-redirects
+                        :retries (1- retries)
+                        :ca-certificates ca-certificates
+                        :server-name server-name)))
+                   (t (%h2-fail-connection conn reason))))))
         (setf (h2-stream-timer stream)
               (when timeout
                 (cl-pnet:timer-start

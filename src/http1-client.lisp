@@ -418,7 +418,7 @@ server and is resent on a fresh connection."
 (defun %http1-request-raw (method url &key headers body on-response on-error
                                       timeout cookie-jar verify on-data proxy
                                       (keep-alive t) ca-certificates server-name
-                                      connect-address resolver)
+                                      connect-address connect-addresses resolver)
   (multiple-value-bind (scheme host0 port0 path0) (%parse-url url)
     (let* ((px (or proxy (uiop:getenv "HTTP_PROXY") (uiop:getenv "http_proxy")))
            (use-px (and px (string= scheme "http")))
@@ -428,26 +428,31 @@ server and is resent on a fresh connection."
            (port (if use-px pport port0))
            (path (if use-px url path0)))
       ;; A name goes to the resolver; the answer comes back on the loop and
-      ;; this function re-enters with CONNECT-ADDRESS set.
+      ;; this function re-enters with CONNECT-ADDRESS set.  The resolver
+      ;; hands over every address it found: a name that has both an IPv6
+      ;; and an IPv4 record may point at a peer listening on only one, so
+      ;; CONNECT-ADDRESSES keeps the rest for the connection to try when
+      ;; the first is refused.
       (when (and (null connect-address)
                  (not (burzay:numeric-address-p host)))
         (return-from %http1-request-raw
-          (burzay:resolve-host
+          (burzay:resolve-host-addresses
            host
            (let ((h *request-handle*))
-            (lambda (address)
-             (unless (%request-cancelled-p h)
-              (let ((*request-handle* h))
-             (%http1-request-raw method url
-                                 :headers headers :body body
-                                 :on-response on-response :on-error on-error
-                                 :timeout timeout :cookie-jar cookie-jar
-                                 :verify verify :on-data on-data :proxy proxy
-                                 :keep-alive keep-alive
-                                 :ca-certificates ca-certificates
-                                 :server-name server-name
-                                 :connect-address address
-                                 :resolver resolver)))))
+             (lambda (addresses)
+               (unless (%request-cancelled-p h)
+                 (let ((*request-handle* h))
+                   (%http1-request-raw method url
+                                       :headers headers :body body
+                                       :on-response on-response :on-error on-error
+                                       :timeout timeout :cookie-jar cookie-jar
+                                       :verify verify :on-data on-data :proxy proxy
+                                       :keep-alive keep-alive
+                                       :ca-certificates ca-certificates
+                                       :server-name server-name
+                                       :connect-address (first addresses)
+                                       :connect-addresses (rest addresses)
+                                       :resolver resolver)))))
            (lambda (e) (when on-error (funcall on-error e)))
            :resolver resolver)))
       (let ((connect-host (or connect-address host))
@@ -462,10 +467,26 @@ server and is resent on a fresh connection."
                                   :ca-certificates ca-certificates
                                   :server-name server-name
                                   :connect-address connect-address
+                                  :connect-addresses connect-addresses
                                   :resolver resolver)))
         (let ((pooled (when keep-alive (%pool-get host port owner)))
               (h *request-handle*))
-          (flet ((connect-fresh ()
+          (labels ((try-next-address ()
+                     (when (and connect-addresses
+                                (not (%request-cancelled-p h)))
+                       (let ((*request-handle* h))
+                         (%http1-request-raw method url
+                                             :headers headers :body body
+                                             :on-response on-response :on-error on-error
+                                             :timeout timeout :cookie-jar cookie-jar
+                                             :verify verify :on-data on-data :proxy proxy
+                                             :keep-alive keep-alive
+                                             :ca-certificates ca-certificates
+                                             :server-name server-name
+                                             :connect-address (first connect-addresses)
+                                             :connect-addresses (rest connect-addresses)
+                                             :resolver resolver))))
+                   (connect-fresh ()
                    (cl-pnet:tcp-connect connect-host port
                     :on-connect (lambda (conn)
                                   (if (%request-cancelled-p h)
@@ -475,7 +496,9 @@ server and is resent on a fresh connection."
                                                            on-response on-error timeout cookie-jar
                                                            verify on-data keep-alive owner))))
                     :on-error (lambda (e)
-                                (when on-error (funcall on-error e))))))
+                                (if connect-addresses
+                                    (try-next-address)
+                                    (when on-error (funcall on-error e)))))))
             (if pooled
                 (%http1-do-request pooled host port method path headers body
                                    on-response on-error timeout cookie-jar verify
@@ -596,7 +619,7 @@ owns redirects and pooling."
 (defun %http1-request-https (method url &key headers body on-response on-error
                                         timeout cookie-jar verify proxy on-data
                                         ca-certificates server-name
-                                        connect-address resolver)
+                                        connect-address connect-addresses resolver)
   "HTTPS/1.1 variant of %http1-request-raw: negotiate http/1.1 explicitly."
   (declare (ignore proxy))
   ;; RESOLVER is not used here: %http1-request-raw already ran the
@@ -633,9 +656,22 @@ owns redirects and pooling."
                   (when handler (funcall handler :data data)))
        :on-error (lambda (c e)
                    (declare (ignore c))
-                   (if handler
-                       (funcall handler :error e)
-                       (when on-error (funcall on-error e))))
+                   (cond
+                     (handler (funcall handler :error e))
+                     ((and connect-addresses
+                           (not (%request-cancelled-p h)))
+                      (let ((*request-handle* h))
+                        (%http1-request-raw method url
+                                            :headers headers :body body
+                                            :on-response on-response :on-error on-error
+                                            :timeout timeout :cookie-jar cookie-jar
+                                            :verify verify :proxy proxy :on-data on-data
+                                            :ca-certificates ca-certificates
+                                            :server-name server-name
+                                            :connect-address (first connect-addresses)
+                                            :connect-addresses (rest connect-addresses)
+                                            :resolver resolver)))
+                     (t (when on-error (funcall on-error e)))))
        :on-close (lambda (c reason)
                    (declare (ignore c reason))
                    (when handler (funcall handler :close nil))))))
