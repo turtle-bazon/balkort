@@ -46,6 +46,36 @@
          (digest (ironclad-unsafe:digest-sequence :sha1 (%utf8-octets concat))))
     (cl-base64:usb8-array-to-base64-string digest)))
 
+(defun %ws-accept-response-p (key status headers)
+  "T when STATUS and HEADERS complete the RFC 6455 handshake for KEY.
+
+Shared by both multiplexed transports: RFC 8441 (HTTP/2) and RFC 9220
+(HTTP/3) extended CONNECT answer with 101 or a 2xx - the servers in this
+tree send 101 - and both carry the same SEC-WEBSOCKET-ACCEPT."
+  (let ((accept (cdr (assoc "sec-websocket-accept" headers :test #'string-equal))))
+    (and status
+         (or (= status 101)
+             (and (>= status 200) (< status 300)))
+         (stringp accept)
+         (string= accept (%accept-key key)))))
+
+(defun %ws-upgrade-complete (ws status headers transport send-fn close-fn)
+  "Install TRANSPORT/SEND-FN/CLOSE-FN and run the handshake and open callbacks.
+
+The per-transport code differs only in what these three things are: a TCP
+connection, an H2 tunnel or an H3 stream pair.  Everything after the
+handshake is the same ws-conn and frame parser."
+  (setf (ws-conn-handshake-done ws) t
+        (ws-conn-open ws) t
+        (ws-conn-transport ws) transport
+        (ws-conn-send-fn ws) send-fn
+        (ws-conn-close-fn ws) close-fn)
+  (when (ws-conn-on-handshake ws)
+    (ignore-errors (funcall (ws-conn-on-handshake ws) ws status headers)))
+  (when (ws-conn-on-open ws)
+    (ignore-errors (funcall (ws-conn-on-open ws) ws)))
+  t)
+
 (defun ws-frame-client (opcode payload)
   "A client WebSocket frame: FIN | opcode, masked (RFC 6455 section 5.3)."
   (let* ((len (length payload))

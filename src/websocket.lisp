@@ -157,43 +157,28 @@
                                  (lambda (sid status response-headers
                                           &optional body)
                                    (declare (ignore body))
-                                   (let* ((accept (cdr (assoc "sec-websocket-accept"
-                                                              response-headers
-                                                              :test #'string-equal)))
-                                          (expected (%accept-key key))
-                                          (ok (and status
-                                                   (or (= status 101)
-                                                       (and (>= status 200) (< status 300)))
-                                                   (stringp accept)
-                                                   (string= accept expected))))
-                                     (if (not ok)
-                                         (progn
-                                           (fail (list :handshake-rejected status response-headers))
-                                           nil)
-                                         (progn
-                                           ;; The handshake ends the connect
-                                           ;; phase: stop the timeout so it
-                                           ;; cannot close a live WebSocket,
-                                           ;; and let FINISHED ignore a late
-                                           ;; connect error.
-                                           (setf finished t)
-                                           (stop-timers)
-                                           (setf (ws-conn-handshake-done ws) t
-                                                 (ws-conn-open ws) t)
-                                           (setf (ws-conn-transport ws) (cons connection sid))
-                                           (setf (ws-conn-send-fn ws)
-                                                 (lambda (bytes)
-                                                   (cl-pnet-quic:h3-ws-send-data h3 sid bytes)))
-                                           (setf (ws-conn-close-fn ws)
-                                                 (lambda ()
-                                                   (ignore-errors
-                                                     (cl-pnet-quic:h3-ws-close-stream h3 sid))))
-                                           (when on-handshake
-                                             (ignore-errors
-                                               (funcall on-handshake ws status response-headers)))
-                                           (when on-open
-                                             (ignore-errors (funcall on-open ws)))
-                                           t))))
+                                   (if (not (%ws-accept-response-p
+                                             key status response-headers))
+                                       (progn
+                                         (fail (list :handshake-rejected status response-headers))
+                                         nil)
+                                       (progn
+                                         ;; The handshake ends the connect
+                                         ;; phase: stop the timeout so it
+                                         ;; cannot close a live WebSocket,
+                                         ;; and let FINISHED ignore a late
+                                         ;; connect error.
+                                         (setf finished t)
+                                         (stop-timers)
+                                         (%ws-upgrade-complete
+                                          ws status response-headers
+                                          (cons connection sid)
+                                          (lambda (bytes)
+                                            (cl-pnet-quic:h3-ws-send-data h3 sid bytes))
+                                          (lambda ()
+                                            (ignore-errors
+                                              (cl-pnet-quic:h3-ws-close-stream h3 sid))))
+                                         t)))
                                  :data-callback
                                  (lambda (payload) (ws-feed-data ws payload))
                                  :close-callback
@@ -217,6 +202,7 @@
                                           (lambda () (fail :timeout)))))
             ws)))))
 
+;;; HTTP/2 transport (Extended CONNECT, RFC 8441)
 (defun %ws-connect-h2 (scheme host port path url orig-scheme is-tls
                         &key on-open on-message on-close on-error
                           on-handshake on-ping subprotocol
@@ -224,7 +210,85 @@
                           server-name ca-certificates
                           connect-address
                           (max-message-size (* 16 1024 1024)))
-  (declare (ignore scheme host port path url orig-scheme is-tls on-open on-message on-close on-error
-                   on-handshake on-ping subprotocol headers timeout verify
-                   server-name ca-certificates connect-address max-message-size))
-  (error "HTTP/2 WebSocket transport not yet implemented in unified API"))
+  (declare (ignore scheme url orig-scheme))
+  (let* ((key (%random-key))
+         (ws (make-ws-conn :transport-type :h2
+                           :buffer (make-array 0 :element-type '(unsigned-byte 8)
+                                               :fill-pointer 0 :adjustable t)
+                           :on-open on-open :on-message on-message
+                           :on-close on-close :on-error on-error
+                           :on-ping on-ping :subprotocol subprotocol
+                           :max-message-size max-message-size))
+         (finished nil)
+         (tunnel nil)
+         (timeout-timer nil))
+    (labels ((stop-timers ()
+               (when timeout-timer
+                 (ignore-errors (cl-pnet:timer-stop timeout-timer))))
+             ;; The tunnel reports after it has already gone away: record the
+             ;; close here, do not call back into it.
+             (tunnel-error (reason)
+               (unless finished
+                 (setf finished t)
+                 (stop-timers)
+                 (setf (ws-conn-closed ws) t)
+                 (when on-error (funcall on-error ws reason))))
+             (tunnel-closed (reason)
+               (unless finished
+                 (setf finished t)
+                 (stop-timers)
+                 (setf (ws-conn-closed ws) t)
+                 (when on-close (funcall on-close ws 1006 reason))))
+             ;; The handshake was rejected: we own the tunnel, so end it.
+             (fail (reason)
+               (unless finished
+                 (setf finished t)
+                 (stop-timers)
+                 (when tunnel
+                   (ignore-errors
+                     (balkort.http2:h2-tunnel-abort tunnel reason)))
+                 (setf (ws-conn-closed ws) t)
+                 (when on-error (funcall on-error ws reason))))
+             (start-tunnel (status response-headers)
+               (if (not (%ws-accept-response-p key status response-headers))
+                   (fail (list :handshake-rejected status response-headers))
+                   (progn
+                     ;; The handshake ends the connect phase: the timeout
+                     ;; must not close the session, and FINISHED ignores a
+                     ;; late connect error.
+                     (setf finished t)
+                     (stop-timers)
+                     (%ws-upgrade-complete
+                      ws status response-headers tunnel
+                      (lambda (bytes)
+                        (balkort.http2:h2-tunnel-send tunnel bytes))
+                      (lambda ()
+                        (balkort.http2:h2-tunnel-close tunnel)))))))
+      (setf tunnel
+            (balkort.http2:h2-websocket-tunnel
+             host port path
+             :use-tls is-tls
+             :verify verify
+             :ca-certificates ca-certificates
+             :server-name server-name
+             :connect-address connect-address
+             :headers (append
+                       (list (cons ":protocol" "websocket")
+                             (cons "sec-websocket-key" key)
+                             (cons "sec-websocket-version" "13"))
+                       (when subprotocol
+                         (list (cons "sec-websocket-protocol" subprotocol)))
+                       headers)
+             :on-headers #'start-tunnel
+             :on-data (lambda (bytes) (ws-feed-data ws bytes))
+             :on-close #'tunnel-closed
+             :on-error #'tunnel-error))
+      (when (and timeout (plusp timeout))
+        (setf timeout-timer
+              (cl-pnet:timer-start
+               timeout 0
+               (lambda ()
+                 (when tunnel
+                   (ignore-errors
+                     (balkort.http2:h2-tunnel-abort tunnel :timeout)))))))
+      ws)))

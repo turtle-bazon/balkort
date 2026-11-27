@@ -662,6 +662,150 @@ extended CONNECT succeeded, so FAIL closed a live WebSocket at the timeout."
         (ignore-errors (cl-pnet:event-loop-stop))
         (ignore-errors (bt:join-thread loop-thread))))))
 
+(test websocket-h2c-roundtrip
+  "WebSocket over cleartext HTTP/2 (RFC 8441 extended CONNECT): the balkort
+client opens a tunnel with prior knowledge h2c, echoes text and binary, and
+closes."
+  (let* ((app (lambda (env)
+                (if (and (string= (getf env :path-info) "/ws")
+                         (pesekey.websocket:websocket-request-p env))
+                    (pesekey.websocket:accept
+                     :on-message
+                     (lambda (c payload &key textp opcode)
+                       (declare (ignore opcode))
+                       (if textp
+                           (pesekey.websocket:websocket-send-text c payload)
+                           (pesekey.websocket:websocket-send-binary c payload))))
+                    '(200 (:content-type "text/plain") ("ok")))))
+         (server (pesekey.server:start-server
+                  :address "127.0.0.1" :port 0 :app app)))
+    (let ((port (cl-pnet:listener-bound-port server))
+          (loop-thread (bt:make-thread (lambda () (cl-pnet:event-loop-run))
+                                       :name "balkort-ws-h2c-loop")))
+      (sleep 0.3)
+      (unwind-protect
+           (let ((opened nil) (text-msg nil) (bin-msg nil) (error nil))
+             (let ((ws (balkort:websocket-connect
+                        (format nil "ws://127.0.0.1:~A/ws" port)
+                        :version :h2
+                        :verify nil :timeout 5
+                        :on-open (lambda (w) (declare (ignore w)) (setf opened t))
+                        :on-message (lambda (w payload &key opcode textp)
+                                      (declare (ignore w opcode))
+                                      (if textp
+                                          (setf text-msg payload)
+                                          (setf bin-msg payload)))
+                        :on-error (lambda (w e) (declare (ignore w))
+                                    (setf error e)))))
+               (is (not (null (wait-until (lambda () (or opened error)) 5))))
+               (is (null error))
+               (is (not (null opened)))
+               (balkort:websocket-send-text ws "hello")
+               (is (not (null (wait-until (lambda () text-msg) 5))))
+               (is (string= "hello" text-msg))
+               (balkort:websocket-send-binary ws #(1 2 3 4))
+               (is (not (null (wait-until (lambda () bin-msg) 5))))
+               (is (equalp #(1 2 3 4) bin-msg))
+               (balkort:websocket-close ws 1000 "bye")))
+        (ignore-errors (pesekey.server:stop-server server))
+        (ignore-errors (cl-pnet:event-loop-stop))
+        (ignore-errors (bt:join-thread loop-thread))))))
+
+(test websocket-h2-roundtrip
+  "WebSocket over TLS HTTP/2 (RFC 8441): ALPN selects h2, the extended CONNECT
+tunnel echoes, and close ends the stream."
+  (let* ((server
+           (pesekey.server:start-tls-server
+            :address "127.0.0.1" :port 0
+            :cert-path (cert "server-cert.pem")
+            :key-path (cert "server-key.pem")
+            :alpn '("h2")
+            :app (lambda (env)
+                   (if (and (string= (getf env :path-info) "/ws")
+                            (pesekey.websocket:websocket-request-p env))
+                       (pesekey.websocket:accept
+                        :on-message
+                        (lambda (c payload &key textp opcode)
+                          (declare (ignore opcode))
+                          (if textp
+                              (pesekey.websocket:websocket-send-text c payload)
+                              (pesekey.websocket:websocket-send-binary c payload))))
+                       '(200 (:content-type "text/plain") ("ok"))))))
+         (port (cl-pnet-tls-server:tls-server-port server))
+         (loop-thread (bt:make-thread (lambda () (cl-pnet:event-loop-run))
+                                      :name "balkort-ws-h2-loop")))
+    (sleep 0.3)
+    (unwind-protect
+         (let ((opened nil) (text-msg nil) (error nil)
+               (url (format nil "wss://127.0.0.1:~A/ws" port)))
+           (let ((ws (balkort:websocket-connect
+                      url
+                      :version :h2
+                      :verify nil :timeout 5
+                      :on-open (lambda (w) (declare (ignore w)) (setf opened t))
+                      :on-message (lambda (w payload &key opcode textp)
+                                    (declare (ignore w opcode))
+                                    (when textp (setf text-msg payload)))
+                      :on-error (lambda (w e) (declare (ignore w))
+                                  (setf error e)))))
+             (is (not (null (wait-until (lambda () (or opened error)) 5))))
+             (is (null error))
+             (is (not (null opened)))
+             (balkort:websocket-send-text ws "over h2")
+             (is (not (null (wait-until (lambda () text-msg) 5))))
+             (is (string= "over h2" text-msg))
+             (balkort:websocket-close ws 1000 "bye")))
+      (ignore-errors (pesekey.server:stop-tls-server server))
+      (ignore-errors (cl-pnet:event-loop-stop))
+      (ignore-errors (bt:join-thread loop-thread)))))
+
+(test websocket-h2-connect-timeout-stops-at-upgrade
+  "The H2 connect timeout also stops when the extended CONNECT succeeds.
+
+It used to be armed and forgotten exactly like the H1 and H3 ones, so the
+first session would die at the timeout."
+  (let* ((app (lambda (env)
+                (if (and (string= (getf env :path-info) "/ws")
+                         (pesekey.websocket:websocket-request-p env))
+                    (pesekey.websocket:accept
+                     :on-message
+                     (lambda (c payload &key textp opcode)
+                       (declare (ignore opcode))
+                       (if textp
+                           (pesekey.websocket:websocket-send-text c payload)
+                           (pesekey.websocket:websocket-send-binary c payload))))
+                    '(200 (:content-type "text/plain") ("ok")))))
+         (server (pesekey.server:start-server
+                  :address "127.0.0.1" :port 0 :app app)))
+    (let ((port (cl-pnet:listener-bound-port server))
+          (loop-thread (bt:make-thread (lambda () (cl-pnet:event-loop-run))
+                                       :name "balkort-ws-h2-timeout-loop")))
+      (sleep 0.3)
+      (unwind-protect
+           (let ((opened nil) (text-msg nil) (error nil))
+             (let ((ws (balkort:websocket-connect
+                        (format nil "ws://127.0.0.1:~A/ws" port)
+                        :version :h2
+                        :verify nil :timeout 1
+                        :on-open (lambda (w) (declare (ignore w)) (setf opened t))
+                        :on-message (lambda (w payload &key opcode textp)
+                                      (declare (ignore w opcode))
+                                      (when textp (setf text-msg payload)))
+                        :on-error (lambda (w e) (declare (ignore w))
+                                    (setf error e)))))
+               (is (not (null (wait-until (lambda () (or opened error)) 5))))
+               (is (null error))
+               (is (not (null opened)))
+               (sleep 2)
+               (is (null error))
+               (unless error
+                 (balkort:websocket-send-text ws "still here")
+                 (is (not (null (wait-until (lambda () text-msg) 5))))
+                 (is (string= "still here" text-msg)))))
+        (ignore-errors (pesekey.server:stop-server server))
+        (ignore-errors (cl-pnet:event-loop-stop))
+        (ignore-errors (bt:join-thread loop-thread))))))
+
 (test websocket-h1-connect-timeout-stops-at-upgrade
   "The connect timeout bounds the connect and the handshake, not the session.
 

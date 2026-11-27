@@ -140,6 +140,8 @@
   (:use #:cl)
   (:import-from #:balkort.h2)
   (:export #:http2-request #:http2-request-on-client
+           #:h2-websocket-tunnel #:h2-tunnel-send #:h2-tunnel-close
+           #:h2-tunnel-abort
            #:http2-get #:http2-post #:http2-head #:http2-put #:http2-delete))
 
 (defpackage #:balkort.http3

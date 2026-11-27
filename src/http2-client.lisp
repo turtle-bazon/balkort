@@ -67,7 +67,13 @@
   (request-body-offset 0)
   ;; The caller's REQUEST-HANDLE, so a redirect or a retry started later,
   ;; from a callback, is still the request a cancel stops.
-  (handle nil))
+  (handle nil)
+  ;; A tunnel stream (RFC 8441 extended CONNECT) stays open after its
+  ;; response headers: the headers go to the tunnel once, DATA goes to the
+  ;; tunnel's ON-DATA, and END_STREAM or RST_STREAM closes the tunnel
+  ;; instead of completing a response.
+  (tunnel nil)
+  (headers-delivered (list nil)))
 
 (defstruct h2-conn
   (host nil)
@@ -90,6 +96,15 @@
   ;; run on the connection's event loop, which is not necessarily the caller
   ;; thread, so the put must use the owner recorded at creation.
   (pool-owner nil))
+
+(defstruct h2-tunnel
+  conn
+  stream
+  (closed nil)
+  on-headers
+  on-data
+  on-close
+  on-error)
 
 (defparameter *h2-pools*
   (cl-cht:make-cht :test 'eq :size 16 :mode :auto)
@@ -178,12 +193,18 @@ reuse a connection on the wrong loop.")
     (setf (h2-conn-closed conn) t)
     (maphash (lambda (sid stream)
                (declare (ignore sid))
-               (unless (car (h2-stream-delivered stream))
-                 (setf (car (h2-stream-delivered stream)) t)
-                 (when (h2-stream-timer stream)
-                   (ignore-errors (cl-pnet:timer-stop (h2-stream-timer stream))))
-                 (let ((oe (h2-stream-on-error stream)))
-                   (when oe (funcall oe reason)))))
+               (cond
+                 ;; A tunnel reports through its own callbacks; it must not
+                 ;; run %H2-ABANDON-CONNECTION from inside this maphash,
+                 ;; which walks the same table.
+                 ((h2-stream-tunnel stream)
+                  (%h2-tunnel-notify-error (h2-stream-tunnel stream) reason))
+                 ((not (car (h2-stream-delivered stream)))
+                  (setf (car (h2-stream-delivered stream)) t)
+                  (when (h2-stream-timer stream)
+                    (ignore-errors (cl-pnet:timer-stop (h2-stream-timer stream))))
+                  (let ((oe (h2-stream-on-error stream)))
+                    (when oe (funcall oe reason))))))
              (h2-conn-streams conn))
     (clrhash (h2-conn-streams conn))
     (%h2-pool-remove conn)
@@ -385,8 +406,22 @@ by the whole connection, so skipping a block would corrupt the next one."
               (unless (string-equal (car h) ":status")
                 (push (cons (first h) (second h))
                       (h2-stream-response-headers stream)))))))
+    ;; A tunnel's response headers are the handshake: hand them over once,
+    ;; as soon as the status is known, because a 101/200 response does not
+    ;; end the stream and %STREAM-COMPLETE would never run.
+    (when (and (h2-stream-tunnel stream)
+               (car (h2-stream-status stream))
+               (not (car (h2-stream-headers-delivered stream))))
+      (setf (car (h2-stream-headers-delivered stream)) t)
+      (let ((cb (h2-tunnel-on-headers (h2-stream-tunnel stream))))
+        (when cb
+          (funcall cb (car (h2-stream-status stream))
+                   (nreverse (copy-list (h2-stream-response-headers stream)))))))
     (when (and end-stream-p (car (h2-stream-status stream)))
-      (unless (car (h2-stream-delivered stream))
+      (when (h2-stream-tunnel stream)
+        (%h2-tunnel-peer-closed stream conn))
+      (unless (or (h2-stream-tunnel stream)
+                  (car (h2-stream-delivered stream)))
         (setf (car (h2-stream-delivered stream)) t)
         (when (h2-stream-timer stream)
           (ignore-errors (cl-pnet:timer-stop (h2-stream-timer stream))))
@@ -470,7 +505,11 @@ window and the stream send window."
                (balkort.h2:make-frame
                 balkort.h2:+frame-data+ stream-id
                 (subseq body offset (+ offset n))
-                (if last balkort.h2:+flag-end-stream+ 0)))
+                ;; A tunnel has no request body to end: its DATA is the
+                ;; WebSocket and the stream stays open until CLOSE.
+                (if (and last (not (h2-stream-tunnel stream)))
+                    balkort.h2:+flag-end-stream+
+                    0)))
               (decf (balkort.h2stream:http2-connection-remote-window-size conn-state) n)
               (decf (h2-stream-send-window stream) n)
               (incf offset n))))
@@ -589,20 +628,29 @@ window and the stream send window."
                             (when (h2-stream-timer stream)
                               (ignore-errors
                                 (cl-pnet:timer-stop (h2-stream-timer stream))))
-                            (unless (car (h2-stream-delivered stream))
-                              (setf (car (h2-stream-delivered stream)) t)
-                              (let ((oe (h2-stream-on-error stream)))
-                                (when oe
-                                  (funcall oe
-                                           (make-condition
-                                            'simple-error
-                                            :format-control "stream reset by the server (~A)"
-                                            :format-arguments
-                                            (list (%h2-error-code-name
-                                                   (%payload-u32 payload 0))))))))
-                            (remhash stream-id (h2-conn-streams conn))
-                            (when (zerop (hash-table-count (h2-conn-streams conn)))
-                              (%h2-pool-put conn)))))
+                            (let ((reason
+                                    (make-condition
+                                     'simple-error
+                                     :format-control "stream reset by the server (~A)"
+                                     :format-arguments
+                                     (list (%h2-error-code-name
+                                            (%payload-u32 payload 0))))))
+                              (if (h2-stream-tunnel stream)
+                                  (progn
+                                    (%h2-tunnel-notify-error
+                                     (h2-stream-tunnel stream) reason)
+                                    (remhash stream-id (h2-conn-streams conn))
+                                    ;; A tunnel connection carries only its
+                                    ;; own stream; do not pool it.
+                                    (%h2-abandon-connection conn))
+                                  (progn
+                                    (unless (car (h2-stream-delivered stream))
+                                      (setf (car (h2-stream-delivered stream)) t)
+                                      (let ((oe (h2-stream-on-error stream)))
+                                        (when oe (funcall oe reason))))
+                                    (remhash stream-id (h2-conn-streams conn))
+                                    (when (zerop (hash-table-count (h2-conn-streams conn)))
+                                      (%h2-pool-put conn))))))))
                        ((= ftype 1)
                         (let ((stream (gethash stream-id (h2-conn-streams conn))))
                           ;; a stream this side reset still has its block
@@ -641,18 +689,25 @@ window and the stream send window."
                                 (let ((on-data-cb (h2-stream-on-data stream)))
                                   (when on-data-cb
                                     (funcall on-data-cb body)))
-                                (loop for b across body
-                                      do (vector-push-extend
-                                          b (h2-stream-response-body stream))))
+                                ;; A tunnel's DATA is a WebSocket frame
+                                ;; stream, not a response body: accumulating
+                                ;; it would grow for the life of the session.
+                                (unless (h2-stream-tunnel stream)
+                                  (loop for b across body
+                                        do (vector-push-extend
+                                            b (h2-stream-response-body stream)))))
                               ;; Padding counts against the receive window too.
                               (%h2-note-window conn stream-id (length payload)))
                             (when (logtest flags balkort.h2:+flag-end-stream+)
-                              (unless (car (h2-stream-delivered stream))
-                                (setf (car (h2-stream-delivered stream)) t)
-                                (when (h2-stream-timer stream)
-                                  (ignore-errors
-                                    (cl-pnet:timer-stop (h2-stream-timer stream))))
-                                (%stream-complete stream conn))))))
+                              (cond
+                                ((h2-stream-tunnel stream)
+                                 (%h2-tunnel-peer-closed stream conn))
+                                ((not (car (h2-stream-delivered stream)))
+                                 (setf (car (h2-stream-delivered stream)) t)
+                                 (when (h2-stream-timer stream)
+                                   (ignore-errors
+                                     (cl-pnet:timer-stop (h2-stream-timer stream))))
+                                 (%stream-complete stream conn)))))))
                        (t nil))
                      (incf pos (+ 9 flen))))))
       ;; Drop what was consumed, or the next read decodes HPACK blocks twice.
@@ -717,9 +772,13 @@ sent \"Content-Type\" failed against Cloudflare-fronted providers."
        conn
        (balkort.h2:make-frame
         balkort.h2:+frame-headers+ stream-id header-block
-        (if has-body
-            balkort.h2:+flag-end-headers+
-            (logior balkort.h2:+flag-end-headers+ balkort.h2:+flag-end-stream+)))))
+        ;; A tunnel's stream must stay open after the request head: the
+        ;; frames it carries are the WebSocket, and END_STREAM here would
+        ;; half-close it before the first one.
+        (if (and (not has-body)
+                 (not (h2-stream-tunnel stream)))
+            (logior balkort.h2:+flag-end-headers+ balkort.h2:+flag-end-stream+)
+            balkort.h2:+flag-end-headers+))))
     (when has-body
       (setf (h2-stream-request-body stream) body-octets
             (h2-stream-request-body-offset stream) 0)
@@ -1050,3 +1109,181 @@ stops: the stream is reset, the callbacks do not run."
 (defun http2-delete (url &key headers body on-response on-error timeout cookie-jar (verify t) on-data proxy (follow-redirects t) (max-redirects 5) (retries 0))
   (http2-request "DELETE" url :headers headers :body body :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy :follow-redirects follow-redirects :max-redirects max-redirects :retries retries))
 
+
+;;; ---- RFC 8441 extended CONNECT tunnels ----
+;;;
+;;; WebSocket over HTTP/2 is one CONNECT stream with :protocol websocket that
+;;; stays open after its response head.  The frame machinery above already
+;;; carries it; a tunnel only changes what the stream means: the response
+;;; headers are the handshake and are handed over once, DATA is the tunnel's
+;;; bytes in both directions, and END_STREAM or RST_STREAM closes it.
+
+(defun %h2-tunnel-notify-error (tunnel reason)
+  "Report REASON to TUNNEL once.  Callers own the connection cleanup."
+  (unless (h2-tunnel-closed tunnel)
+    (setf (h2-tunnel-closed tunnel) t
+          (h2-conn-closed (h2-tunnel-conn tunnel)) t)
+    (let ((cb (h2-tunnel-on-error tunnel)))
+      (when cb (funcall cb reason)))))
+
+(defun %h2-tunnel-notify-close (tunnel reason)
+  "Report a clean peer close to TUNNEL once."
+  (unless (h2-tunnel-closed tunnel)
+    (setf (h2-tunnel-closed tunnel) t
+          (h2-conn-closed (h2-tunnel-conn tunnel)) t)
+    (let ((cb (h2-tunnel-on-close tunnel)))
+      (when cb (funcall cb reason)))))
+
+(defun %h2-tunnel-peer-closed (stream conn)
+  "The peer ended STREAM's tunnel: report the close and drop the connection."
+  (%h2-tunnel-notify-close (h2-stream-tunnel stream) "tunnel closed")
+  (remhash (h2-stream-stream-id stream) (h2-conn-streams conn))
+  (%h2-abandon-connection conn))
+
+(defun h2-websocket-tunnel (host port path
+                            &key use-tls (verify t) ca-certificates
+                              server-name connect-address headers
+                              on-headers on-data on-close on-error)
+  "Open an RFC 8441 extended CONNECT tunnel to HOST:PORT at PATH.
+
+HEADERS carries the handshake fields (:protocol, sec-websocket-key and
+sec-websocket-version).  ON-HEADERS is called once with (values STATUS
+HEADERS) when the response head arrives; ON-DATA with the bytes of each DATA
+frame; ON-CLOSE when the peer ends the stream; ON-ERROR with a condition or
+string when the connection fails.  The tunnel's connection is never pooled:
+it belongs to this WebSocket for its whole life."
+  (let* ((conn-state (balkort.h2stream:make-http2-connection))
+         (conn (make-h2-conn :host host :port port :use-tls use-tls
+                             :conn-state conn-state))
+         (stream (make-h2-stream
+                  :stream-id (%alloc-stream-id conn)
+                  :send-window (balkort.h2stream:peer-initial-window-size conn-state)
+                  :status (list nil)
+                  :delivered (list nil)
+                  :headers-delivered (list nil)
+                  :method "CONNECT"
+                  :path path
+                  :host host
+                  :use-tls use-tls
+                  :headers headers
+                  :verify (if verify t nil)))
+         (tunnel (make-h2-tunnel :conn conn :stream stream
+                                 :on-headers on-headers :on-data on-data
+                                 :on-close on-close :on-error on-error)))
+    (setf (h2-stream-tunnel stream) tunnel)
+    ;; The DATA dispatcher reads the stream's callback; route it to the
+    ;; tunnel so its bytes reach the WebSocket parser.
+    (setf (h2-stream-on-data stream)
+          (lambda (bytes)
+            (let ((cb (h2-tunnel-on-data tunnel)))
+              (when cb (funcall cb bytes)))))
+    (setf (gethash (h2-stream-stream-id stream) (h2-conn-streams conn)) stream)
+    (labels ((start ()
+               (%h2-send-preface conn)
+               (%send-request conn stream)))
+      (cond
+        (use-tls
+         (cl-pnet-tls-client:make-tls-client
+          (or connect-address host) port
+          :verify-mode (if verify :peer :none)
+          :ca-certificates
+          (when verify
+            (or ca-certificates
+                (probe-file "/etc/ssl/certs/ca-certificates.crt")
+                (probe-file "/etc/pki/tls/certs/ca-bundle.crt")))
+          :hostname (or server-name host)
+          :alpn (list "h2")
+          :on-open (lambda (c alpn)
+                     (setf (h2-conn-tcp-conn conn) c)
+                     (cond
+                       ((h2-conn-closed conn)
+                        (ignore-errors (cl-pnet-tls-client:tls-client-close c)))
+                       ((equal alpn "h2") (start))
+                       (t
+                        (%h2-tunnel-notify-error
+                         tunnel
+                         (format nil "the server did not negotiate HTTP/2 (ALPN ~A)"
+                                 alpn))
+                        (ignore-errors (cl-pnet-tls-client:tls-client-close c)))))
+          :on-data (lambda (c data)
+                     (declare (ignore c))
+                     (%conn-read-data conn data)
+                     nil)
+          :on-error (lambda (c e)
+                      (declare (ignore c))
+                      (%h2-tunnel-notify-error tunnel e))
+          :on-close (lambda (c r)
+                      (declare (ignore c r))
+                      (%h2-tunnel-notify-error tunnel "connection closed"))))
+        (t
+         (cl-pnet:tcp-connect
+          (or connect-address host) port
+          :on-connect (lambda (c)
+                        (setf (h2-conn-tcp-conn conn) c)
+                        (if (h2-conn-closed conn)
+                            (ignore-errors (cl-pnet:close-connection c))
+                            (progn
+                              (start)
+                              (cl-pnet:tcp-read
+                               c (lambda (data) (%conn-read-data conn data))))))
+          :on-error (lambda (e) (%h2-tunnel-notify-error tunnel e))))))
+    tunnel))
+
+(defun h2-tunnel-send (tunnel bytes)
+  "Queue BYTES on TUNNEL and write what the flow-control windows allow."
+  (unless (h2-tunnel-closed tunnel)
+    (let* ((conn (h2-tunnel-conn tunnel))
+           (stream (h2-tunnel-stream tunnel)))
+      (cond
+        ((h2-conn-closed conn)
+         (%h2-tunnel-notify-error tunnel "connection closed")
+         nil)
+        ((zerop (length bytes)) t)
+        (t
+         (let ((pending (h2-stream-request-body stream)))
+           (setf (h2-stream-request-body stream)
+                 (if pending
+                     (cl-pnet:concat-octets pending bytes)
+                     (progn
+                       (setf (h2-stream-request-body-offset stream) 0)
+                       bytes)))
+           (%flush-request-body conn stream)
+           t))))))
+
+(defun h2-tunnel-close (tunnel)
+  "Close TUNNEL: flush what is queued, then end its stream."
+  (unless (h2-tunnel-closed tunnel)
+    (setf (h2-tunnel-closed tunnel) t)
+    (let* ((conn (h2-tunnel-conn tunnel))
+           (stream (h2-tunnel-stream tunnel))
+           (sid (h2-stream-stream-id stream)))
+      (when (and sid (not (h2-conn-closed conn)))
+        (ignore-errors
+          (%flush-request-body conn stream)
+          (%send-frame
+           conn
+           (balkort.h2:make-frame
+            balkort.h2:+frame-data+ sid
+            (make-array 0 :element-type '(unsigned-byte 8))
+            balkort.h2:+flag-end-stream+))))
+      (when sid (remhash sid (h2-conn-streams conn)))
+      (%h2-abandon-connection conn))))
+
+(defun h2-tunnel-abort (tunnel reason)
+  "Fail TUNNEL with REASON, resetting its stream when it can."
+  (unless (h2-tunnel-closed tunnel)
+    (setf (h2-tunnel-closed tunnel) t)
+    (let* ((conn (h2-tunnel-conn tunnel))
+           (stream (h2-tunnel-stream tunnel))
+           (sid (h2-stream-stream-id stream)))
+      (when (and sid (not (h2-conn-closed conn)))
+        (ignore-errors
+          (%send-frame
+           conn
+           (balkort.h2:make-frame
+            balkort.h2:+frame-rst-stream+ sid
+            (%u32-octets balkort.h2:+error-cancel+)))))
+      (when sid (remhash sid (h2-conn-streams conn)))
+      (%h2-abandon-connection conn)
+      (let ((cb (h2-tunnel-on-error tunnel)))
+        (when cb (funcall cb reason))))))
