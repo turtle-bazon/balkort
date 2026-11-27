@@ -614,6 +614,105 @@ binary messages, and closes cleanly."
         (ignore-errors (cl-pnet:event-loop-stop))
         (ignore-errors (bt:join-thread loop-thread))))))
 
+(test websocket-h3-connect-timeout-stops-at-upgrade
+  "The connect timeout bounds the QUIC connect and the handshake only.
+
+The H3 transport arms the same one-shot timer and never stopped it when the
+extended CONNECT succeeded, so FAIL closed a live WebSocket at the timeout."
+  (multiple-value-bind (sock port)
+      (pesekey:start-quic-server
+       :address "127.0.0.1" :port 0
+       :cert-path (cert "server-cert.pem")
+       :key-path (cert "server-key.pem")
+       :app (lambda (env)
+              (if (and (string= (getf env :path-info) "/ws")
+                       (pesekey.websocket:websocket-request-p env))
+                  (pesekey.websocket:accept
+                   :on-message (lambda (c payload &key textp opcode)
+                                 (declare (ignore opcode))
+                                 (if textp
+                                     (pesekey.websocket:websocket-send-text c payload)
+                                     (pesekey.websocket:websocket-send-binary c payload))))
+                  '(200 (:content-type "text/plain") ("ok")))))
+    (let ((loop-thread (bt:make-thread (lambda () (cl-pnet:event-loop-run))
+                                       :name "balkort-ws-h3-timeout-loop")))
+      (sleep 0.3)
+      (unwind-protect
+           (let ((opened nil) (text-msg nil) (error nil)
+                 (url (format nil "wss://127.0.0.1:~A/ws" port)))
+             (let ((ws (balkort:websocket-connect
+                        url
+                        :verify nil :timeout 1
+                        :on-open (lambda (w) (declare (ignore w)) (setf opened t))
+                        :on-message (lambda (w payload &key opcode textp)
+                                      (declare (ignore w opcode))
+                                      (when textp (setf text-msg payload)))
+                        :on-error (lambda (w e) (declare (ignore w))
+                                    (setf error e)))))
+               (is (not (null (wait-until (lambda () (or opened error)) 8))))
+               (is (null error))
+               (is (not (null opened)))
+               (sleep 2)
+               (is (null error))
+               (unless error
+                 (balkort:websocket-send-text ws "still here")
+                 (is (not (null (wait-until (lambda () text-msg) 5))))
+                 (is (string= "still here" text-msg)))))
+        (ignore-errors (pesekey:stop-quic-server sock))
+        (ignore-errors (cl-pnet:event-loop-stop))
+        (ignore-errors (bt:join-thread loop-thread))))))
+
+(test websocket-h1-connect-timeout-stops-at-upgrade
+  "The connect timeout bounds the connect and the handshake, not the session.
+
+The one-shot timer armed for the connect was never stopped when the upgrade
+succeeded: FAIL saw FINISHED still NIL and closed a healthy connection
+exactly TIMEOUT seconds after it opened, whatever traffic it carried, so any
+H1 WebSocket client using the default timeout died mid-session."
+  (let* ((app (lambda (env)
+                (if (and (string= (getf env :path-info) "/ws")
+                         (pesekey.websocket:websocket-request-p env))
+                    (pesekey.websocket:accept
+                     :on-message
+                     (lambda (c payload &key textp opcode)
+                       (declare (ignore opcode))
+                       (if textp
+                           (pesekey.websocket:websocket-send-text c payload)
+                           (pesekey.websocket:websocket-send-binary c payload))))
+                    '(200 (:content-type "text/plain") ("ok")))))
+         (server (pesekey.server:start-server
+                  :address "127.0.0.1" :port 0 :app app)))
+    (let ((port (cl-pnet:listener-bound-port server))
+          (loop-thread (bt:make-thread (lambda () (cl-pnet:event-loop-run))
+                                       :name "balkort-ws-timeout-loop")))
+      (sleep 0.3)
+      (unwind-protect
+           (let ((opened nil) (text-msg nil) (error nil))
+             (let ((ws (balkort:websocket-connect
+                        (format nil "ws://127.0.0.1:~A/ws" port)
+                        :version :h1
+                        :verify nil :timeout 1
+                        :on-open (lambda (w) (declare (ignore w)) (setf opened t))
+                        :on-message (lambda (w payload &key opcode textp)
+                                      (declare (ignore w opcode))
+                                      (when textp (setf text-msg payload)))
+                        :on-error (lambda (w e) (declare (ignore w))
+                                    (setf error e)))))
+               (is (not (null (wait-until (lambda () (or opened error)) 5))))
+               (is (null error))
+               (is (not (null opened)))
+               ;; Outlive the connect timeout, then use the connection: an
+               ;; open connection must not be closed by the connect timer.
+               (sleep 2)
+               (is (null error))
+               (unless error
+                 (balkort:websocket-send-text ws "still here")
+                 (is (not (null (wait-until (lambda () text-msg) 5))))
+                 (is (string= "still here" text-msg)))))
+        (ignore-errors (pesekey.server:stop-server server))
+        (ignore-errors (cl-pnet:event-loop-stop))
+        (ignore-errors (bt:join-thread loop-thread))))))
+
 (test websocket-h1-roundtrip
   "WebSocket over plaintext HTTP/1.1: the handshake ends with real CRLFCRLF,
 the echo works, and the close frame goes out.

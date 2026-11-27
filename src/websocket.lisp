@@ -171,6 +171,13 @@
                                            (fail (list :handshake-rejected status response-headers))
                                            nil)
                                          (progn
+                                           ;; The handshake ends the connect
+                                           ;; phase: stop the timeout so it
+                                           ;; cannot close a live WebSocket,
+                                           ;; and let FINISHED ignore a late
+                                           ;; connect error.
+                                           (setf finished t)
+                                           (stop-timers)
                                            (setf (ws-conn-handshake-done ws) t
                                                  (ws-conn-open ws) t)
                                            (setf (ws-conn-transport ws) (cons connection sid))

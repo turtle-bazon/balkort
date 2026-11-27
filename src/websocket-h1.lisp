@@ -68,7 +68,14 @@ sees the same arguments whichever transport carried the handshake."
                  (when tcp-conn (ignore-errors (cl-pnet:tcp-close tcp-conn)))
                  (when on-error (funcall on-error ws reason))))
              (start-raw (connection data-after)
-               (setf upgraded t)
+               ;; The upgrade ends the connect phase.  The timeout bounds
+               ;; connecting and the handshake, not the session: left armed,
+               ;; it closed a healthy connection exactly TIMEOUT seconds
+               ;; after it opened.  FINISHED also keeps a late connect error
+               ;; from tearing down a connection already carrying frames.
+               (setf upgraded t
+                     finished t)
+               (stop-timers)
                (setf tcp-conn connection)
                (setf (ws-conn-transport ws) connection)
                (setf (ws-conn-send-fn ws)
