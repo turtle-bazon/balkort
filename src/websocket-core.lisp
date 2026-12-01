@@ -1,17 +1,14 @@
 (in-package #:balkort.websocket)
 
 ;;; Protocol-agnostic WebSocket core: framing, handshake helpers, message handling.
-
-(defparameter +websocket-magic+ "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
-
-(defparameter +websocket-max-payload-length+ 16777216
-  "Largest accepted WebSocket payload: 16MB.")
+;;; The RFC 6455 wire format itself is cl-websocket-codec; this file is the
+;;; client session built on it.
 
 (defun %utf8-octets (string)
-  (flexi-streams:string-to-octets string :external-format :utf-8))
+  (cl-websocket-codec:utf8-octets string))
 
 (defun %utf8-to-string (octets)
-  (flexi-streams:octets-to-string octets :external-format :utf-8))
+  (cl-websocket-codec:utf8-octets-to-string octets))
 
 (defun %parse-url (url)
   "Return (values scheme host port path), PATH including any query string."
@@ -35,16 +32,11 @@
 
 (defun %random-key ()
   "A fresh Sec-WebSocket-Key: 16 random octets, base64 (RFC 6455 section 4.1)."
-  (let ((bytes (make-array 16 :element-type '(unsigned-byte 8))))
-    (dotimes (i 16 bytes)
-      (setf (aref bytes i) (random 256)))
-    (cl-base64:usb8-array-to-base64-string bytes)))
+  (cl-websocket-codec:random-key))
 
 (defun %accept-key (key)
   "The Sec-WebSocket-Accept for KEY (RFC 6455 section 4.2.2)."
-  (let* ((concat (concatenate 'string key +websocket-magic+))
-         (digest (ironclad-unsafe:digest-sequence :sha1 (%utf8-octets concat))))
-    (cl-base64:usb8-array-to-base64-string digest)))
+  (cl-websocket-codec:accept-key key))
 
 (defun %ws-accept-response-p (key status headers)
   "T when STATUS and HEADERS complete the RFC 6455 handshake for KEY.
@@ -78,76 +70,23 @@ handshake is the same ws-conn and frame parser."
 
 (defun ws-frame-client (opcode payload)
   "A client WebSocket frame: FIN | opcode, masked (RFC 6455 section 5.3)."
-  (let* ((len (length payload))
-         (mask-key (make-array 4 :element-type '(unsigned-byte 8)))
-         (masked (make-array len :element-type '(unsigned-byte 8))))
-    (dotimes (i 4)
-      (setf (aref mask-key i) (random 256)))
-    (dotimes (i len)
-      (setf (aref masked i)
-            (logxor (aref payload i) (aref mask-key (mod i 4)))))
-    (let ((header
-            (cond
-              ((<= len 125)
-               (vector (logior #x80 opcode) (logior #x80 len)))
-              ((<= len 65535)
-               (vector (logior #x80 opcode) (logior #x80 126)
-                       (ldb (byte 8 8) len) (ldb (byte 8 0) len)))
-              (t
-               (let ((out (make-array 10 :element-type '(unsigned-byte 8))))
-                 (setf (aref out 0) (logior #x80 opcode)
-                       (aref out 1) (logior #x80 127))
-                 (loop for i below 8
-                       do (setf (aref out (- 9 i))
-                                (ldb (byte 8 (* 8 i)) len)))
-                 out)))))
-      (cl-pnet:concat-octets header mask-key masked))))
+  (cl-websocket-codec:make-frame opcode payload :mask t))
 
 (defun ws-parse-frame (data &optional (start 0))
   "Parse one server-to-client WebSocket frame.
 Returns (values fin opcode payload new-start), or NIL when incomplete.
 Signals error on protocol violation."
-  (let ((len (length data)))
-    (when (< (- len start) 2)
-      (return-from ws-parse-frame nil))
-    (let* ((b0 (aref data start))
-           (b1 (aref data (1+ start)))
-           (fin (logtest b0 #x80))
-           (opcode (logand b0 #x0F))
-           (masked (logtest b1 #x80))
-           (payload-len (logand b1 #x7F))
-           (pos (+ start 2)))
-      (when (logtest b0 #x70)
+  (multiple-value-bind (frame end)
+      (cl-websocket-codec:parse-frame data start)
+    (when frame
+      (when (or (cl-websocket-codec:ws-frame-rsv1 frame)
+                (cl-websocket-codec:ws-frame-rsv2 frame)
+                (cl-websocket-codec:ws-frame-rsv3 frame))
         (error "WebSocket RSV bits set without an extension"))
-      (cond
-        ((= payload-len 126)
-         (when (< (- len pos) 2) (return-from ws-parse-frame nil))
-         (setf payload-len (+ (ash (aref data pos) 8) (aref data (1+ pos)))
-               pos (+ pos 2)))
-        ((= payload-len 127)
-         (when (< (- len pos) 8) (return-from ws-parse-frame nil))
-         (setf payload-len 0)
-         (loop for i below 8
-               do (setf payload-len (+ (ash payload-len 8)
-                                       (aref data (+ pos i)))))
-         (incf pos 8)))
-      (when (> payload-len +websocket-max-payload-length+)
-        (error "WebSocket payload length ~D exceeds ~D" payload-len
-               +websocket-max-payload-length+))
-      (let ((mask-len (if masked 4 0)))
-        (when (< (- len pos) (+ mask-len payload-len))
-          (return-from ws-parse-frame nil))
-        (let ((mask-key (when masked (subseq data pos (+ pos 4)))))
-          (incf pos mask-len)
-          (let ((payload (make-array payload-len
-                                     :element-type '(unsigned-byte 8))))
-            (if mask-key
-                (loop for i below payload-len
-                      do (setf (aref payload i)
-                               (logxor (aref data (+ pos i))
-                                       (aref mask-key (mod i 4)))))
-                (replace payload data :start2 pos :end2 (+ pos payload-len)))
-            (values fin opcode payload (+ pos payload-len))))))))
+      (values (cl-websocket-codec:ws-frame-fin frame)
+              (cl-websocket-codec:ws-frame-opcode frame)
+              (cl-websocket-codec:ws-frame-payload frame)
+              end))))
 
 (defstruct ws-conn
   transport          ; transport backend object/handle
@@ -241,28 +180,36 @@ Signals error on protocol violation."
     (otherwise (error "unknown WebSocket opcode ~D" opcode))))
 
 (defun ws-feed-data (ws data)
-  "Feed tunnel data into the WebSocket parser."
-  (unless (ws-conn-closed ws)
-    (%ws-buffer-append (ws-conn-buffer ws) data)
-    (handler-case
-        (loop
-          (multiple-value-bind (fin opcode payload consumed)
-              (ws-parse-frame (ws-conn-buffer ws) 0)
-            (unless opcode (return))
-            (%ws-handle-frame ws fin opcode payload)
-            (let* ((buf (ws-conn-buffer ws))
-                   (remaining (- (length buf) consumed)))
-              (if (plusp remaining)
-                  (progn
-                    (replace buf buf :start1 0 :start2 consumed
-                             :end2 (length buf))
-                    (setf (fill-pointer buf) remaining))
-                  (setf (fill-pointer buf) 0)))
-            (when (ws-conn-closed ws) (return))))
-      (error (e)
-        (setf (ws-conn-closed ws) t)
-        (when (ws-conn-on-error ws)
-          (ignore-errors (funcall (ws-conn-on-error ws) ws e)))))))
+  "Feed tunnel data into the WebSocket parser.
+NIL means the transport reached EOF: report 1006 once, not a parse error."
+  (cond
+    ((null data)
+     (unless (ws-conn-closed ws)
+       (setf (ws-conn-closed ws) t)
+       (when (ws-conn-on-close ws)
+         (ignore-errors (funcall (ws-conn-on-close ws) ws 1006 "abnormal closure")))))
+    ((ws-conn-closed ws) nil)
+    (t
+     (%ws-buffer-append (ws-conn-buffer ws) data)
+     (handler-case
+         (loop
+           (multiple-value-bind (fin opcode payload consumed)
+               (ws-parse-frame (ws-conn-buffer ws) 0)
+             (unless opcode (return))
+             (%ws-handle-frame ws fin opcode payload)
+             (let* ((buf (ws-conn-buffer ws))
+                    (remaining (- (length buf) consumed)))
+               (if (plusp remaining)
+                   (progn
+                     (replace buf buf :start1 0 :start2 consumed
+                              :end2 (length buf))
+                     (setf (fill-pointer buf) remaining))
+                   (setf (fill-pointer buf) 0)))
+             (when (ws-conn-closed ws) (return))))
+       (error (e)
+         (setf (ws-conn-closed ws) t)
+         (when (ws-conn-on-error ws)
+           (ignore-errors (funcall (ws-conn-on-error ws) ws e))))))))
 
 (defun websocket-send-text (ws text)
   (unless (or (ws-conn-closed ws) (null (ws-conn-send-fn ws)))
@@ -282,7 +229,7 @@ Signals error on protocol violation."
     (setf (ws-conn-close-sent ws) t)
     (let* ((code-bytes (vector (ldb (byte 8 8) code) (ldb (byte 8 0) code)))
            (reason-bytes (if reason (%utf8-octets reason) #()))
-           (payload (cl-pnet:concat-octets code-bytes reason-bytes)))
+           (payload (cl-websocket-codec:concat-octets code-bytes reason-bytes)))
       (when (ws-conn-send-fn ws)
         (ignore-errors
           (funcall (ws-conn-send-fn ws) (ws-frame-client #x8 payload))))
