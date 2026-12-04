@@ -30,14 +30,29 @@
 
 (defvar *http2-server-push-enabled* nil)
 
+(defparameter *http2-stream-window-size* 1048576
+  "Initial and maximum receive window for one HTTP/2 stream.
+
+The protocol default is 65,535 bytes, which caps a stream at window/RTT:
+about 1 MB/s on a 60 ms link. A megabyte gives the sender room to keep a
+large response moving without changing the flow-control accounting.")
+
+(defparameter *http2-connection-window-size* 1048576
+  "Receive window for the whole HTTP/2 connection.
+
+SETTINGS only covers stream windows. The connection window starts at 65,535
+and has to be raised with a WINDOW_UPDATE on stream 0 after the preface.")
+
 (defun make-http2-connection ()
   (%make-http2-connection
    :streams (make-hash-table)
    :local-settings (list (list balkort.h2:+settings-header-table-size+ 4096)
                          (list balkort.h2:+settings-max-concurrent-streams+ 100)
-                         (list balkort.h2:+settings-initial-window-size+ 65535)
+                         (list balkort.h2:+settings-initial-window-size+
+                               *http2-stream-window-size*)
                          (list balkort.h2:+settings-max-frame-size+ 16384)
                          (list balkort.h2:+settings-max-header-list-size+ #xFFFFFFFF))
+   :local-window-size *http2-stream-window-size*
    :hpack-encode-context (balkort.hpack:make-hpack-context)
    :hpack-decode-context (balkort.hpack:make-hpack-context)))
 

@@ -134,6 +134,8 @@
            #:+stream-half-closed-remote+
            #:+stream-half-closed-local+
            #:+stream-closed+
+           #:*http2-stream-window-size*
+           #:*http2-connection-window-size*
            #:*http2-server-push-enabled*))
 
 (defpackage #:balkort.http2

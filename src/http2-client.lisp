@@ -35,6 +35,8 @@
   (response-headers nil)
   (response-trailers nil)
   (response-body (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+  ;; Octets received but not yet credited back with a WINDOW_UPDATE.
+  (recv-unacked 0 :type integer)
   (delivered (list nil))
   (on-response nil)
   (on-data nil)
@@ -82,6 +84,8 @@
   (conn-state nil)
   (buf (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
   (streams (make-hash-table))
+  ;; Octets received on all streams but not yet credited back on stream 0.
+  (recv-unacked 0 :type integer)
   (next-stream-id 1)
   (use-tls nil)
   (closed nil)
@@ -265,16 +269,50 @@ ON-OPEN then closes the transport instead of sending)."
           do (setf (aref v i) (ldb (byte 8 (* 8 (- 3 i))) n)))
     v))
 
+(defun %h2-window-half (size)
+  "The point at which an unacknowledged receive window is credited back."
+  (max 1 (floor (max 65535 size) 2)))
+
+(defun %h2-send-window-update-frames (conn connection-increment stream-id stream-increment)
+  "Send the connection and stream WINDOW_UPDATEs in one write.
+
+Two frames in one write are one TLS record and one syscall instead of two;
+with a tiny DATA frame arriving for every update that difference is most of
+the cost of a slow download."
+  (let ((parts nil))
+    (when (plusp connection-increment)
+      (push (balkort.h2:encode-frame
+             (balkort.h2:make-frame
+              balkort.h2:+frame-window-update+ 0
+              (balkort.h2:encode-window-update connection-increment)))
+            parts))
+    (when (and stream-id (plusp stream-increment))
+      (push (balkort.h2:encode-frame
+             (balkort.h2:make-frame
+              balkort.h2:+frame-window-update+ stream-id
+              (balkort.h2:encode-window-update stream-increment)))
+            parts))
+    (when parts
+      (%h2-send-bytes conn
+                      (apply #'concatenate
+                             '(vector (unsigned-byte 8))
+                             (nreverse parts))))))
+
 (defun %h2-note-connection-window (conn payload-length)
   "Replenish the connection's receive window only: DATA for a stream this
 side reset still counts against it, and a connection whose window ran
 out stalls every later stream."
   (when (plusp payload-length)
-    (handler-case
-        (%send-frame conn (balkort.h2:make-frame
-                           balkort.h2:+frame-window-update+ 0
-                           (balkort.h2:encode-window-update payload-length)))
-      (error () nil))))
+    (let ((unacked (+ (h2-conn-recv-unacked conn) payload-length)))
+      (setf (h2-conn-recv-unacked conn) unacked)
+      (when (>= unacked
+                (%h2-window-half
+                 balkort.h2stream:*http2-connection-window-size*))
+        (handler-case
+            (progn
+              (%h2-send-window-update-frames conn unacked nil 0)
+              (setf (h2-conn-recv-unacked conn) 0))
+          (error () nil))))))
 
 (defun %h2-discard-header-block (conn)
   "Decode the header block of a stream nobody waits for any more (it was
@@ -287,17 +325,58 @@ by the whole connection, so skipping a block would corrupt the next one."
     (h2-conn-header-block conn))))
 
 (defun %h2-note-window (conn stream-id payload-length)
-  "Replenish both receive windows after PAYLOAD-LENGTH octets arrived."
+  "Credit back the receive windows once half of each has been consumed.
+
+Sending an update for every DATA frame reopens exactly the window the
+sender just filled, so a one-byte frame is answered with a one-byte
+update and the sender immediately emits another one-byte frame. Batching
+at half the window is what nghttp2 and other clients do."
   (when (plusp payload-length)
-    (handler-case
-        (progn
-          (%send-frame conn (balkort.h2:make-frame
-                             balkort.h2:+frame-window-update+ 0
-                             (balkort.h2:encode-window-update payload-length)))
-          (%send-frame conn (balkort.h2:make-frame
-                             balkort.h2:+frame-window-update+ stream-id
-                             (balkort.h2:encode-window-update payload-length))))
-      (error () nil))))
+    (let* ((stream (gethash stream-id (h2-conn-streams conn)))
+           (conn-unacked (+ (h2-conn-recv-unacked conn) payload-length))
+           (stream-unacked (when stream
+                             (+ (h2-stream-recv-unacked stream) payload-length)))
+           (conn-update
+             (when (>= conn-unacked
+                       (%h2-window-half
+                        balkort.h2stream:*http2-connection-window-size*))
+               conn-unacked))
+           (stream-update
+             (when (and stream
+                        (>= stream-unacked
+                            (%h2-window-half
+                             balkort.h2stream:*http2-stream-window-size*)))
+               stream-unacked)))
+      (setf (h2-conn-recv-unacked conn) conn-unacked)
+      (when stream
+        (setf (h2-stream-recv-unacked stream) stream-unacked))
+      (when (or conn-update stream-update)
+        (handler-case
+            (progn
+              (%h2-send-window-update-frames
+               conn (or conn-update 0) stream-id (or stream-update 0))
+              (when conn-update
+                (setf (h2-conn-recv-unacked conn) 0))
+              (when stream-update
+                (setf (h2-stream-recv-unacked stream) 0)))
+          (error () nil))))))
+
+(defun %h2-append-response-body (stream body)
+  "Append BODY to STREAM's response, growing the buffer by doubling.
+
+VECTOR-PUSH-EXTEND per octet is a function call and a bounds check for
+every byte of every download; REPLACE moves the piece in one go."
+  (let* ((buffer (h2-stream-response-body stream))
+         (old (fill-pointer buffer))
+         (new (+ old (length body)))
+         (capacity (array-total-size buffer)))
+    (when (> new capacity)
+      (setf buffer (adjust-array buffer
+                                 (max new (* 2 capacity))
+                                 :fill-pointer new)
+            (h2-stream-response-body stream) buffer))
+    (replace buffer body :start1 old)
+    (setf (fill-pointer buffer) new)))
 
 (defun %h2-store-cookies (stream)
   (let ((jar (h2-stream-cookie-jar stream))
@@ -378,7 +457,9 @@ by the whole connection, so skipping a block would corrupt the next one."
               (funcall on-resp
                        status
                        (nreverse (copy-list (h2-stream-response-headers stream)))
-                       (map 'string #'code-char (h2-stream-response-body stream))
+                       (flexi-streams:octets-to-string
+                        (h2-stream-response-body stream)
+                        :external-format :latin-1)
                        (nreverse (copy-list (h2-stream-response-trailers stream))))))))
     (remhash (h2-stream-stream-id stream) (h2-conn-streams conn))
     (when (zerop (hash-table-count (h2-conn-streams conn)))
@@ -693,9 +774,7 @@ window and the stream send window."
                                 ;; stream, not a response body: accumulating
                                 ;; it would grow for the life of the session.
                                 (unless (h2-stream-tunnel stream)
-                                  (loop for b across body
-                                        do (vector-push-extend
-                                            b (h2-stream-response-body stream)))))
+                                  (%h2-append-response-body stream body)))
                               ;; Padding counts against the receive window too.
                               (%h2-note-window conn stream-id (length payload)))
                             (when (logtest flags balkort.h2:+flag-end-stream+)
@@ -785,23 +864,42 @@ sent \"Content-Type\" failed against Cloudflare-fronted providers."
       (%flush-request-body conn stream))))
 
 (defun %h2-send-preface (conn)
-  "Send the client connection preface and our SETTINGS on CONN."
-  (%h2-send-bytes
-   conn
-   (map '(vector (unsigned-byte 8)) #'char-code
-        (concatenate 'string
-                     "PRI * HTTP/2.0" (string #\Return) (string #\Newline)
-                     (string #\Return) (string #\Newline) "SM"
-                     (string #\Return) (string #\Newline)
-                     (string #\Return) (string #\Newline))))
-  (%h2-send-bytes
-   conn
-   (balkort.h2:encode-frame
-    (balkort.h2:make-frame
-     balkort.h2:+frame-settings+ 0
-     (balkort.h2:encode-settings
-      (balkort.h2stream:http2-connection-local-settings
-       (h2-conn-conn-state conn)))))))
+  "Send the client preface, our SETTINGS, and the connection window update.
+
+SETTINGS carries the per-stream initial window; it does not touch the
+connection window, which starts at 65,535 and needs a WINDOW_UPDATE on
+stream 0. Sending all three in one write keeps the preface off the
+latency path."
+  (let* ((preface
+           (map '(vector (unsigned-byte 8)) #'char-code
+                (concatenate 'string
+                             "PRI * HTTP/2.0" (string #\Return) (string #\Newline)
+                             (string #\Return) (string #\Newline) "SM"
+                             (string #\Return) (string #\Newline)
+                             (string #\Return) (string #\Newline))))
+         (settings
+           (balkort.h2:encode-frame
+            (balkort.h2:make-frame
+             balkort.h2:+frame-settings+ 0
+             (balkort.h2:encode-settings
+              (balkort.h2stream:http2-connection-local-settings
+               (h2-conn-conn-state conn))))))
+         (increment
+           (min #x7FFFFFFF
+                (- balkort.h2stream:*http2-connection-window-size* 65535)))
+         (window-update
+           (when (plusp increment)
+             (balkort.h2:encode-frame
+              (balkort.h2:make-frame
+               balkort.h2:+frame-window-update+ 0
+               (balkort.h2:encode-window-update increment))))))
+    (%h2-send-bytes
+     conn
+     (if window-update
+         (concatenate '(vector (unsigned-byte 8))
+                      preface settings window-update)
+         (concatenate '(vector (unsigned-byte 8))
+                      preface settings)))))
 
 (defun %cookie-str (cookie-jar host)
   (when cookie-jar
