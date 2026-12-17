@@ -91,7 +91,7 @@ stops: the request's QUIC connection is closed and no callback runs."
                        (unless finished
                          (stop-timers)
                          (let ((stream-id
-                                 (cl-pnet-quic:h3-client-request
+                                 (cl-pnet-http3:h3-client-request
                                   connection method path
                                   :headers (%headers headers)
                                   :body body

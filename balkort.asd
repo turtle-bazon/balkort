@@ -8,6 +8,7 @@
                "cl-pnet"
                "cl-pnet-tls"
                "cl-pnet-quic"
+               "cl-pnet-http3"
                "cl-http1-codec"
                "cl-http2-codec"
                "cl-base64"

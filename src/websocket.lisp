@@ -120,7 +120,7 @@
     (if (null connection)
         (progn (when on-error (funcall on-error nil :connect-failed)) nil)
         (let* ((key (%random-key))
-               (h3 (cl-pnet-quic::h3-client-ensure-conn connection))
+               (h3 (cl-pnet-http3::h3-client-ensure-conn connection))
                (ws (make-ws-conn :transport connection :transport-type :h3
                                  :buffer (make-array 0 :element-type '(unsigned-byte 8)
                                                      :fill-pointer 0 :adjustable t)
@@ -143,7 +143,7 @@
                        (when on-error (funcall on-error ws reason))))
                    (send-request ()
                      (setf sent t)
-                     (let ((sid (cl-pnet-quic:h3-client-ws-request
+                     (let ((sid (cl-pnet-http3:h3-client-ws-request
                                  connection "CONNECT" path
                                  :headers
                                  (append
@@ -174,10 +174,10 @@
                                           ws status response-headers
                                           (cons connection sid)
                                           (lambda (bytes)
-                                            (cl-pnet-quic:h3-ws-send-data h3 sid bytes))
+                                            (cl-pnet-http3:h3-ws-send-data h3 sid bytes))
                                           (lambda ()
                                             (ignore-errors
-                                              (cl-pnet-quic:h3-ws-close-stream h3 sid))))
+                                              (cl-pnet-http3:h3-ws-close-stream h3 sid))))
                                          t)))
                                  :data-callback
                                  (lambda (payload) (ws-feed-data ws payload))
