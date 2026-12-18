@@ -29,13 +29,15 @@ connection-specific fields (see BALKORT.HTTP2::REQUEST-FIELDS)."
 (defun http3-request (method url &key headers body on-response on-error
                                  (timeout 5) (verify t) server-name
                                  ca-certificates connect-address resolver
-                                 (handle balkort.http1:*request-handle*))
+                                 (handle balkort.http1:*request-handle*)
+                                 raw-response-body)
   "Send an HTTP/3 request asynchronously.
 
-ON-RESPONSE is called as (STATUS HEADERS BODY-STRING TRAILERS); ON-ERROR with
-a reason. Returns T when the request was started, NIL when the connection
-could not be made. The QUIC handshake is polled on a short repeating timer, so
-the event loop must be running.
+ON-RESPONSE is called as (STATUS HEADERS BODY TRAILERS); BODY is a latin-1
+string unless RAW-RESPONSE-BODY is true, in which case it is an octet vector.
+ON-ERROR gets a reason. Returns T when the request was started, NIL when the
+connection could not be made. The QUIC handshake is polled on a short
+repeating timer, so the event loop must be running.
 
 HANDLE (the request handle being started, by default) is what a cancel
 stops: the request's QUIC connection is closed and no callback runs."
@@ -54,7 +56,8 @@ stops: the request's QUIC connection is closed and no callback runs."
                           :server-name server-name
                           :ca-certificates ca-certificates
                           :connect-address address
-                          :resolver resolver))
+                          :resolver resolver
+                          :raw-response-body raw-response-body))
          (lambda (e) (when on-error (funcall on-error e)))
          :resolver resolver)))
     (let ((connection (handler-case
@@ -98,9 +101,19 @@ stops: the request's QUIC connection is closed and no callback runs."
                                   :callback
                                   (lambda (sid status response-headers response-body)
                                     (declare (ignore sid))
-                                    (finish on-response status response-headers
-                                            (map 'string #'code-char response-body)
-                                            nil)))))
+                                    (let ((body-value
+                                            (if raw-response-body
+                                                (let* ((src (or response-body #()))
+                                                       (out (make-array
+                                                             (length src)
+                                                             :element-type
+                                                             '(unsigned-byte 8))))
+                                                  (replace out src)
+                                                  out)
+                                                (map 'string #'code-char
+                                                     (or response-body #())))))
+                                      (finish on-response status response-headers
+                                              body-value nil))))))
                            (unless stream-id
                              (finish on-error :stream-limit)))))
                      (poll ()

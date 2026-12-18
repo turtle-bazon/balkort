@@ -168,16 +168,24 @@ and for the directory of a path-relative target."
 (defun %octets-string (octets)
   (map 'string #'code-char octets))
 
-(defun make-http1-response-parser (method &key on-head on-body on-complete on-error)
+(defun %copy-body-octets (body)
+  "BODY as a fresh simple octet vector, without a string round trip."
+  (let ((out (make-array (length body) :element-type '(unsigned-byte 8))))
+    (replace out body)
+    out))
+
+(defun make-http1-response-parser (method &key on-head on-body on-complete on-error
+                                            raw-body)
   "Return (lambda (octets eof-p)) that parses one HTTP/1.1 response.
 
 ON-BODY gets decoded entity octets as they arrive. ON-COMPLETE gets (status
-headers body-string version) once the framing says the message is whole,
-without waiting for the peer to close; VERSION is the status line's
-protocol, e.g. \"HTTP/1.1\". ON-ERROR gets a reason for a malformed message
-or for a peer that closed before the message was whole. HEAD, 1xx, 204 and
-304 carry no body regardless of Content-Length; chunked and close-delimited
-bodies are handled."
+headers body version) once the framing says the message is whole, without
+waiting for the peer to close; VERSION is the status line's protocol, e.g.
+\"HTTP/1.1\". BODY is a latin-1 string unless RAW-BODY is true, in which
+case it is the exact wire octets as an octet vector. ON-ERROR gets a reason
+for a malformed message or for a peer that closed before the message was
+whole. HEAD, 1xx, 204 and 304 carry no body regardless of Content-Length;
+chunked and close-delimited bodies are handled."
   (let ((state :head)
         (buf (make-array 0 :element-type '(unsigned-byte 8)
                            :adjustable t :fill-pointer 0))
@@ -200,7 +208,11 @@ bodies are handled."
                (unless done
                  (setf done t)
                  (when on-complete
-                   (funcall on-complete status headers (%octets-string body) version))))
+                   (funcall on-complete status headers
+                            (if raw-body
+                                (%copy-body-octets body)
+                                (%octets-string body))
+                            version))))
              (consume (n)
                (let ((rest (subseq buf n)))
                  (setf (fill-pointer buf) 0)
@@ -339,7 +351,7 @@ bodies are handled."
 
 (defun %http1-do-request (conn host port method path headers body
                           on-response on-error timeout cookie-jar verify
-                          on-data keep-alive owner &key on-stale)
+                          on-data keep-alive owner &key on-stale raw-response-body)
   "Send a request on CONN and feed the response through the framing parser.
 
 ON-STALE, given for a connection taken from the pool, is called instead of
@@ -366,6 +378,7 @@ server and is resent on a fresh connection."
     (setf parser
           (make-http1-response-parser
                   method
+                  :raw-body raw-response-body
                   :on-body (lambda (octets)
                              (when on-data (funcall on-data octets)))
                   :on-complete
@@ -418,7 +431,8 @@ server and is resent on a fresh connection."
 (defun %http1-request-raw (method url &key headers body on-response on-error
                                       timeout cookie-jar verify on-data proxy
                                       (keep-alive t) ca-certificates server-name
-                                      connect-address connect-addresses resolver)
+                                      connect-address connect-addresses resolver
+                                      raw-response-body)
   (multiple-value-bind (scheme host0 port0 path0) (%parse-url url)
     (let* ((px (or proxy (uiop:getenv "HTTP_PROXY") (uiop:getenv "http_proxy")))
            (use-px (and px (string= scheme "http")))
@@ -452,7 +466,8 @@ server and is resent on a fresh connection."
                                        :server-name server-name
                                        :connect-address (first addresses)
                                        :connect-addresses (rest addresses)
-                                       :resolver resolver)))))
+                                       :resolver resolver
+                                       :raw-response-body raw-response-body)))))
            (lambda (e) (when on-error (funcall on-error e)))
            :resolver resolver)))
       (let ((connect-host (or connect-address host))
@@ -468,7 +483,8 @@ server and is resent on a fresh connection."
                                   :server-name server-name
                                   :connect-address connect-address
                                   :connect-addresses connect-addresses
-                                  :resolver resolver)))
+                                  :resolver resolver
+                                  :raw-response-body raw-response-body)))
         (let ((pooled (when keep-alive (%pool-get host port owner)))
               (h *request-handle*))
           (labels ((try-next-address ()
@@ -485,7 +501,8 @@ server and is resent on a fresh connection."
                                              :server-name server-name
                                              :connect-address (first connect-addresses)
                                              :connect-addresses (rest connect-addresses)
-                                             :resolver resolver))))
+                                             :resolver resolver
+                                             :raw-response-body raw-response-body))))
                    (connect-fresh ()
                    (cl-pnet:tcp-connect connect-host port
                     :on-connect (lambda (conn)
@@ -494,7 +511,8 @@ server and is resent on a fresh connection."
                                       (let ((*request-handle* h))
                                         (%http1-do-request conn host port method path headers body
                                                            on-response on-error timeout cookie-jar
-                                                           verify on-data keep-alive owner))))
+                                                           verify on-data keep-alive owner
+                                                           :raw-response-body raw-response-body))))
                     :on-error (lambda (e)
                                 (if connect-addresses
                                     (try-next-address)
@@ -503,6 +521,7 @@ server and is resent on a fresh connection."
                 (%http1-do-request pooled host port method path headers body
                                    on-response on-error timeout cookie-jar verify
                                    on-data keep-alive owner
+                                   :raw-response-body raw-response-body
                                    :on-stale (lambda ()
                                                (unless (%request-cancelled-p h)
                                                  (let ((*request-handle* h))
@@ -518,7 +537,7 @@ server and is resent on a fresh connection."
                                  (follow-redirects t) (max-redirects 5)
                                  timeout cookie-jar (verify t) on-data proxy
                                  (keep-alive t) (retries 0) ca-certificates
-                                 server-name resolver)
+                                 server-name resolver raw-response-body)
   "Async HTTP/1.1 request, following redirects when FOLLOW-REDIRECTS."
   (let ((h *request-handle*))
   (labels ((do-req (m u hdrs bd depth attempt)
@@ -530,6 +549,7 @@ server and is resent on a fresh connection."
                :keep-alive keep-alive
                :ca-certificates ca-certificates :server-name server-name
                :resolver resolver
+               :raw-response-body raw-response-body
                :on-response
                (lambda (status resp-headers body)
                  (if (and follow-redirects
@@ -558,7 +578,8 @@ server and is resent on a fresh connection."
 
 (defun http1-request-on-client (client method host port path
                                 &key headers body on-response on-error on-data
-                                     timeout cookie-jar verify keep-alive)
+                                     timeout cookie-jar verify keep-alive
+                                     raw-response-body)
   "Send METHOD PATH over the already-open TLS CLIENT (ALPN http/1.1) and
 return a handler (EVENT ARGUMENT) for :DATA, :ERROR and :CLOSE. The caller
 owns redirects and pooling."
@@ -576,6 +597,7 @@ owns redirects and pooling."
          (timer nil)
          (parser (make-http1-response-parser
                   method
+                  :raw-body raw-response-body
                   :on-body (lambda (octets)
                              (when on-data (funcall on-data octets)))
                   :on-complete
@@ -619,7 +641,8 @@ owns redirects and pooling."
 (defun %http1-request-https (method url &key headers body on-response on-error
                                         timeout cookie-jar verify proxy on-data
                                         ca-certificates server-name
-                                        connect-address connect-addresses resolver)
+                                        connect-address connect-addresses resolver
+                                        raw-response-body)
   "HTTPS/1.1 variant of %http1-request-raw: negotiate http/1.1 explicitly."
   (declare (ignore proxy))
   ;; RESOLVER is not used here: %http1-request-raw already ran the
@@ -650,7 +673,8 @@ owns redirects and pooling."
                          :headers headers :body body
                          :on-response on-response :on-error on-error
                          :on-data on-data :timeout timeout
-                         :cookie-jar cookie-jar :verify verify))))
+                         :cookie-jar cookie-jar :verify verify
+                         :raw-response-body raw-response-body))))
        :on-data (lambda (c data)
                   (declare (ignore c))
                   (when handler (funcall handler :data data)))
@@ -670,7 +694,8 @@ owns redirects and pooling."
                                             :server-name server-name
                                             :connect-address (first connect-addresses)
                                             :connect-addresses (rest connect-addresses)
-                                            :resolver resolver)))
+                                            :resolver resolver
+                                            :raw-response-body raw-response-body)))
                      (t (when on-error (funcall on-error e)))))
        :on-close (lambda (c reason)
                    (declare (ignore c reason))

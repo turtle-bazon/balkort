@@ -123,7 +123,8 @@
 (defun %dispatch (version method url &key headers body on-response on-error
                                    timeout cookie-jar verify on-data proxy
                                    keep-alive follow-redirects max-redirects
-                                   retries ca-certificates server-name resolver)
+                                   retries ca-certificates server-name resolver
+                                   raw-response-body)
   (ecase version
     (:1.1
      (balkort.http1:http1-request method url
@@ -137,7 +138,8 @@
                                   :retries retries
                                   :ca-certificates ca-certificates
                                   :server-name server-name
-                                  :resolver resolver))
+                                  :resolver resolver
+                                  :raw-response-body raw-response-body))
     (:2
      (balkort.http2:http2-request method url
                                   :headers headers :body body
@@ -150,7 +152,8 @@
                                   :retries retries
                                   :ca-certificates ca-certificates
                                   :server-name server-name
-                                  :resolver resolver))
+                                  :resolver resolver
+                                  :raw-response-body raw-response-body))
     (:3
      (balkort.http3:http3-request method url
                                   :headers headers :body body
@@ -158,13 +161,14 @@
                                   :timeout timeout :verify verify
                                   :ca-certificates ca-certificates
                                   :server-name server-name
-                                  :resolver resolver))))
+                                  :resolver resolver
+                                  :raw-response-body raw-response-body))))
 
 (defun %auto-https (method url &key headers body on-response on-error timeout
                                  cookie-jar verify on-data proxy keep-alive
                                  follow-redirects max-redirects retries
                                  ca-certificates server-name connect-address
-                                 connect-addresses resolver
+                                 connect-addresses resolver raw-response-body
                                  (handle *request-handle*))
   "Negotiate the protocol, then run the request on the result.
 
@@ -195,7 +199,8 @@ callbacks."
                         :server-name server-name
                         :connect-address (first addresses)
                         :connect-addresses (rest addresses)
-                        :resolver resolver))
+                        :resolver resolver
+                        :raw-response-body raw-response-body))
          (lambda (e) (when on-error (funcall on-error e)))
          :resolver resolver)))
     (let* ((origin (%origin-key host port))
@@ -229,7 +234,8 @@ callbacks."
                                                 :retries retries
                                                 :ca-certificates ca-certificates
                                                 :server-name server-name
-                                                :resolver resolver)))
+                                                :resolver resolver
+                                                :raw-response-body raw-response-body)))
                        (note-response status resp-headers resp-body))))
                (alpn-path ()
                  (let ((cached (cl-cht:cht-gethash origin *negotiated-version*))
@@ -251,7 +257,8 @@ callbacks."
                                   :retries retries
                                   :ca-certificates ca-certificates
                                   :server-name server-name
-                                  :resolver resolver)
+                                  :resolver resolver
+                                  :raw-response-body raw-response-body)
                        (let ((handler nil)
                              (client nil)
                              ;; the response or the error was handed over:
@@ -291,14 +298,16 @@ callbacks."
                                                  :verify verify
                                                  :ca-certificates ca-certificates
                                                  :server-name server-name
-                                                 :follow-redirects nil :max-redirects 0)
+                                                 :follow-redirects nil :max-redirects 0
+                                                 :raw-response-body raw-response-body)
                                                 (balkort.http1:http1-request-on-client
                                                  client method host port path
                                                  :headers headers :body body
                                                  :on-response #'respond
                                                  :on-error #'fail :on-data on-data
                                                  :timeout timeout :cookie-jar cookie-jar
-                                                 :verify verify)))))
+                                                 :verify verify
+                                                 :raw-response-body raw-response-body)))))
                                   :on-data (lambda (client data)
                                              (declare (ignore client))
                                              (when handler (funcall handler :data data)))
@@ -336,7 +345,8 @@ callbacks."
                                                     :server-name server-name
                                                     :connect-address (first connect-addresses)
                                                     :connect-addresses (rest connect-addresses)
-                                                    :resolver resolver)))
+                                                    :resolver resolver
+                                                    :raw-response-body raw-response-body)))
                                                 (t (fail e))))
                                   :on-close (lambda (client reason)
                                               (declare (ignore client reason))
@@ -358,6 +368,7 @@ callbacks."
                :ca-certificates ca-certificates
                :server-name (or server-name host)
                :resolver resolver
+               :raw-response-body raw-response-body
                :on-response
                (lambda (status resp-headers resp-body &optional trailers)
                  (declare (ignore trailers))
@@ -393,7 +404,8 @@ runs on. Idempotent; call it on the loop's thread."
                                    timeout cookie-jar (verify t) on-data proxy
                                    (keep-alive t) (follow-redirects t)
                                    (max-redirects 5) (retries 0)
-                                   (version :auto) ca-certificates server-name resolver)
+                                   (version :auto) ca-certificates server-name resolver
+                                   raw-response-body)
   "Unified async HTTP request. Returns a REQUEST-HANDLE for CANCEL-REQUEST.
 
 VERSION is :AUTO (default), :1.1, :2 or :3. :AUTO offers \"h2\" and
@@ -406,7 +418,11 @@ this client; only the connection-level keywords (:TIMEOUT, :VERIFY) apply.
 
 :VERIFY (default T) checks the server's certificate against the system CA
 bundle, or :CA-CERTIFICATES, and its name; :VERIFY NIL accepts any
-certificate and is for tests and known self-signed peers only."
+certificate and is for tests and known self-signed peers only.
+
+:RAW-RESPONSE-BODY (default NIL) delivers the response body to ON-RESPONSE
+as an octet vector instead of a latin-1 string, so a proxy can forward the
+upstream bytes without decoding and re-encoding them."
   (let* ((handle (balkort.http1::make-request-handle))
          (*request-handle* handle)
          (on-response (and on-response
@@ -429,14 +445,16 @@ certificate and is for tests and known self-signed peers only."
                         :follow-redirects follow-redirects
                         :max-redirects max-redirects :retries retries
                         :ca-certificates ca-certificates
-                        :server-name server-name :resolver resolver)
+                        :server-name server-name :resolver resolver
+                        :raw-response-body raw-response-body)
    handle))
 
 (defun %http-request-start (method url version &key headers body on-response on-error
                                                  timeout cookie-jar verify on-data proxy
                                                  keep-alive follow-redirects
                                                  max-redirects retries
-                                                 ca-certificates server-name resolver)
+                                                 ca-certificates server-name resolver
+                                                 raw-response-body)
   "Start the exchange for HTTP-REQUEST, which made the handle."
   (if (eq version :auto)
       (multiple-value-bind (scheme host port path) (%url-parts url)
@@ -451,7 +469,8 @@ certificate and is for tests and known self-signed peers only."
                          :max-redirects max-redirects :retries retries
                          :ca-certificates ca-certificates
                          :server-name server-name
-                         :resolver resolver)
+                         :resolver resolver
+                         :raw-response-body raw-response-body)
             (%dispatch :1.1 method url
                        :headers headers :body body
                        :on-response on-response :on-error on-error
@@ -461,7 +480,8 @@ certificate and is for tests and known self-signed peers only."
                        :max-redirects max-redirects :retries retries
                        :ca-certificates ca-certificates
                        :server-name server-name
-                       :resolver resolver)))
+                       :resolver resolver
+                       :raw-response-body raw-response-body)))
       (%dispatch version method url
                  :headers headers :body body
                  :on-response on-response :on-error on-error
@@ -471,7 +491,8 @@ certificate and is for tests and known self-signed peers only."
                  :max-redirects max-redirects :retries retries
                  :ca-certificates ca-certificates
                  :server-name server-name
-                 :resolver resolver)))
+                 :resolver resolver
+                 :raw-response-body raw-response-body)))
 
 (defun http-request-async (method url &rest args)
   "Alias for HTTP-REQUEST. Every balkort request is asynchronous: the call

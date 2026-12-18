@@ -35,6 +35,9 @@
   (response-headers nil)
   (response-trailers nil)
   (response-body (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+  ;; When true, ON-RESPONSE receives the exact wire octets instead of a
+  ;; latin-1 string; the proxy path uses this to avoid re-encoding bodies.
+  (raw-response-body nil)
   ;; Octets received but not yet credited back with a WINDOW_UPDATE.
   (recv-unacked 0 :type integer)
   (delivered (list nil))
@@ -423,6 +426,12 @@ every byte of every download; REPLACE moves the piece in one go."
   (member (string-upcase method) '("GET" "HEAD" "OPTIONS" "TRACE")
           :test #'string=))
 
+(defun %copy-response-octets (body)
+  "BODY as a fresh simple octet vector."
+  (let ((out (make-array (length body) :element-type '(unsigned-byte 8))))
+    (replace out body)
+    out))
+
 (defun %stream-complete (stream conn)
   (let* ((status (car (h2-stream-status stream)))
          (location (and (h2-stream-follow-redirects stream)
@@ -449,17 +458,22 @@ every byte of every download; REPLACE moves the piece in one go."
                          :server-name (h2-stream-server-name stream)
                          :follow-redirects (h2-stream-follow-redirects stream)
                          :max-redirects (1- (h2-stream-max-redirects stream))
-                         :retries (h2-stream-retries stream)))
+                         :retries (h2-stream-retries stream)
+                         :raw-response-body (h2-stream-raw-response-body stream)))
         (progn
           (%h2-store-cookies stream)
-          (let ((on-resp (h2-stream-on-response stream)))
+          (let ((on-resp (h2-stream-on-response stream))
+                (body (if (h2-stream-raw-response-body stream)
+                          (%copy-response-octets
+                           (h2-stream-response-body stream))
+                          (flexi-streams:octets-to-string
+                           (h2-stream-response-body stream)
+                           :external-format :latin-1))))
             (when on-resp
               (funcall on-resp
                        status
                        (nreverse (copy-list (h2-stream-response-headers stream)))
-                       (flexi-streams:octets-to-string
-                        (h2-stream-response-body stream)
-                        :external-format :latin-1)
+                       body
                        (nreverse (copy-list (h2-stream-response-trailers stream))))))))
     (remhash (h2-stream-stream-id stream) (h2-conn-streams conn))
     (when (zerop (hash-table-count (h2-conn-streams conn)))
@@ -913,7 +927,7 @@ latency path."
                                      timeout cookie-jar verify
                                      ca-certificates server-name
                                      (follow-redirects nil) (max-redirects 0)
-                                     (retries 0))
+                                     (retries 0) raw-response-body)
   "Send METHOD PATH to HOST:PORT over the already-open TLS CLIENT whose ALPN
 negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
 :CLOSE. The connection is fresh; the caller owns redirects and pooling."
@@ -933,6 +947,7 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                   :status (list nil)
                   :response-body (make-array 0 :element-type '(unsigned-byte 8)
                                                :adjustable t :fill-pointer 0)
+                  :raw-response-body raw-response-body
                   :delivered (list nil)
                   :on-response on-response
                   :on-data on-data
@@ -981,7 +996,8 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                                    (follow-redirects t) (max-redirects 5)
                                    (retries 0) ca-certificates server-name
                                    connect-address connect-addresses resolver
-                                   (handle balkort.http1:*request-handle*))
+                                   (handle balkort.http1:*request-handle*)
+                                   raw-response-body)
   "Send METHOD URL over HTTP/2, on a pooled connection when one is idle.
 HANDLE (the request handle being started, by default) is what a cancel
 stops: the stream is reset, the callbacks do not run."
@@ -1004,7 +1020,8 @@ stops: the stream is reset, the callbacks do not run."
                           :server-name server-name
                           :connect-address (first addresses)
                           :connect-addresses (rest addresses)
-                          :resolver resolver))
+                          :resolver resolver
+                          :raw-response-body raw-response-body))
          (lambda (e) (when on-error (funcall on-error e)))
          :resolver resolver)))
     (let* ((use-tls (or tls (string= scheme "https")))
@@ -1023,6 +1040,7 @@ stops: the stream is reset, the callbacks do not run."
                     :status (list nil)
                     :response-body (make-array 0 :element-type '(unsigned-byte 8)
                                                  :adjustable t :fill-pointer 0)
+                    :raw-response-body raw-response-body
                     :delivered (list nil)
                     :on-response on-response
                     :on-data on-data
@@ -1071,7 +1089,8 @@ stops: the stream is reset, the callbacks do not run."
                      :ca-certificates ca-certificates
                      :server-name server-name
                      :connect-address (first connect-addresses)
-                     :connect-addresses (rest connect-addresses)))))
+                     :connect-addresses (rest connect-addresses)
+                     :raw-response-body raw-response-body))))
                (retry-or-fail (reason)
                  (cond
                    ((and connect-addresses
@@ -1096,7 +1115,8 @@ stops: the stream is reset, the callbacks do not run."
                         :max-redirects max-redirects
                         :retries (1- retries)
                         :ca-certificates ca-certificates
-                        :server-name server-name)))
+                        :server-name server-name
+                        :raw-response-body raw-response-body)))
                    (t (%h2-fail-connection conn reason))))))
         (setf (h2-stream-timer stream)
               (when timeout
@@ -1124,7 +1144,8 @@ stops: the stream is reset, the callbacks do not run."
                                  :max-redirects max-redirects
                                  :retries (1- retries)
                                  :ca-certificates ca-certificates
-                                 :server-name server-name))))
+                                 :server-name server-name
+                                 :raw-response-body raw-response-body))))
                            (%h2-fail-connection conn reason))))))))
         (when handle
           (let ((balkort.http1:*request-handle* handle))
