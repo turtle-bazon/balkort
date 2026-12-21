@@ -432,6 +432,16 @@ every byte of every download; REPLACE moves the piece in one go."
     (replace out body)
     out))
 
+(defun %h2-retire-stream (stream conn)
+  "Remove STREAM from CONN and return CONN to the pool when it is idle.
+
+Done before any response callback: the callback may start another request
+on the same owner thread, and it should find this connection idle rather
+than open a second one."
+  (remhash (h2-stream-stream-id stream) (h2-conn-streams conn))
+  (when (zerop (hash-table-count (h2-conn-streams conn)))
+    (%h2-pool-put conn)))
+
 (defun %stream-complete (stream conn)
   (let* ((status (car (h2-stream-status stream)))
          (location (and (h2-stream-follow-redirects stream)
@@ -439,6 +449,7 @@ every byte of every download; REPLACE moves the piece in one go."
                         (plusp (h2-stream-max-redirects stream))
                         (cdr (assoc "location" (h2-stream-response-headers stream)
                                     :test #'string-equal)))))
+    (%h2-retire-stream stream conn)
     (if location
         ;; Follow it without handing the intermediate response to the caller.
         (let ((next-url (%resolve-location (%h2-absolute-url stream) location))
@@ -474,10 +485,7 @@ every byte of every download; REPLACE moves the piece in one go."
                        status
                        (nreverse (copy-list (h2-stream-response-headers stream)))
                        body
-                       (nreverse (copy-list (h2-stream-response-trailers stream))))))))
-    (remhash (h2-stream-stream-id stream) (h2-conn-streams conn))
-    (when (zerop (hash-table-count (h2-conn-streams conn)))
-      (%h2-pool-put conn))))
+                       (nreverse (copy-list (h2-stream-response-trailers stream))))))))))
 
 (defun %process-header-block (conn stream end-stream-p)
   (let* ((conn-state (h2-conn-conn-state conn))
