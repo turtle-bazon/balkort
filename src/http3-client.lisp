@@ -12,6 +12,9 @@ connection-specific fields (see BALKORT.HTTP2::REQUEST-FIELDS)."
           (balkort.http2::request-fields headers)))
 
 (defun http3-request (method url &key headers body on-response on-error
+                                 on-headers on-upload-progress on-data
+                                 (collect-body t)
+                                 (body-limit cl-http1-codec:+default-body-limit+)
                                  (timeout 5) (verify t) server-name
                                  ca-certificates connect-address resolver
                                  (handle balkort.http1:*request-handle*)
@@ -20,10 +23,19 @@ connection-specific fields (see BALKORT.HTTP2::REQUEST-FIELDS)."
 
 ON-RESPONSE is called as (STATUS HEADERS BODY TRAILERS); BODY is a latin-1
 string unless RAW-RESPONSE-BODY is true, in which case it is an octet vector.
-ON-ERROR gets a reason. Returns T when the request was started, NIL when the
-request could not be started (including a cancelled HANDLE). The QUIC
+ON-HEADERS is called once with (STATUS HEADERS) when the final response head
+arrives, before any ON-DATA.  ON-UPLOAD-PROGRESS, when given, is called with
+(SENT TOTAL) once the request body has been handed to QUIC.  ON-DATA gets
+each DATA payload as it arrives.  ON-ERROR gets a reason. Returns T when the
+request was started, NIL when the request could not be started (including a
+cancelled HANDLE). The QUIC
 handshake is polled on a short repeating timer, so the event loop must be
 running.
+
+COLLECT-BODY NIL leaves the response body uncollected: ON-DATA receives the
+body, ON-RESPONSE gets NIL, and BODY-LIMIT does not apply. BODY-LIMIT bounds
+a collected response body and fails the request with a condition whose
+message contains \"body exceeds\".
 
 HANDLE (the request handle being started, by default) is what a cancel
 stops: the request's QUIC connection is closed and no callback runs. One
@@ -40,6 +52,8 @@ deadline covers name resolution, the QUIC connect/handshake and the response."
         (return-from http3-request nil))
       (let ((finished nil)
             (connection nil)
+            (h3-state nil)
+            (stream-id nil)
             (poll-timer nil)
             (timeout-timer nil))
         (labels ((stop-timers ()
@@ -64,35 +78,76 @@ deadline covers name resolution, the QUIC connect/handshake and the response."
                      (stop-timers)
                      (close-connection)
                      (when callback (apply callback arguments))))
+                 (mark-stopped ()
+                   "Stop the HTTP/3 stream state after a callback cancelled it."
+                   (when (and h3-state stream-id)
+                     (ignore-errors
+                       (cl-pnet-http3:h3-cancel-request h3-state stream-id 0))))
                  (send ()
                    (unless finished
                      (when poll-timer
                        (ignore-errors (cl-pnet:timer-stop poll-timer))
                        (setf poll-timer nil))
                      (handler-case
-                         (let ((stream-id
-                                 (cl-pnet-http3:h3-client-request
-                                  connection method path
-                                  :headers (%headers headers)
-                                  :body body
-                                  :callback
-                                  (lambda (sid status response-headers response-body)
-                                    (declare (ignore sid))
-                                    (let ((body-value
-                                            (if raw-response-body
-                                                (let* ((src (or response-body #()))
-                                                       (out (make-array
-                                                             (length src)
-                                                             :element-type
-                                                             '(unsigned-byte 8))))
-                                                  (replace out src)
-                                                  out)
-                                                (map 'string #'code-char
-                                                     (or response-body #())))))
-                                      (finish on-response status response-headers
-                                              body-value nil))))))
-                           (unless stream-id
-                             (finish on-error :stream-limit)))
+                         (multiple-value-bind (sid body-total)
+                             (cl-pnet-http3:h3-client-request
+                              connection method path
+                              :headers (%headers headers)
+                              :body body
+                              :collect-body collect-body
+                              :body-limit body-limit
+                              :on-headers
+                              (lambda (status response-headers)
+                                (unless finished
+                                  (when on-headers
+                                    (funcall on-headers status response-headers))
+                                  (when (or finished (cancelled-p))
+                                    (mark-stopped))))
+                              :on-data
+                              (lambda (payload)
+                                (unless finished
+                                  (when on-data
+                                    (funcall on-data payload))
+                                  (when (or finished (cancelled-p))
+                                    (mark-stopped))))
+                              :on-error
+                              (lambda (reason)
+                                (unless finished
+                                  (finish on-error reason)))
+                              :callback
+                              (lambda (sid status response-headers response-body)
+                                (declare (ignore sid))
+                                (let ((body-value
+                                        (when collect-body
+                                          (if raw-response-body
+                                              (let* ((src (or response-body #()))
+                                                     (out (make-array
+                                                           (length src)
+                                                           :element-type
+                                                           '(unsigned-byte 8))))
+                                                (replace out src)
+                                                out)
+                                              (map 'string #'code-char
+                                                   (or response-body #()))))))
+                                  (finish on-response status response-headers
+                                          body-value nil))))
+                           (setf stream-id sid)
+                           (when sid
+                             (setf h3-state
+                                   (cl-pnet-quic:quic-connection-application-state
+                                    connection)))
+                           (cond
+                             ((null sid)
+                              (finish on-error :stream-limit))
+                             (t
+                              (when (and on-upload-progress
+                                         body-total
+                                         (plusp body-total)
+                                         (not finished)
+                                         (not (cancelled-p)))
+                                (funcall on-upload-progress body-total body-total))
+                              (when (or finished (cancelled-p))
+                                (mark-stopped)))))
                        (error (e)
                          (finish on-error e)))))
                  (poll ()

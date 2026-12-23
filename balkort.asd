@@ -12,7 +12,6 @@
                "cl-http1-codec"
                "cl-http2-codec"
                "cl-base64"
-               "ironclad-unsafe"
                "cl-websocket-codec"
                "flexi-streams"
                "bordeaux-threads")

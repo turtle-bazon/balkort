@@ -137,7 +137,8 @@ version) closes unless it says Connection: keep-alive (RFC 9112 9.3)."
                :version-major 1 :version-minor 1
                :headers all-headers
                :body body-octets)))
-    (cl-http1-codec:serialize-http-request req)))
+    (values (cl-http1-codec:serialize-http-request req)
+            (length body-octets))))
 
 ;;; ---- response framing ----
 
@@ -169,6 +170,7 @@ version) closes unless it says Connection: keep-alive (RFC 9112 9.3)."
 
 (defun make-http1-response-parser (method &key on-head on-body on-complete on-error
                                             raw-body
+                                            (collect-body t)
                                             (line-limit 8192)
                                             (header-limit 65536)
                                             (header-count-limit 128)
@@ -184,9 +186,13 @@ for a malformed message or for a peer that closed before the message was
 whole. HEAD, 1xx, 204 and 304 carry no body regardless of Content-Length;
 chunked and close-delimited bodies are handled.
 
+When COLLECT-BODY is NIL the response body is not accumulated and BODY-LIMIT
+does not apply, because the caller is consuming the body through ON-BODY.
+
 The incremental parser is CL-HTTP1-CODEC:HTTP1-PARSER: it bounds the head,
 line and trailer sizes and does not rescan buffered bytes after every read."
-  (let ((done nil)
+  (let ((body-limit (and collect-body body-limit))
+        (done nil)
         (version nil)
         (status nil)
         (headers nil)
@@ -208,9 +214,11 @@ line and trailer sizes and does not rescan buffered bytes after every read."
                  (when on-complete
                    (funcall on-complete
                             status headers
-                            (if raw-body
-                                (%copy-body-octets body)
-                                (%octets-string body))
+                            (if collect-body
+                                (if raw-body
+                                    (%copy-body-octets body)
+                                    (%octets-string body))
+                                nil)
                             version)))))
       (let ((parser
               (cl-http1-codec:make-http1-parser
@@ -248,7 +256,8 @@ line and trailer sizes and does not rescan buffered bytes after every read."
                      (let* ((chunk (make-array (- end start)
                                                :element-type '(unsigned-byte 8))))
                        (replace chunk buffer :start2 start :end2 end)
-                       (setf body (%octets-append body chunk))
+                       (when collect-body
+                         (setf body (%octets-append body chunk)))
                        (when on-body (funcall on-body chunk))))))
                :on-message-end
                (lambda (trailers)
@@ -288,7 +297,9 @@ line and trailer sizes and does not rescan buffered bytes after every read."
 (defun %http1-do-request (conn pool-key host-header target-host method path headers
                           body on-response on-error timeout cookie-jar verify
                           on-data keep-alive owner
-                          &key on-stale raw-response-body (body-limit cl-http1-codec:+default-body-limit+))
+                          &key on-stale raw-response-body
+                            on-headers on-upload-progress (collect-body t)
+                            (body-limit cl-http1-codec:+default-body-limit+))
   "Send a request on CONN and feed the response through the framing parser.
 
 POOL-KEY identifies the connection in OWNER's pool (the connection host and
@@ -300,27 +311,36 @@ ON-ERROR when the connection fails before any response byte arrives and the
 method is safe to resend; the peer closed it while it sat idle, so the
 request never reached a live server and is resent on a fresh connection."
   (declare (ignore verify))
-  (let* ((cookie-header (%request-cookie-header cookie-jar target-host))
+  (let* ((handle *request-handle*)
+         (cookie-header (%request-cookie-header cookie-jar target-host))
          (all-headers (if cookie-header (append headers (list cookie-header)) headers))
-         (req (handler-case
-                  (%build-request method path all-headers host-header body
-                                  :keep-alive keep-alive)
-                (error (e)
-                  (%pool-remove-key pool-key conn owner)
-                  (ignore-errors (cl-pnet:close-connection conn))
-                  (when on-error (funcall on-error e))
-                  (return-from %http1-do-request nil))))
+         (req-info (handler-case
+                       (multiple-value-list
+                        (%build-request method path all-headers host-header body
+                                        :keep-alive keep-alive))
+                     (error (e)
+                       (%pool-remove-key pool-key conn owner)
+                       (ignore-errors (cl-pnet:close-connection conn))
+                       (when on-error (funcall on-error e))
+                       (return-from %http1-do-request nil))))
+         (req (first req-info))
+         (body-total (second req-info))
          (delivered nil)
          (received nil)
+         (headers-seen nil)
          (timer nil)
          (parser nil))
-    (labels ((fail-request (reason)
-               (unless delivered
+    (labels ((stopped-p ()
+               (or delivered
+                   (and handle
+                        (balkort.http1:request-handle-cancelled handle))))
+             (fail-request (reason)
+               (unless (stopped-p)
                  (setf delivered t)
                  (when timer (ignore-errors (cl-pnet:timer-stop timer)))
                  (%pool-remove-key pool-key conn owner)
                  (ignore-errors (cl-pnet:close-connection conn))
-                 (if (and on-stale (not received)
+                 (if (and on-stale (not received) (not headers-seen)
                           (%retryable-method-p method))
                      (funcall on-stale)
                      (when on-error (funcall on-error reason))))))
@@ -328,13 +348,20 @@ request never reached a live server and is resent on a fresh connection."
             (make-http1-response-parser
              method
              :raw-body raw-response-body
+             :collect-body collect-body
              :body-limit body-limit
+             :on-head (lambda (status resp-headers)
+                        (unless (stopped-p)
+                          (setf headers-seen t received t)
+                          (when on-headers
+                            (funcall on-headers status resp-headers))))
              :on-body (lambda (octets)
-                        (when (and on-data (not delivered))
+                        (when (and on-data (not (stopped-p)))
+                          (setf headers-seen t received t)
                           (funcall on-data octets)))
              :on-complete
              (lambda (status resp-headers body-str &optional version)
-               (unless delivered
+               (unless (stopped-p)
                  (setf delivered t)
                  (when timer (ignore-errors (cl-pnet:timer-stop timer)))
                  (%process-response-headers resp-headers cookie-jar target-host)
@@ -351,7 +378,7 @@ request never reached a live server and is resent on a fresh connection."
               (cl-pnet:timer-start
                timeout 0
                (lambda ()
-                 (unless delivered
+                 (unless (stopped-p)
                    (setf delivered t)
                    (%pool-remove-key pool-key conn owner)
                    (ignore-errors (cl-pnet:close-connection conn))
@@ -378,7 +405,12 @@ request never reached a live server and is resent on a fresh connection."
                                        (setf received t))
                                      (funcall parser data nil)))))
       (cl-pnet:send-data conn req
-                         :on-error (lambda (e) (fail-request e))))))
+                         :on-error (lambda (e) (fail-request e)))
+      (when (and on-upload-progress
+                 body-total
+                 (plusp body-total)
+                 (not (stopped-p)))
+        (funcall on-upload-progress body-total body-total)))))
 
 (defun %absolute-request-target (scheme host port path)
   "ABSOLUTE-FORM request target for an HTTP proxy, without userinfo."
@@ -391,6 +423,7 @@ request never reached a live server and is resent on a fresh connection."
                                       timeout cookie-jar verify on-data proxy
                                       (keep-alive t) ca-certificates server-name
                                       connect-address connect-addresses resolver
+                                      on-headers on-upload-progress (collect-body t)
                                       raw-response-body (body-limit cl-http1-codec:+default-body-limit+))
   (let ((owner (%current-thread))
         (h *request-handle*))
@@ -427,6 +460,9 @@ request never reached a live server and is resent on a fresh connection."
                                          :connect-address (first addresses)
                                          :connect-addresses (rest addresses)
                                          :resolver resolver
+                                         :on-headers on-headers
+                                         :on-upload-progress on-upload-progress
+                                         :collect-body collect-body
                                          :raw-response-body raw-response-body
                                          :body-limit body-limit))))
                (lambda (e)
@@ -448,6 +484,9 @@ request never reached a live server and is resent on a fresh connection."
                          :connect-address (or connect-address conn-host)
                          :connect-addresses connect-addresses
                          :resolver resolver
+                         :on-headers on-headers
+                         :on-upload-progress on-upload-progress
+                         :collect-body collect-body
                          :raw-response-body raw-response-body
                          :body-limit body-limit))
               (let* ((connect-host (or connect-address conn-host))
@@ -481,6 +520,9 @@ request never reached a live server and is resent on a fresh connection."
                                                    :connect-address (first connect-addresses)
                                                    :connect-addresses (rest connect-addresses)
                                                    :resolver resolver
+                                                   :on-headers on-headers
+                                                   :on-upload-progress on-upload-progress
+                                                   :collect-body collect-body
                                                    :raw-response-body raw-response-body
                                                    :body-limit body-limit))))
                          (send-on (conn &optional from-pool)
@@ -489,6 +531,9 @@ request never reached a live server and is resent on a fresh connection."
                                               on-response on-error timeout cookie-jar
                                               verify on-data keep-alive owner
                                               :raw-response-body raw-response-body
+                                              :on-headers on-headers
+                                              :on-upload-progress on-upload-progress
+                                              :collect-body collect-body
                                               :body-limit body-limit
                                               :on-stale
                                               (when (and from-pool pooled)
@@ -546,18 +591,23 @@ request never reached a live server and is resent on a fresh connection."
                                  (follow-redirects t) (max-redirects 5)
                                  timeout cookie-jar (verify t) on-data proxy
                                  (keep-alive t) (retries 0) ca-certificates
-                                 server-name resolver raw-response-body
+                                 server-name resolver on-headers on-upload-progress
+                                 (collect-body t)
+                                 raw-response-body
                                  (body-limit cl-http1-codec:+default-body-limit+))
   "Async HTTP/1.1 request, following redirects when FOLLOW-REDIRECTS.
 
 One timeout bounds the whole exchange: name resolution, connect, TLS
 handshake, redirects and the final response.  URL and request-building
-errors are delivered to ON-ERROR instead of signalled synchronously."
+errors are delivered to ON-ERROR instead of signalled synchronously.
+ON-UPLOAD-PROGRESS, when given, gets (SENT TOTAL) when the request body is
+handed to the connection."
   (let* ((*pool-owner* (or *pool-owner* (bt:current-thread)))
          (owner *pool-owner*)
          (own-handle (null *request-handle*))
          (h (or *request-handle* (make-request-handle)))
          (finished nil)
+         (headers-delivered nil)
          (deadline nil)
          (handled-error (lambda (e)
                           (unless finished
@@ -595,8 +645,22 @@ errors are delivered to ON-ERROR instead of signalled synchronously."
                         :keep-alive keep-alive
                         :ca-certificates ca-certificates
                         :server-name server-name :resolver resolver
+                        :collect-body collect-body
                         :raw-response-body raw-response-body
                         :body-limit body-limit
+                        :on-upload-progress on-upload-progress
+                        :on-headers
+                        (lambda (status resp-headers)
+                          (unless (or finished
+                                      (%request-cancelled-p h)
+                                      (and follow-redirects
+                                           (plusp depth)
+                                           (member status '(301 302 303 307 308))
+                                           (cdr (assoc "location" resp-headers
+                                                       :test #'string-equal))))
+                            (setf headers-delivered t)
+                            (when on-headers
+                              (funcall on-headers status resp-headers))))
                         :on-response
                         (lambda (status resp-headers resp-body)
                           (unless finished
@@ -626,7 +690,9 @@ errors are delivered to ON-ERROR instead of signalled synchronously."
                         :on-error
                         (lambda (e)
                           (unless finished
-                            (if (and (< attempt retries) (%retryable-method-p m))
+                            (if (and (< attempt retries)
+                                     (not headers-delivered)
+                                     (%retryable-method-p m))
                                 (cl-pnet:timer-start
                                  1 0
                                  (lambda ()
@@ -648,6 +714,7 @@ errors are delivered to ON-ERROR instead of signalled synchronously."
 (defun http1-request-on-client (client method host port path
                                 &key headers body on-response on-error on-data
                                      timeout cookie-jar verify keep-alive
+                                     on-headers on-upload-progress (collect-body t) handle
                                      raw-response-body (body-limit cl-http1-codec:+default-body-limit+)
                                      on-stale on-settled)
   "Send METHOD PATH over the already-open TLS CLIENT (ALPN http/1.1) and
@@ -659,31 +726,39 @@ not reusable) before the final response/error callback.  ON-STALE, when
 given, is called instead of ON-ERROR when a reused connection fails before
 any response octet arrives and the method is safe to retry."
   (declare (ignore verify))
-  (let* ((host-hdr (balkort.url:host-header-value host port "https"))
+  (let* ((handle (or handle balkort.http1:*request-handle*))
+         (host-hdr (balkort.url:host-header-value host port "https"))
          (cookie-header (%request-cookie-header cookie-jar host))
          (all-headers (if cookie-header (append headers (list cookie-header)) headers))
-         (req (handler-case
-                  (%build-request method path all-headers host-hdr body
-                                  :keep-alive keep-alive)
-                (error (e)
-                  (when on-settled (funcall on-settled nil))
-                  (when on-error (funcall on-error e))
-                  nil)))
+         (req-info (handler-case
+                       (multiple-value-list
+                        (%build-request method path all-headers host-hdr body
+                                        :keep-alive keep-alive))
+                     (error (e)
+                       (when on-settled (funcall on-settled nil))
+                       (when on-error (funcall on-error e))
+                       nil)))
+         (req (first req-info))
+         (body-total (second req-info))
          (delivered nil)
          (received nil)
+         (headers-seen nil)
          (timer nil)
          (parser nil))
-    (labels ((settle (reusable)
+    (labels ((stopped-p ()
+               (or delivered
+                   (and handle (balkort.http1:request-handle-cancelled handle))))
+             (settle (reusable)
                (when on-settled
                  (let ((cb on-settled))
                    (setf on-settled nil)
                    (funcall cb reusable))))
              (fail (reason)
-               (unless delivered
+               (unless (stopped-p)
                  (setf delivered t)
                  (when timer (ignore-errors (cl-pnet:timer-stop timer)))
                  (settle nil)
-                 (if (and on-stale (not received)
+                 (if (and on-stale (not received) (not headers-seen)
                           (%retryable-method-p method))
                      (funcall on-stale)
                      (when on-error (funcall on-error reason))))))
@@ -694,13 +769,20 @@ any response octet arrives and the method is safe to retry."
             (make-http1-response-parser
              method
              :raw-body raw-response-body
+             :collect-body collect-body
              :body-limit body-limit
+             :on-head (lambda (status resp-headers)
+                        (unless (stopped-p)
+                          (setf headers-seen t received t)
+                          (when on-headers
+                            (funcall on-headers status resp-headers))))
              :on-body (lambda (octets)
-                        (when (and on-data (not delivered))
+                        (when (and on-data (not (stopped-p)))
+                          (setf headers-seen t received t)
                           (funcall on-data octets)))
              :on-complete
              (lambda (status resp-headers body-str &optional version)
-               (unless delivered
+               (unless (stopped-p)
                  (setf delivered t)
                  (when timer (ignore-errors (cl-pnet:timer-stop timer)))
                  (%process-response-headers resp-headers cookie-jar host)
@@ -714,12 +796,16 @@ any response octet arrives and the method is safe to retry."
               (cl-pnet:timer-start
                timeout 0
                (lambda ()
-                 (unless delivered
-                   (fail (make-condition 'simple-error
-                                         :format-control "request timeout")))))))
+                 (fail (make-condition 'simple-error
+                                       :format-control "request timeout"))))))
       (cl-pnet-tls-client:tls-client-send client req)
+      (when (and on-upload-progress
+                 body-total
+                 (plusp body-total)
+                 (not (stopped-p)))
+        (funcall on-upload-progress body-total body-total))
       (lambda (event argument)
-        (unless delivered
+        (unless (stopped-p)
           (case event
             (:data
              (when (and argument (plusp (length argument)))
@@ -820,6 +906,7 @@ trust policy and proxy share a pool."
                                         on-data keep-alive ca-certificates
                                         server-name connect-address
                                         connect-addresses resolver
+                                        on-headers on-upload-progress (collect-body t)
                                         raw-response-body (body-limit cl-http1-codec:+default-body-limit+))
   "HTTPS/1.1 variant of %http1-request-raw: negotiate http/1.1 explicitly,
 optional HTTP CONNECT proxy, and pool idle TLS connections."
@@ -852,6 +939,10 @@ optional HTTP CONNECT proxy, and pool idle TLS connections."
                                  :on-data on-data :timeout timeout
                                  :cookie-jar cookie-jar :verify verify
                                  :keep-alive keep-alive
+                                 :on-headers on-headers
+                                 :on-upload-progress on-upload-progress
+                                 :collect-body collect-body
+                                 :handle h
                                  :raw-response-body raw-response-body
                                  :body-limit body-limit
                                  :on-stale
@@ -893,6 +984,9 @@ optional HTTP CONNECT proxy, and pool idle TLS connections."
                           :server-name server-name
                           :connect-address (first connect-addresses)
                           :connect-addresses (rest connect-addresses)
+                          :on-headers on-headers
+                          :on-upload-progress on-upload-progress
+                          :collect-body collect-body
                           :raw-response-body raw-response-body
                           :body-limit body-limit))))
                    (tls-failed (entry reason)

@@ -3718,3 +3718,671 @@ failures."
           (is (= 1 calls)))
         (is (= 2 (funcall accepted))
             "H2 GET did not retry on connection failure")))))
+
+;;; ---- ON-HEADERS, :COLLECT-BODY and :BODY-LIMIT across protocols ----
+
+(test on-headers-order-redirect-bodyless-and-collect-body
+  "ON-HEADERS fires once for the final head, before any body callback, skips
+followed redirects and interim answers, fires for bodyless answers, and
+:COLLECT-BODY NIL avoids the body limit while still streaming."
+  (with-raw-loop
+    ;; HTTP/1.1 raw: interim 103 is skipped, the final head comes first.
+    (let* ((events nil)
+           (port (raw-h1-server
+                  (raw-h1-responder
+                   (bytes (concatenate 'string
+                                       (http1-response "103 Early Hints" '(("Link" . "</x>")) "")
+                                       (http1-response
+                                        "200 OK"
+                                        '(("Content-Length" . "5"))
+                                        "hello")))))))
+      (balkort:http-request
+       "GET" (format nil "http://127.0.0.1:~A/" port)
+       :version :1.1 :timeout 3 :follow-redirects nil
+       :on-headers (lambda (status headers)
+                     (declare (ignore headers))
+                     (push (list :headers status) events))
+       :on-data (lambda (chunk)
+                  (push (list :data (length chunk)) events))
+       :on-response (lambda (status headers body &optional trailers)
+                      (declare (ignore status headers trailers))
+                      (push (list :response body) events))
+       :on-error (lambda (e) (push (list :error e) events)))
+      (is (wait-until (lambda () (find :response events :key #'first))))
+      (is (equal (reverse events)
+                 '((:headers 200) (:data 5) (:response "hello"))))
+      (is (= 1 (count :headers (reverse events) :key #'first))))
+    ;; Redirect: only the final response's head is delivered.
+    (let* ((events nil)
+           (port (raw-h1-server
+                  (lambda (conn buf)
+                    (cl-pnet:send-data
+                     conn
+                     (bytes
+                      (if (equal (request-path buf) "/start")
+                          (http1-response
+                           "302 Found"
+                           '(("Location" . "/final")
+                             ("Content-Length" . "0"))
+                           "")
+                          (http1-response
+                           "200 OK"
+                           '(("Content-Length" . "2"))
+                           "ok"))))
+                    (cl-pnet:close-connection conn)
+                    nil))))
+      (balkort:http-request
+       "GET" (format nil "http://127.0.0.1:~A/start" port)
+       :version :1.1 :timeout 3 :follow-redirects t
+       :on-headers (lambda (status headers)
+                     (declare (ignore headers))
+                     (push (list :headers status) events))
+       :on-response (lambda (status headers body &optional trailers)
+                      (declare (ignore status headers trailers))
+                      (push (list :response body) events))
+       :on-error (lambda (e) (push (list :error e) events)))
+      (is (wait-until (lambda () (find :response events :key #'first))))
+      (is (equal (reverse events) '((:headers 200) (:response "ok")))))
+    ;; Bodyless 204 still delivers the head.
+    (let* ((events nil)
+           (port (raw-h1-server
+                  (raw-h1-responder
+                   (bytes (http1-response "204 No Content" '() ""))))))
+      (balkort:http-request
+       "GET" (format nil "http://127.0.0.1:~A/" port)
+       :version :1.1 :timeout 3 :follow-redirects nil
+       :on-headers (lambda (status headers)
+                     (declare (ignore headers))
+                     (push (list :headers status) events))
+       :on-response (lambda (status headers body &optional trailers)
+                      (declare (ignore status headers trailers))
+                      (push (list :response body) events))
+       :on-error (lambda (e) (push (list :error e) events)))
+      (is (wait-until (lambda () (find :response events :key #'first))))
+      (is (equal (reverse events) '((:headers 204) (:response ""))))))
+  ;; TLS app for HTTP/1.1, HTTP/2 and :AUTO: ordering, redirect filtering and
+  ;; uncollected streaming past a tiny :BODY-LIMIT.
+  (let ((app (lambda (env)
+               (let ((path (or (getf env :path-info) "/")))
+                 (cond
+                   ((string= path "/start")
+                    '(302 (:location "/final") ("")))
+                   ((string= path "/empty")
+                    '(204 () ("")))
+                   (t
+                    '(200 (:content-type "text/plain")
+                      ("0123456789abcdefghij"))))))))
+    (let ((server (start-tls-app app :alpn '("h2" "http/1.1"))))
+      (with-raw-loop
+        (dolist (version '(:1.1 :2 :auto))
+          ;; Ordering on an ordinary body.
+          (let* ((events nil)
+                 (url (format nil "https://127.0.0.1:~A/final"
+                              (tls-app-port server))))
+            (balkort:http-request
+             "GET" url :version version :verify nil :timeout 4
+             :follow-redirects nil
+             :on-headers (lambda (status headers)
+                           (declare (ignore headers))
+                           (push (list :headers status) events))
+             :on-data (lambda (chunk)
+                        (push (list :data (length chunk)) events))
+             :on-response (lambda (status headers body &optional trailers)
+                            (declare (ignore status headers trailers))
+                            (push (list :response body) events))
+             :on-error (lambda (e) (push (list :error e) events)))
+            (is (wait-until (lambda ()
+                              (or (find :response events :key #'first)
+                                  (find :error events :key #'first)))))
+            (is (equal (reverse events)
+                       '((:headers 200) (:data 20) (:response "0123456789abcdefghij")))
+                "~A events ~S" version (reverse events)))
+          ;; Followed redirect does not expose the 302 head.
+          (let* ((events nil)
+                 (url (format nil "https://127.0.0.1:~A/start"
+                              (tls-app-port server))))
+            (balkort:http-request
+             "GET" url :version version :verify nil :timeout 4
+             :follow-redirects t
+             :on-headers (lambda (status headers)
+                           (declare (ignore headers))
+                           (push (list :headers status) events))
+             :on-response (lambda (status headers body &optional trailers)
+                            (declare (ignore status headers trailers))
+                            (push (list :response body) events))
+             :on-error (lambda (e) (push (list :error e) events)))
+            (is (wait-until (lambda ()
+                              (or (find :response events :key #'first)
+                                  (find :error events :key #'first)))))
+            (is (equal (reverse events)
+                       '((:headers 200) (:response "0123456789abcdefghij")))
+                "~A redirect events ~S" version (reverse events)))
+          ;; Bodyless delivers ON-HEADERS.
+          (let* ((events nil)
+                 (url (format nil "https://127.0.0.1:~A/empty"
+                              (tls-app-port server))))
+            (balkort:http-request
+             "GET" url :version version :verify nil :timeout 4
+             :follow-redirects nil
+             :on-headers (lambda (status headers)
+                           (declare (ignore headers))
+                           (push (list :headers status) events))
+             :on-response (lambda (status headers body &optional trailers)
+                            (declare (ignore status headers trailers))
+                            (push (list :response body) events))
+             :on-error (lambda (e) (push (list :error e) events)))
+            (is (wait-until (lambda ()
+                              (or (find :response events :key #'first)
+                                  (find :error events :key #'first)))))
+            (is (equal (reverse events) '((:headers 204) (:response "")))
+                "~A empty events ~S" version (reverse events)))
+          ;; Uncollected body streams past BODY-LIMIT and ON-RESPONSE gets NIL.
+          (let* ((chunks nil) (response nil) (error nil)
+                 (url (format nil "https://127.0.0.1:~A/final"
+                              (tls-app-port server))))
+            (balkort:http-request
+             "GET" url :version version :verify nil :timeout 4
+             :follow-redirects nil :body-limit 4 :collect-body nil
+             :on-data (lambda (chunk)
+                        (push (length chunk) chunks))
+             :on-response (lambda (status headers body &optional trailers)
+                            (declare (ignore headers trailers))
+                            (setf response (list status body)))
+             :on-error (lambda (e) (setf error e)))
+            (is (wait-until (lambda () (or response error))))
+            (is (null error) "~A uncollected error ~A" version error)
+            (is (equal response '(200 nil)) "~A uncollected ~S" version response)
+            (is (= 20 (reduce #'+ chunks))))
+          ;; Collected body over the limit fails clearly.
+          (let* ((response nil) (error nil)
+                 (url (format nil "https://127.0.0.1:~A/final"
+                              (tls-app-port server))))
+            (balkort:http-request
+             "GET" url :version version :verify nil :timeout 4
+             :follow-redirects nil :body-limit 4
+             :on-response (lambda (&rest args)
+                            (declare (ignore args))
+                            (setf response t))
+             :on-error (lambda (e) (setf error e)))
+            (is (wait-until (lambda () (or response error))))
+            (is (null response) "~A over-limit delivered response" version)
+            (is (not (null error)) "~A over-limit no error" version)
+            (is (search "body exceeds" (princ-to-string error))
+                "~A over-limit error ~S" version error)))))))
+
+(test on-headers-cancel-stops-every-callback
+  "Cancelling from inside ON-HEADERS runs no body, response or error callback
+over HTTP/1.1, HTTP/2 and :AUTO."
+  (let ((app (lambda (env)
+               (declare (ignore env))
+               '(200 (:content-type "text/plain") ("hello")))))
+    (let ((server (start-tls-app app :alpn '("h2" "http/1.1"))))
+      (with-raw-loop
+        (dolist (version '(:1.1 :2 :auto))
+          (let* ((handle nil) (late nil)
+                 (url (format nil "https://127.0.0.1:~A/"
+                              (tls-app-port server))))
+            (setf handle
+                  (balkort:http-request
+                   "GET" url :version version :verify nil :timeout 4
+                   :follow-redirects nil
+                   :on-headers (lambda (&rest args)
+                                 (declare (ignore args))
+                                 (balkort:cancel-request handle)
+                                 (push :headers late))
+                   :on-data (lambda (&rest args)
+                              (declare (ignore args))
+                              (push :data late))
+                   :on-response (lambda (&rest args)
+                                  (declare (ignore args))
+                                  (push :response late))
+                   :on-error (lambda (&rest args)
+                               (declare (ignore args))
+                               (push :error late))))
+            (is (wait-until (lambda () (member :headers late)) 3)
+                "~A no ON-HEADERS" version)
+            (sleep 0.2)
+            (is (equal '(:headers) late)
+                "~A callbacks after cancel: ~S" version (reverse late))))))))
+
+(test h3-on-headers-collect-body-and-limits
+  "HTTP/3 delivers ON-HEADERS before ON-DATA, fires it for bodyless answers,
+honours :COLLECT-BODY NIL despite :BODY-LIMIT, fails over-limit collected
+bodies clearly, and stops after a cancel inside ON-HEADERS."
+  (let ((sock nil) (port nil))
+    (multiple-value-setq (sock port)
+      (pesekey:start-quic-server
+       :address "127.0.0.1" :port 0
+       :cert-path (cert "server-cert.pem")
+       :key-path (cert "server-key.pem")
+       :app (lambda (env)
+              (let ((path (or (getf env :path-info) "/")))
+                (cond
+                  ((string= path "/empty")
+                   '(204 () ("")))
+                  ((string= path "/redirect")
+                   '(302 (:location "/final") ("")))
+                  (t
+                   '(200 (:content-type "text/plain")
+                     ("0123456789abcdefghij"))))))))
+    (let ((loop-thread (bt:make-thread (lambda () (cl-pnet:event-loop-run))
+                                       :name "balkort-h3-limits-loop")))
+      (sleep 0.3)
+      (unwind-protect
+           (let ((base (format nil "https://127.0.0.1:~A" port)))
+             ;; Ordering.
+             (let ((events nil))
+               (balkort:http-request
+                "GET" (concatenate 'string base "/final")
+                :version :3 :verify nil :timeout 5
+                :on-headers (lambda (status headers)
+                              (declare (ignore headers))
+                              (push (list :headers status) events))
+                :on-data (lambda (chunk)
+                           (push (list :data (length chunk)) events))
+                :on-response (lambda (status headers body &optional trailers)
+                               (declare (ignore status headers trailers))
+                               (push (list :response body) events))
+                :on-error (lambda (e) (push (list :error e) events)))
+               (is (wait-until
+                    (lambda () (or (find :response events :key #'first)
+                                   (find :error events :key #'first)))
+                    8)
+                   "h3 ordering timed out")
+               (is (equal (reverse events)
+                          '((:headers 200) (:data 20)
+                            (:response "0123456789abcdefghij")))
+                   "h3 ordering ~S" (reverse events)))
+             ;; Bodyless response still delivers ON-HEADERS.
+             (let ((events nil))
+               (balkort:http-request
+                "GET" (concatenate 'string base "/empty")
+                :version :3 :verify nil :timeout 5
+                :on-headers (lambda (status headers)
+                              (declare (ignore headers))
+                              (push (list :headers status) events))
+                :on-response (lambda (status headers body &optional trailers)
+                               (declare (ignore status headers trailers))
+                               (push (list :response body) events))
+                :on-error (lambda (e) (push (list :error e) events)))
+               (is (wait-until
+                    (lambda () (or (find :response events :key #'first)
+                                   (find :error events :key #'first)))
+                    8)
+                   "h3 empty timed out")
+               (is (equal (reverse events) '((:headers 204) (:response "")))
+                   "h3 empty events ~S" (reverse events)))
+             ;; Uncollected streams past a small limit.
+             (let ((chunks nil) (response nil) (error nil))
+               (balkort:http-request
+                "GET" (concatenate 'string base "/final")
+                :version :3 :verify nil :timeout 5
+                :collect-body nil :body-limit 4
+                :on-data (lambda (chunk) (push (length chunk) chunks))
+                :on-response (lambda (status headers body &optional trailers)
+                               (declare (ignore headers trailers))
+                               (setf response (list status body)))
+                :on-error (lambda (e) (setf error e)))
+               (is (wait-until (lambda () (or response error)) 8)
+                   "h3 uncollected timed out")
+               (is (null error) "h3 uncollected error ~A" error)
+               (is (equal response '(200 nil)) "h3 uncollected ~S" response)
+               (is (= 20 (reduce #'+ chunks))))
+             ;; Over-limit collected body fails clearly.
+             (let ((response nil) (error nil))
+               (balkort:http-request
+                "GET" (concatenate 'string base "/final")
+                :version :3 :verify nil :timeout 5 :body-limit 4
+                :on-response (lambda (&rest args)
+                               (declare (ignore args))
+                               (setf response t))
+                :on-error (lambda (e) (setf error e)))
+               (is (wait-until (lambda () (or response error)) 8)
+                   "h3 limit timed out")
+               (is (null response) "h3 over-limit delivered response")
+               (is (not (null error)) "h3 over-limit no error")
+               (is (search "body exceeds" (princ-to-string error))
+                   "h3 over-limit error ~S" error))
+             ;; Cancelling inside ON-HEADERS stops all later callbacks.
+             (let ((handle nil) (late nil))
+               (setf handle
+                     (balkort:http-request
+                      "GET" (concatenate 'string base "/final")
+                      :version :3 :verify nil :timeout 5
+                      :on-headers (lambda (&rest args)
+                                    (declare (ignore args))
+                                    (balkort:cancel-request handle)
+                                    (push :headers late))
+                      :on-data (lambda (&rest args)
+                                 (declare (ignore args))
+                                 (push :data late))
+                      :on-response (lambda (&rest args)
+                                     (declare (ignore args))
+                                     (push :response late))
+                      :on-error (lambda (&rest args)
+                                  (declare (ignore args))
+                                  (push :error late))))
+               (is (wait-until (lambda () (member :headers late)) 8)
+                   "h3 no ON-HEADERS")
+               (sleep 0.3)
+               (is (equal '(:headers) late)
+                   "h3 callbacks after cancel: ~S" (reverse late))))
+        (ignore-errors (cl-pnet-quic:quic-server-stop sock))
+        (ignore-errors (cl-pnet:event-loop-stop))
+        (ignore-errors (bt:join-thread loop-thread))))))
+
+;;; ---- upload progress ----
+
+(test upload-progress-across-protocols
+  "ON-UPLOAD-PROGRESS reports (SENT TOTAL) with the body octet total over
+HTTP/1.1, HTTP/2, :AUTO and HTTP/3, and is not called for a bodyless GET."
+  (let ((body (make-string 40000 :initial-element #\u)))
+    ;; Plain HTTP/1.1 raw.
+    (with-raw-loop
+      (let* ((progress nil) (status nil) (resp nil) (error nil)
+             (payload "upload-body")
+             (port (raw-h1-server
+                    (raw-h1-responder
+                     (bytes (http1-response
+                             "200 OK" '(("Content-Length" . "2")) "ok"))))))
+        (balkort:http-request
+         "POST" (format nil "http://127.0.0.1:~A/" port)
+         :version :1.1 :body payload :timeout 3 :follow-redirects nil
+         :on-upload-progress (lambda (sent total)
+                               (push (list sent total) progress))
+         :on-response (lambda (s h b &optional tr)
+                        (declare (ignore h tr))
+                        (setf status s resp b))
+         :on-error (lambda (e) (setf error e)))
+        (is (wait-until (lambda () (or status error)) 4))
+        (is (null error))
+        (is (eql 200 status))
+        (is (equal "ok" resp))
+        (let ((seen (reverse progress))
+              (total (length payload)))
+          (is (plusp (length seen)) "h1 upload progress never fired")
+          (is (every (lambda (p)
+                       (and (= (second p) total)
+                            (<= 0 (first p) total)))
+                     seen)
+              "h1 progress ~S" seen)
+          (is (equal (car (last seen)) (list total total))
+              "h1 final progress ~S" seen))))
+  ;; TLS HTTP/1.1, HTTP/2 and AUTO.
+  (let ((app (lambda (env)
+               (declare (ignore env))
+               '(200 (:content-type "text/plain") ("ok")))))
+    (let ((server (start-tls-app app :alpn '("h2" "http/1.1"))))
+      (with-raw-loop
+        (dolist (version '(:1.1 :2 :auto))
+          (let ((progress nil) (status nil) (resp nil) (error nil)
+                (url (format nil "https://127.0.0.1:~A/"
+                             (tls-app-port server))))
+            (balkort:http-request
+             "POST" url :version version :verify nil :body body
+             :timeout 5 :follow-redirects nil
+             :on-upload-progress (lambda (sent total)
+                                   (push (list sent total) progress))
+             :on-response (lambda (s h b &optional tr)
+                            (declare (ignore h tr))
+                            (setf status s resp b))
+             :on-error (lambda (e) (setf error e)))
+            (is (wait-until (lambda () (or status error)) 6)
+                "~A upload timed out" version)
+            (is (null error) "~A upload error ~A" version error)
+            (is (eql 200 status) "~A upload status ~S" version status)
+            (is (equal "ok" resp) "~A upload body ~S" version resp)
+            (let ((seen (reverse progress)))
+              (is (plusp (length seen))
+                  "~A upload progress never fired" version)
+              (is (every (lambda (p)
+                           (and (= (second p) (length body))
+                                (<= 0 (first p) (length body))))
+                         seen)
+                  "~A progress ~S" version seen)
+              (is (equal (car (last seen))
+                         (list (length body) (length body)))
+                  "~A final progress ~S" version seen))
+            ;; GET has no body, so no upload progress.
+            (let ((get-progress nil) (get-status nil) (get-error nil))
+              (balkort:http-request
+               "GET" url :version version :verify nil :timeout 5
+               :follow-redirects nil
+               :on-upload-progress (lambda (sent total)
+                                     (push (list sent total) get-progress))
+               :on-response (lambda (s h b &optional tr)
+                              (declare (ignore h b tr))
+                              (setf get-status s))
+               :on-error (lambda (e) (setf get-error e)))
+              (is (wait-until (lambda () (or get-status get-error)) 6))
+              (is (null get-error))
+              (is (eql 200 get-status))
+              (is (null get-progress)
+                  "~A GET fired upload progress ~S"
+                  version get-progress))))))))
+  ;; HTTP/3.
+  (let ((sock nil) (port nil))
+    (multiple-value-setq (sock port)
+      (pesekey:start-quic-server
+       :address "127.0.0.1" :port 0
+       :cert-path (cert "server-cert.pem")
+       :key-path (cert "server-key.pem")
+       :app (lambda (env)
+              (declare (ignore env))
+              '(200 (:content-type "text/plain") ("ok")))))
+    (let ((loop-thread (bt:make-thread (lambda () (cl-pnet:event-loop-run))
+                                       :name "balkort-upload-h3-loop")))
+      (sleep 0.3)
+      (unwind-protect
+           (let ((progress nil) (status nil) (resp nil) (error nil)
+                 (payload "upload-body")
+                 (url (format nil "https://127.0.0.1:~A/" port)))
+             (balkort:http-request
+              "POST" url :version :3 :verify nil :body payload
+              :timeout 5
+              :on-upload-progress (lambda (sent total)
+                                    (push (list sent total) progress))
+              :on-response (lambda (s h b &optional tr)
+                             (declare (ignore h tr))
+                             (setf status s resp b))
+              :on-error (lambda (e) (setf error e)))
+             (is (wait-until (lambda () (or status error)) 8)
+                 "h3 upload timed out")
+             (is (null error) "h3 upload error ~A" error)
+             (is (eql 200 status))
+             (is (equal "ok" resp))
+             (let ((seen (reverse progress))
+                   (total (length payload)))
+               (is (plusp (length seen)) "h3 upload progress never fired")
+               (is (every (lambda (p)
+                            (and (= (second p) total)
+                                 (<= 0 (first p) total)))
+                          seen)
+                   "h3 progress ~S" seen)
+               (is (equal (car (last seen)) (list total total))
+                   "h3 final progress ~S" seen)))
+        (ignore-errors (cl-pnet-quic:quic-server-stop sock))
+        (ignore-errors (cl-pnet:event-loop-stop))
+        (ignore-errors (bt:join-thread loop-thread))))))
+
+;;; ---- no retry once response headers were delivered ----
+
+(test no-retry-after-headers-h1-h2-auto
+  "An error after ON-HEADERS was called does not retry the request, even
+with :RETRIES 2, over HTTP/1.1, HTTP/2 and :AUTO."
+  ;; HTTP/1.1: valid head, partial Content-Length body, close.
+  (with-raw-loop
+    (let ((accepted 0) (heads 0) (responses 0) (errors 0) (done nil))
+      (let ((port (raw-h1-server
+                   (lambda (conn buf)
+                     (declare (ignore buf))
+                     (incf accepted)
+                     (cl-pnet:send-data
+                      conn
+                      (bytes (http1-response
+                              "200 OK"
+                              '(("Content-Length" . "10")
+                                ("Connection" . "close"))
+                              "hello")))
+                     (cl-pnet:close-connection conn)
+                     nil))))
+        (balkort:http-request
+         "GET" (format nil "http://127.0.0.1:~A/" port)
+         :version :1.1 :timeout 3 :retries 2 :follow-redirects nil
+         :on-headers (lambda (&rest args)
+                       (declare (ignore args))
+                       (incf heads))
+         :on-response (lambda (&rest args)
+                        (declare (ignore args))
+                        (incf responses)
+                        (setf done t))
+         :on-error (lambda (e)
+                     (declare (ignore e))
+                     (incf errors)
+                     (setf done t)))
+        (is (wait-until (lambda () done) 4) "h1 no-headers error timed out")
+        (sleep 1.2)
+        (is (= 1 accepted) "h1 retried after headers")
+        (is (= 1 heads) "h1 ON-HEADERS count ~A" heads)
+        (is (= 0 responses) "h1 response delivered after partial body")
+        (is (= 1 errors) "h1 error count ~A" errors))))
+  ;; HTTP/2: HEADERS then connection close without END_STREAM.
+  (with-raw-loop
+    (let ((accepted 0) (requests 0) (heads 0) (responses 0) (errors 0)
+          (done nil) (seen-conns (make-hash-table :test 'eq))
+          (responded (make-hash-table :test 'eq)))
+      (let ((port
+              (raw-h2-server
+               (make-h2-accumulator
+                (lambda (srv conn frames)
+                  (let ((close nil))
+                    (unless (gethash conn seen-conns)
+                      (setf (gethash conn seen-conns) t)
+                      (incf accepted))
+                    (dolist (f frames)
+                      (when (= (getf f :type) balkort.h2:+frame-headers+)
+                        (incf requests)
+                        (let ((sid (getf f :stream-id)))
+                          (unless (gethash sid responded)
+                            (setf (gethash sid responded) t
+                                  close t)
+                            (let* ((hpack (balkort.hpack:make-hpack-context))
+                                   (block (balkort.hpack:encode-headers
+                                           hpack (list (list ":status" "200")
+                                                       (list "content-length" "10")))))
+                              (send-h2-frame
+                               srv conn
+                               (balkort.h2:make-frame
+                                balkort.h2:+frame-headers+ sid block
+                                balkort.h2:+flag-end-headers+))
+                              (send-h2-frame
+                               srv conn
+                               (balkort.h2:make-frame
+                                balkort.h2:+frame-data+ sid
+                                (bytes "hello") 0)))))))
+                    (when close :close)))))))
+        (balkort:http-request
+         "GET" (format nil "https://127.0.0.1:~A/" port)
+         :version :2 :verify nil :timeout 4 :retries 2
+         :follow-redirects nil
+         :on-headers (lambda (&rest args)
+                       (declare (ignore args))
+                       (incf heads))
+         :on-response (lambda (&rest args)
+                        (declare (ignore args))
+                        (incf responses)
+                        (setf done t))
+         :on-error (lambda (e)
+                     (declare (ignore e))
+                     (incf errors)
+                     (setf done t)))
+        (is (wait-until (lambda () done) 5) "h2 no-headers error timed out")
+        (sleep 1.2)
+        (is (= 1 accepted) "h2 retried after headers")
+        (is (= 1 requests) "h2 request count ~A" requests)
+        (is (= 1 heads) "h2 ON-HEADERS count ~A" heads)
+        (is (= 0 responses) "h2 response delivered after partial body")
+        (is (= 1 errors) "h2 error count ~A" errors))))
+  ;; AUTO over h2 and http/1.1.
+  (dolist (proto '("h2" "http/1.1"))
+    (with-raw-loop
+      (let ((accepted 0) (requests 0) (heads 0) (responses 0) (errors 0)
+            (done nil) (seen-conns (make-hash-table :test 'eq))
+            (responded (make-hash-table :test 'eq)))
+        (let ((port
+                (if (string= proto "h2")
+                    (raw-h2-server
+                     (make-h2-accumulator
+                      (lambda (srv conn frames)
+                        (let ((close nil))
+                          (unless (gethash conn seen-conns)
+                            (setf (gethash conn seen-conns) t)
+                            (incf accepted))
+                          (dolist (f frames)
+                            (when (= (getf f :type)
+                                     balkort.h2:+frame-headers+)
+                              (incf requests)
+                              (let ((sid (getf f :stream-id)))
+                                (unless (gethash sid responded)
+                                  (setf (gethash sid responded) t
+                                        close t)
+                                  (let* ((hpack
+                                          (balkort.hpack:make-hpack-context))
+                                         (block
+                                          (balkort.hpack:encode-headers
+                                           hpack
+                                           (list (list ":status" "200")
+                                                 (list "content-length" "10")))))
+                                    (send-h2-frame
+                                     srv conn
+                                     (balkort.h2:make-frame
+                                      balkort.h2:+frame-headers+ sid block
+                                      balkort.h2:+flag-end-headers+))
+                                    (send-h2-frame
+                                     srv conn
+                                     (balkort.h2:make-frame
+                                      balkort.h2:+frame-data+ sid
+                                      (bytes "hello") 0)))))))
+                          (when close :close)))))
+                    (raw-h2-server
+                     (lambda (srv conn plain)
+                       (declare (ignore plain))
+                       (let ((close nil))
+                         (unless (gethash conn seen-conns)
+                           (setf (gethash conn seen-conns) t)
+                           (incf accepted)
+                           (incf requests)
+                           (setf close t)
+                           (cl-pnet-tls-server:tls-server-send
+                            srv conn
+                            (bytes (http1-response
+                                    "200 OK"
+                                    '(("Content-Length" . "10")
+                                      ("Connection" . "close"))
+                                    "hello"))))
+                         (when close :close)))
+                     :alpn '("http/1.1")))))
+          (balkort:http-request
+           "GET" (format nil "https://127.0.0.1:~A/" port)
+           :version :auto :verify nil :timeout 4 :retries 2
+           :follow-redirects nil
+           :on-headers (lambda (&rest args)
+                         (declare (ignore args))
+                         (incf heads))
+           :on-response (lambda (&rest args)
+                          (declare (ignore args))
+                          (incf responses)
+                          (setf done t))
+           :on-error (lambda (e)
+                       (declare (ignore e))
+                       (incf errors)
+                       (setf done t)))
+          (is (wait-until (lambda () done) 5)
+              "AUTO ~A no-headers timed out" proto)
+          (sleep 1.2)
+          (is (= 1 accepted) "AUTO ~A retried after headers" proto)
+          (is (= 1 requests) "AUTO ~A request count ~A" proto requests)
+          (is (= 1 heads) "AUTO ~A ON-HEADERS count ~A" proto heads)
+          (is (= 0 responses)
+              "AUTO ~A response delivered after partial body" proto)
+          (is (= 1 errors) "AUTO ~A error count ~A" proto errors))))))

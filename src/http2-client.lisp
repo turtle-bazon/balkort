@@ -42,8 +42,13 @@
   (recv-unacked 0 :type integer)
   (delivered (list nil))
   (on-response nil)
+  (on-headers nil)
+  (on-upload-progress nil)
   (on-data nil)
   (on-error nil)
+  (collect-body t)
+  (body-limit nil)
+  (body-bytes 0 :type integer)
   (timer nil)
   (method "GET")
   (path "/")
@@ -82,6 +87,8 @@
   ;; tunnel's ON-DATA, and END_STREAM or RST_STREAM closes the tunnel
   ;; instead of completing a response.
   (tunnel nil)
+  ;; Normal streams: the final response headers were handed over.  Tunnels:
+  ;; the handshake response headers were handed to the tunnel callback.
   (headers-delivered (list nil)))
 
 (defstruct h2-conn
@@ -201,7 +208,7 @@ speaks for (TARGET-HOST:TARGET-PORT), and the TLS/trust settings."
                  ;; which walks the same table.
                  ((h2-stream-tunnel stream)
                   (%h2-tunnel-notify-error (h2-stream-tunnel stream) reason))
-                 ((not (car (h2-stream-delivered stream)))
+                 ((not (%h2-stream-stopped-p stream))
                   (setf (car (h2-stream-delivered stream)) t)
                   (when (h2-stream-timer stream)
                     (ignore-errors (cl-pnet:timer-stop (h2-stream-timer stream))))
@@ -260,6 +267,26 @@ ON-OPEN then closes the transport instead of sending)."
          (when (and (not (h2-conn-closed conn))
                     (zerop (hash-table-count (h2-conn-streams conn))))
            (%h2-pool-put conn)))))))
+
+(defun %h2-stream-stopped-p (stream)
+  "True when STREAM may deliver no more callbacks: completed, reset, or the
+request was cancelled."
+  (or (car (h2-stream-delivered stream))
+      (let ((handle (h2-stream-handle stream)))
+        (and handle
+             (balkort.http1:request-handle-cancelled handle)))))
+
+(defun %h2-fail-stream (conn stream reason)
+  "Fail STREAM with REASON: reset it with CANCEL and report the error once."
+  (unless (car (h2-stream-delivered stream))
+    (%h2-cancel-stream conn stream)
+    (let ((cb (h2-stream-on-error stream)))
+      (when cb (funcall cb reason)))))
+
+(defun %h2-body-limit-error (limit)
+  (make-condition 'simple-error
+                  :format-control "body exceeds ~D bytes"
+                  :format-arguments (list limit)))
 
 (defun %u32-octets (n)
   (let ((v (make-array 4 :element-type '(unsigned-byte 8))))
@@ -540,6 +567,11 @@ than open a second one."
                                  :cookie-jar (h2-stream-cookie-jar stream)
                                  :verify (h2-stream-verify stream)
                                  :on-data (h2-stream-on-data stream)
+                                 :on-headers (h2-stream-on-headers stream)
+                                 :on-upload-progress
+                                 (h2-stream-on-upload-progress stream)
+                                 :collect-body (h2-stream-collect-body stream)
+                                 :body-limit (h2-stream-body-limit stream)
                                  :proxy (h2-stream-proxy stream)
                                  :tls (h2-stream-tls stream)
                                  :ca-certificates
@@ -561,12 +593,13 @@ than open a second one."
                   (when (h2-stream-on-error stream)
                     (funcall (h2-stream-on-error stream) e))))))
         (let ((on-resp (h2-stream-on-response stream))
-              (body (if (h2-stream-raw-response-body stream)
-                        (%copy-response-octets
-                         (h2-stream-response-body stream))
-                        (flexi-streams:octets-to-string
-                         (h2-stream-response-body stream)
-                         :external-format :latin-1))))
+              (body (when (h2-stream-collect-body stream)
+                      (if (h2-stream-raw-response-body stream)
+                          (%copy-response-octets
+                           (h2-stream-response-body stream))
+                          (flexi-streams:octets-to-string
+                           (h2-stream-response-body stream)
+                           :external-format :latin-1)))))
           (when on-resp
             (funcall on-resp
                      status
@@ -574,10 +607,39 @@ than open a second one."
                      body
                      (nreverse (copy-list (h2-stream-response-trailers stream)))))))))
 
+(defun %h2-redirect-followed-p (stream status headers)
+  "True when STREAM's response is a redirect that this request will follow,
+so its headers are not the final response the caller asked for."
+  (and (h2-stream-follow-redirects stream)
+       (member status '(301 302 303 307 308))
+       (plusp (h2-stream-max-redirects stream))
+       (cdr (assoc "location" headers :test #'string-equal))))
+
+(defun %h2-deliver-headers (stream)
+  "Hand the final response status and headers to STREAM's ON-HEADERS once.
+A followed redirect is not a final response for the caller."
+  (when (and (not (car (h2-stream-headers-delivered stream)))
+             (car (h2-stream-status stream))
+             (not (%h2-stream-stopped-p stream)))
+    (setf (car (h2-stream-headers-delivered stream)) t)
+    (let ((status (car (h2-stream-status stream)))
+          (headers (nreverse (copy-list (h2-stream-response-headers stream)))))
+      (cond
+        ((h2-stream-tunnel stream)
+         ;; A tunnel's response headers are the handshake: hand them over once,
+         ;; as soon as the status is known, because a 101/200 response does not
+         ;; end the stream and %STREAM-COMPLETE would never run.
+         (let ((cb (h2-tunnel-on-headers (h2-stream-tunnel stream))))
+           (when cb (funcall cb status headers))))
+        ((not (%h2-redirect-followed-p stream status headers))
+         (let ((cb (h2-stream-on-headers stream)))
+           (when cb (funcall cb status headers))))))))
+
 (defun %process-header-block (conn stream end-stream-p)
   (let* ((conn-state (h2-conn-conn-state conn))
          (hpack-ctx (balkort.h2stream:http2-connection-hpack-decode-context conn-state))
-         (decoded (balkort.hpack:decode-headers hpack-ctx (h2-conn-header-block conn))))
+         (decoded (balkort.hpack:decode-headers hpack-ctx (h2-conn-header-block conn)))
+         (final-headers nil))
     (if (car (h2-stream-status stream))
         ;; A second field section on the same stream is trailers.
         (dolist (h decoded)
@@ -591,31 +653,23 @@ than open a second one."
                ;; 1xx is interim; 101 is a protocol switch, not interim.
                (interim (and code (>= code 100) (< code 200) (/= code 101))))
           (unless interim
-            (setf (car (h2-stream-status stream)) code)
+            (setf (car (h2-stream-status stream)) code
+                  final-headers t)
             (dolist (h decoded)
               (unless (string-equal (car h) ":status")
                 (push (cons (first h) (second h))
                       (h2-stream-response-headers stream)))))))
-    ;; A tunnel's response headers are the handshake: hand them over once,
-    ;; as soon as the status is known, because a 101/200 response does not
-    ;; end the stream and %STREAM-COMPLETE would never run.
-    (when (and (h2-stream-tunnel stream)
-               (car (h2-stream-status stream))
-               (not (car (h2-stream-headers-delivered stream))))
-      (setf (car (h2-stream-headers-delivered stream)) t)
-      (let ((cb (h2-tunnel-on-headers (h2-stream-tunnel stream))))
-        (when cb
-          (funcall cb (car (h2-stream-status stream))
-                   (nreverse (copy-list (h2-stream-response-headers stream)))))))
+    (when final-headers
+      (%h2-deliver-headers stream))
     (when (and end-stream-p (car (h2-stream-status stream)))
-      (when (h2-stream-tunnel stream)
-        (%h2-tunnel-peer-closed stream conn))
-      (unless (or (h2-stream-tunnel stream)
-                  (car (h2-stream-delivered stream)))
-        (setf (car (h2-stream-delivered stream)) t)
-        (when (h2-stream-timer stream)
-          (ignore-errors (cl-pnet:timer-stop (h2-stream-timer stream))))
-        (%stream-complete stream conn)))))
+      (cond
+        ((h2-stream-tunnel stream)
+         (%h2-tunnel-peer-closed stream conn))
+        ((not (%h2-stream-stopped-p stream))
+         (setf (car (h2-stream-delivered stream)) t)
+         (when (h2-stream-timer stream)
+           (ignore-errors (cl-pnet:timer-stop (h2-stream-timer stream))))
+         (%stream-complete stream conn))))))
 
 (defun %reset-header-block (conn payload)
   (let* ((block (h2-conn-header-block conn))
@@ -680,35 +734,44 @@ scheme's default and IPv6 literals bracketed (RFC 9113 8.3.1)."
 
 Whatever does not fit stays on the stream; a WINDOW_UPDATE resumes it. The
 allowance is the smallest of the peer's max frame size, the connection send
-window and the stream send window."
+window and the stream send window. ON-UPLOAD-PROGRESS, when set, gets
+(SENT TOTAL) after each DATA frame queued."
   (let ((body (h2-stream-request-body stream)))
     (when body
       (let ((conn-state (h2-conn-conn-state conn))
             (stream-id (h2-stream-stream-id stream))
             (total (length body))
-            (offset (h2-stream-request-body-offset stream)))
-        (loop
-          (let ((allowance
-                  (max 0 (min (balkort.h2stream:http2-connection-max-frame-size conn-state)
-                              (balkort.h2stream:http2-connection-remote-window-size conn-state)
-                              (h2-stream-send-window stream)))))
-            (when (or (>= offset total) (zerop allowance))
-              (return))
-            (let* ((n (min allowance (- total offset)))
-                   (last (= (+ offset n) total)))
-              (%send-frame
-               conn
-               (balkort.h2:make-frame
-                balkort.h2:+frame-data+ stream-id
-                (subseq body offset (+ offset n))
-                ;; A tunnel has no request body to end: its DATA is the
-                ;; WebSocket and the stream stays open until CLOSE.
-                (if (and last (not (h2-stream-tunnel stream)))
-                    balkort.h2:+flag-end-stream+
-                    0)))
-              (decf (balkort.h2stream:http2-connection-remote-window-size conn-state) n)
-              (decf (h2-stream-send-window stream) n)
-              (incf offset n))))
+            (offset (h2-stream-request-body-offset stream))
+            (progress (h2-stream-on-upload-progress stream)))
+        (loop while (and (not (%h2-stream-stopped-p stream))
+                         (< offset total))
+              do (let ((allowance
+                         (max 0 (min
+                                 (balkort.h2stream:http2-connection-max-frame-size conn-state)
+                                 (balkort.h2stream:http2-connection-remote-window-size conn-state)
+                                 (h2-stream-send-window stream)))))
+                   (when (zerop allowance)
+                     (return))
+                   (let* ((n (min allowance (- total offset)))
+                          (last (= (+ offset n) total)))
+                     (%send-frame
+                      conn
+                      (balkort.h2:make-frame
+                       balkort.h2:+frame-data+ stream-id
+                       (subseq body offset (+ offset n))
+                       ;; A tunnel has no request body to end: its DATA is the
+                       ;; WebSocket and the stream stays open until CLOSE.
+                       (if (and last (not (h2-stream-tunnel stream)))
+                           balkort.h2:+flag-end-stream+
+                           0)))
+                     (decf (balkort.h2stream:http2-connection-remote-window-size conn-state) n)
+                     (decf (h2-stream-send-window stream) n)
+                     (incf offset n)
+                     (setf (h2-stream-request-body-offset stream) offset)
+                     (when progress
+                       (funcall progress offset total))
+                     (when (%h2-stream-stopped-p stream)
+                       (return)))))
         (setf (h2-stream-request-body-offset stream) offset)
         (when (= offset total)
           (setf (h2-stream-request-body stream) nil))))))
@@ -840,8 +903,11 @@ window and the stream send window."
                                     ;; own stream; do not pool it.
                                     (%h2-abandon-connection conn))
                                   (progn
-                                    (unless (car (h2-stream-delivered stream))
+                                    (when (not (%h2-stream-stopped-p stream))
                                       (setf (car (h2-stream-delivered stream)) t)
+                                      (when (h2-stream-timer stream)
+                                        (ignore-errors
+                                          (cl-pnet:timer-stop (h2-stream-timer stream))))
                                       (let ((oe (h2-stream-on-error stream)))
                                         (when oe (funcall oe reason))))
                                     (remhash stream-id (h2-conn-streams conn))
@@ -893,22 +959,37 @@ window and the stream send window."
                             (%h2-note-connection-window conn (length payload)))
                           (when stream
                             (let ((body (%frame-data-payload payload flags)))
-                              (when (plusp (length body))
-                                (let ((on-data-cb (h2-stream-on-data stream)))
-                                  (when on-data-cb
-                                    (funcall on-data-cb body)))
-                                ;; A tunnel's DATA is a WebSocket frame
-                                ;; stream, not a response body: accumulating
-                                ;; it would grow for the life of the session.
-                                (unless (h2-stream-tunnel stream)
-                                  (%h2-append-response-body stream body)))
+                              (when (and (plusp (length body))
+                                         (not (%h2-stream-stopped-p stream)))
+                                (let ((limit (and (not (h2-stream-tunnel stream))
+                                                  (h2-stream-collect-body stream)
+                                                  (h2-stream-body-limit stream)))
+                                      (total (+ (h2-stream-body-bytes stream)
+                                                (length body))))
+                                  (if (and limit (> total limit))
+                                      (%h2-fail-stream
+                                       conn stream
+                                       (%h2-body-limit-error limit))
+                                      (progn
+                                        (setf (h2-stream-body-bytes stream) total)
+                                        (let ((on-data-cb (h2-stream-on-data stream)))
+                                          (when on-data-cb
+                                            (funcall on-data-cb body)))
+                                        ;; A tunnel's DATA is a WebSocket frame
+                                        ;; stream, not a response body, and an
+                                        ;; uncollected body is the caller's.
+                                        (unless (or (h2-stream-tunnel stream)
+                                                    (not (h2-stream-collect-body stream))
+                                                    (%h2-stream-stopped-p stream))
+                                          (%h2-append-response-body stream body))))))
                               ;; Padding counts against the receive window too.
                               (%h2-note-window conn stream-id (length payload)))
-                            (when (logtest flags balkort.h2:+flag-end-stream+)
+                            (when (and (logtest flags balkort.h2:+flag-end-stream+)
+                                       (not (%h2-stream-stopped-p stream)))
                               (cond
                                 ((h2-stream-tunnel stream)
                                  (%h2-tunnel-peer-closed stream conn))
-                                ((not (car (h2-stream-delivered stream)))
+                                (t
                                  (setf (car (h2-stream-delivered stream)) t)
                                  (when (h2-stream-timer stream)
                                    (ignore-errors
@@ -1053,10 +1134,13 @@ latency path."
 
 (defun http2-request-on-client (client method host port path
                                 &key headers body on-response on-error on-data
+                                     on-headers on-upload-progress (collect-body t)
+                                     (body-limit cl-http1-codec:+default-body-limit+)
                                      timeout cookie-jar verify
                                      ca-certificates server-name
                                      (follow-redirects nil) (max-redirects 0)
                                      (retries 0) raw-response-body
+                                     (handle balkort.http1:*request-handle*)
                                      proxy-url conn-host conn-port)
   "Send METHOD PATH to HOST:PORT over the already-open TLS CLIENT whose ALPN
 negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
@@ -1083,8 +1167,13 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                   :raw-response-body raw-response-body
                   :delivered (list nil)
                   :on-response on-response
+                  :on-headers on-headers
+                  :on-upload-progress on-upload-progress
                   :on-data on-data
                   :on-error on-error
+                  :collect-body collect-body
+                  :body-limit body-limit
+                  :handle handle
                   :method method
                   :path path
                   :host host
@@ -1107,7 +1196,7 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
             (cl-pnet:timer-start
              timeout 0
              (lambda ()
-               (unless (car (h2-stream-delivered stream))
+               (unless (%h2-stream-stopped-p stream)
                  (%h2-abandon-connection conn)
                  (when on-error
                    (funcall on-error
@@ -1136,10 +1225,13 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                                    (retries 0) ca-certificates server-name
                                    connect-address connect-addresses resolver
                                    (handle balkort.http1:*request-handle*)
+                                   on-headers on-upload-progress (collect-body t)
+                                   (body-limit cl-http1-codec:+default-body-limit+)
                                    raw-response-body request-state)
   "Send METHOD URL over HTTP/2, on a pooled connection when one is idle.
 HANDLE (the request handle being started, by default) is what a cancel
-stops: the stream is reset, the callbacks do not run.
+stops: the stream is reset, the callbacks do not run. ON-UPLOAD-PROGRESS,
+when given, gets (SENT TOTAL) as request body DATA frames are queued.
 
 One timeout bounds the whole request: name resolution, connect, TLS
 handshake, redirects, retries and the response."
@@ -1181,6 +1273,10 @@ handshake, redirects, retries and the response."
                               :connect-address connect-address
                               :connect-addresses connect-addresses
                               :resolver resolver :handle handle
+                              :on-headers on-headers
+                              :on-upload-progress on-upload-progress
+                              :collect-body collect-body
+                              :body-limit body-limit
                               :raw-response-body raw-response-body
                               :request-state state)))
       (handler-case
@@ -1237,6 +1333,10 @@ handshake, redirects, retries and the response."
                           :on-response
                           (lambda (&rest arguments)
                             (apply #'%h2-state-respond state arguments))
+                          :on-headers on-headers
+                          :on-upload-progress on-upload-progress
+                          :collect-body collect-body
+                          :body-limit body-limit
                           :on-error
                           (lambda (reason)
                             (let ((response-started
@@ -1348,6 +1448,8 @@ handshake, redirects, retries and the response."
                             ((and (plusp retries)
                                   (%retryable-method-p method)
                                   (not (cancelled))
+                                  (not (car (h2-stream-status stream)))
+                                  (not (car (h2-stream-headers-delivered stream)))
                                   (<= (hash-table-count
                                        (h2-conn-streams conn))
                                       1))

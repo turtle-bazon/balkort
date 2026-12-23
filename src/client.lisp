@@ -94,6 +94,9 @@
       (probe-file "/etc/pki/tls/certs/ca-bundle.crt")))
 
 (defun %dispatch (version method url &key headers body on-response on-error
+                                   on-headers on-upload-progress
+                                   (collect-body t)
+                                   (body-limit cl-http1-codec:+default-body-limit+)
                                    timeout cookie-jar verify on-data proxy
                                    keep-alive follow-redirects max-redirects
                                    retries ca-certificates server-name resolver
@@ -103,6 +106,10 @@
      (balkort.http1:http1-request method url
                                   :headers headers :body body
                                   :on-response on-response :on-error on-error
+                                  :on-headers on-headers
+                                  :on-upload-progress on-upload-progress
+                                  :collect-body collect-body
+                                  :body-limit body-limit
                                   :timeout timeout :cookie-jar cookie-jar
                                   :verify verify :on-data on-data :proxy proxy
                                   :keep-alive keep-alive
@@ -117,6 +124,10 @@
      (balkort.http2:http2-request method url
                                   :headers headers :body body
                                   :on-response on-response :on-error on-error
+                                  :on-headers on-headers
+                                  :on-upload-progress on-upload-progress
+                                  :collect-body collect-body
+                                  :body-limit body-limit
                                   :timeout timeout :cookie-jar cookie-jar
                                   :verify verify :on-data on-data :proxy proxy
                                   :keep-alive keep-alive
@@ -131,6 +142,11 @@
      (balkort.http3:http3-request method url
                                   :headers headers :body body
                                   :on-response on-response :on-error on-error
+                                  :on-headers on-headers
+                                  :on-upload-progress on-upload-progress
+                                  :on-data on-data
+                                  :collect-body collect-body
+                                  :body-limit body-limit
                                   :timeout timeout :verify verify
                                   :ca-certificates ca-certificates
                                   :server-name server-name
@@ -147,9 +163,13 @@
   timeout
   on-response
   on-error
+  on-headers
+  on-data
+  on-upload-progress
+  (collect-body t)
+  body-limit
   cookie-jar
   verify
-  on-data
   proxy
   keep-alive
   follow-redirects
@@ -244,6 +264,20 @@
   (lambda (reason)
     (%auto-fail state reason)))
 
+(defun %auto-headers-callback (state max-redirects)
+  "The ON-HEADERS callback for one AUTO exchange: skip redirects AUTO will
+follow, hand the final response head over once."
+  (lambda (status headers)
+    (unless (%auto-stopped-p state)
+      (let ((location (and (%auto-state-follow-redirects state)
+                           (plusp max-redirects)
+                           (member status '(301 302 303 307 308))
+                           (cdr (assoc "location" headers
+                                       :test #'string-equal)))))
+        (unless location
+          (let ((cb (%auto-state-on-headers state)))
+            (when cb (funcall cb status headers))))))))
+
 ;;; ---- ALT-SVC HTTP/3 attempt ----
 
 (defun %auto-try-alt (state method url scheme host port path alt
@@ -265,6 +299,11 @@
        :ca-certificates (%auto-state-ca-certificates state)
        :server-name (or (%auto-state-server-name state) host)
        :resolver (%auto-state-resolver state)
+       :on-headers (%auto-headers-callback state max-redirects)
+       :on-upload-progress (%auto-state-on-upload-progress state)
+       :on-data (%auto-state-on-data state)
+       :collect-body (%auto-state-collect-body state)
+       :body-limit (%auto-state-body-limit state)
        :raw-response-body (%auto-state-raw-response-body state)
        :on-response
        (lambda (status resp-headers resp-body &optional trailers)
@@ -376,6 +415,12 @@ given), offer h2 and http/1.1 through ALPN and start the request."
                                        :headers headers :body body
                                        :on-response response-cb
                                        :on-error error-cb
+                                       :on-headers
+                                       (%auto-headers-callback state max-redirects)
+                                       :on-upload-progress
+                                       (%auto-state-on-upload-progress state)
+                                       :collect-body (%auto-state-collect-body state)
+                                       :body-limit (%auto-state-body-limit state)
                                        :on-data (%auto-state-on-data state)
                                        :timeout nil
                                        :cookie-jar (%auto-state-cookie-jar state)
@@ -385,6 +430,7 @@ given), offer h2 and http/1.1 through ALPN and start the request."
                                        :server-name (%auto-state-server-name state)
                                        :follow-redirects nil :max-redirects 0
                                        :retries 0
+                                       :handle handle
                                        :raw-response-body
                                        (%auto-state-raw-response-body state)
                                        :proxy-url proxy-url
@@ -411,11 +457,18 @@ given), offer h2 and http/1.1 through ALPN and start the request."
                                          :headers headers :body body
                                          :on-response response-cb
                                          :on-error error-cb
+                                         :on-headers
+                                         (%auto-headers-callback state max-redirects)
+                                         :on-upload-progress
+                                         (%auto-state-on-upload-progress state)
+                                         :collect-body (%auto-state-collect-body state)
+                                         :body-limit (%auto-state-body-limit state)
                                          :on-data (%auto-state-on-data state)
                                          :timeout nil
                                          :cookie-jar (%auto-state-cookie-jar state)
                                          :verify (%auto-state-verify state)
                                          :keep-alive (%auto-state-keep-alive state)
+                                         :handle handle
                                          :raw-response-body
                                          (%auto-state-raw-response-body state)
                                          :on-settled
@@ -520,6 +573,10 @@ given), offer h2 and http/1.1 through ALPN and start the request."
                 state method url headers body max-redirects
                 origin host)
                :on-error (%auto-error-callback state)
+               :on-headers (%auto-headers-callback state max-redirects)
+               :on-upload-progress (%auto-state-on-upload-progress state)
+               :collect-body (%auto-state-collect-body state)
+               :body-limit (%auto-state-body-limit state)
                :timeout nil
                :cookie-jar (%auto-state-cookie-jar state)
                :verify (%auto-state-verify state)
@@ -555,6 +612,10 @@ given), offer h2 and http/1.1 through ALPN and start the request."
                        state method url headers body max-redirects
                        origin host)
                       :on-error (%auto-error-callback state)
+                      :on-headers (%auto-headers-callback state max-redirects)
+                      :on-upload-progress (%auto-state-on-upload-progress state)
+                      :collect-body (%auto-state-collect-body state)
+                      :body-limit (%auto-state-body-limit state)
                       :timeout nil
                       :cookie-jar (%auto-state-cookie-jar state)
                       :verify (%auto-state-verify state)
@@ -625,7 +686,10 @@ given), offer h2 and http/1.1 through ALPN and start the request."
                                    proxy-host proxy-port)))))))
       (error (e) (%auto-fail state e)))))
 
-(defun %auto-start (method url &key headers body on-response on-error timeout
+(defun %auto-start (method url &key headers body on-response on-error
+                                 on-headers on-upload-progress (collect-body t)
+                                 (body-limit cl-http1-codec:+default-body-limit+)
+                                 timeout
                                  cookie-jar verify on-data proxy keep-alive
                                  follow-redirects max-redirects retries
                                  ca-certificates server-name resolver
@@ -637,9 +701,13 @@ given), offer h2 and http/1.1 through ALPN and start the request."
                  :timeout timeout
                  :on-response on-response
                  :on-error on-error
+                 :on-headers on-headers
+                 :on-data on-data
+                 :on-upload-progress on-upload-progress
+                 :collect-body collect-body
+                 :body-limit body-limit
                  :cookie-jar cookie-jar
                  :verify verify
-                 :on-data on-data
                  :proxy proxy
                  :keep-alive keep-alive
                  :follow-redirects follow-redirects
@@ -661,9 +729,10 @@ given), offer h2 and http/1.1 through ALPN and start the request."
 
 (defun cancel-request (handle)
   "Cancel the request HANDLE (what HTTP-REQUEST returned): none of its
-callbacks runs after this, and its connection is closed - fully on the
-HTTP/1.1 path; over HTTP/2 and HTTP/3 the callbacks stop but the exchange
-runs on. Idempotent; call it on the loop's thread."
+callbacks runs after this. Over HTTP/1.1 its connection is closed; over
+HTTP/2 its stream is reset with RST_STREAM (the connection stays for other
+streams); over HTTP/3 the request is cancelled and its connection closed.
+Idempotent; call it on the loop's thread."
   (when (and handle (not (request-handle-cancelled handle)))
     (setf (request-handle-cancelled handle) t)
     (let ((abort (balkort.http1::request-handle-abort handle)))
@@ -672,7 +741,10 @@ runs on. Idempotent; call it on the loop's thread."
   nil)
 
 (defun http-request (method url &key headers body on-response on-error
-                                   timeout cookie-jar (verify t) on-data proxy
+                                   on-headers on-upload-progress on-data
+                                   (collect-body t)
+                                   (body-limit cl-http1-codec:+default-body-limit+)
+                                   timeout cookie-jar (verify t) proxy
                                    (keep-alive t) (follow-redirects t)
                                    (max-redirects 5) (retries 0)
                                    (version :auto) ca-certificates server-name resolver
@@ -691,6 +763,23 @@ this client; only the connection-level keywords (:TIMEOUT, :VERIFY) apply.
 bundle, or :CA-CERTIFICATES, and its name; :VERIFY NIL accepts any
 certificate and is for tests and known self-signed peers only.
 
+:ON-HEADERS, when given, is called once with (STATUS HEADERS) when the final
+response status and headers are known, before any ON-DATA. Interim 1xx
+responses and redirects that are followed do not call it; bodyless responses
+do. Cancelling from inside it stops every later callback, and no retry
+happens once it was called.
+
+:ON-UPLOAD-PROGRESS, when given, is called with (SENT TOTAL) as the
+request body is handed to the connection; TOTAL is the body's octet count
+and the last call has SENT equal to TOTAL. It is not called without a body.
+
+:COLLECT-BODY (default T) may be NIL when the caller consumes the body through
+:ON-DATA; then the body is not accumulated, ON-RESPONSE receives NIL, and
+:BODY-LIMIT does not apply.
+
+:BODY-LIMIT caps the collected response body (default 256 MiB); a larger body
+fails the request with an error whose message says \"body exceeds\".
+
 :RAW-RESPONSE-BODY (default NIL) delivers the response body to ON-RESPONSE
 as an octet vector instead of a latin-1 string, so a proxy can forward the
 upstream bytes without decoding and re-encoding them."
@@ -704,6 +793,15 @@ upstream bytes without decoding and re-encoding them."
                         (lambda (&rest args)
                           (unless (request-handle-cancelled handle)
                             (apply on-error args)))))
+         (on-headers (and on-headers
+                          (lambda (&rest args)
+                            (unless (request-handle-cancelled handle)
+                              (apply on-headers args)))))
+         (on-upload-progress
+          (and on-upload-progress
+               (lambda (&rest args)
+                 (unless (request-handle-cancelled handle)
+                   (apply on-upload-progress args)))))
          (on-data (and on-data
                        (lambda (&rest args)
                          (unless (request-handle-cancelled handle)
@@ -712,6 +810,10 @@ upstream bytes without decoding and re-encoding them."
         (%http-request-start method url version
                              :headers headers :body body
                              :on-response on-response :on-error on-error
+                             :on-headers on-headers
+                             :on-upload-progress on-upload-progress
+                             :collect-body collect-body
+                             :body-limit body-limit
                              :timeout timeout :cookie-jar cookie-jar :verify verify
                              :on-data on-data :proxy proxy :keep-alive keep-alive
                              :follow-redirects follow-redirects
@@ -725,6 +827,9 @@ upstream bytes without decoding and re-encoding them."
     handle))
 
 (defun %http-request-start (method url version &key headers body on-response on-error
+                                                  on-headers on-upload-progress
+                                                  (collect-body t)
+                                                  (body-limit cl-http1-codec:+default-body-limit+)
                                                   timeout cookie-jar verify on-data proxy
                                                   keep-alive follow-redirects
                                                   max-redirects retries
@@ -735,6 +840,10 @@ upstream bytes without decoding and re-encoding them."
       (%auto-start method url
                    :headers headers :body body
                    :on-response on-response :on-error on-error
+                   :on-headers on-headers
+                   :on-upload-progress on-upload-progress
+                   :collect-body collect-body
+                   :body-limit body-limit
                    :timeout timeout :cookie-jar cookie-jar :verify verify
                    :on-data on-data :proxy proxy :keep-alive keep-alive
                    :follow-redirects follow-redirects
@@ -746,6 +855,10 @@ upstream bytes without decoding and re-encoding them."
       (%dispatch version method url
                  :headers headers :body body
                  :on-response on-response :on-error on-error
+                 :on-headers on-headers
+                 :on-upload-progress on-upload-progress
+                 :collect-body collect-body
+                 :body-limit body-limit
                  :timeout timeout :cookie-jar cookie-jar :verify verify
                  :on-data on-data :proxy proxy :keep-alive keep-alive
                  :follow-redirects follow-redirects
@@ -760,49 +873,82 @@ upstream bytes without decoding and re-encoding them."
 starts the exchange and returns; the callback delivers the response."
   (apply #'http-request method url args))
 
-(defun http-get (url &key headers on-response on-error timeout cookie-jar (verify t)
+(defun http-get (url &key headers on-response on-error on-headers on-upload-progress
+                         (collect-body t)
+                         (body-limit cl-http1-codec:+default-body-limit+)
+                         timeout cookie-jar (verify t)
                          on-data proxy (keep-alive t) (follow-redirects t)
                          (max-redirects 5) (version :auto) ca-certificates server-name resolver)
   (http-request "GET" url :headers headers :on-response on-response
-                :on-error on-error :timeout timeout :cookie-jar cookie-jar
+                :on-error on-error :on-headers on-headers
+                :on-upload-progress on-upload-progress
+                :collect-body collect-body :body-limit body-limit
+                :timeout timeout :cookie-jar cookie-jar
                 :verify verify :on-data on-data :proxy proxy
                 :keep-alive keep-alive :follow-redirects follow-redirects
                 :max-redirects max-redirects :version version :ca-certificates ca-certificates :server-name server-name :resolver resolver))
 
-(defun http-post (url &key headers body on-response on-error timeout cookie-jar
+(defun http-post (url &key headers body on-response on-error on-headers on-upload-progress
+                          (collect-body t)
+                          (body-limit cl-http1-codec:+default-body-limit+)
+                          timeout cookie-jar
                           (verify t) on-data proxy (keep-alive t) (follow-redirects t)
                           (max-redirects 5) (version :auto) ca-certificates server-name resolver)
   (http-request "POST" url :headers headers :body body
                 :on-response on-response :on-error on-error
+                :on-headers on-headers
+                :on-upload-progress on-upload-progress
+                :collect-body collect-body
+                :body-limit body-limit
                 :timeout timeout :cookie-jar cookie-jar :verify verify
                 :on-data on-data :proxy proxy :keep-alive keep-alive
                 :follow-redirects follow-redirects
                 :max-redirects max-redirects :version version :ca-certificates ca-certificates :server-name server-name :resolver resolver))
 
-(defun http-head (url &key headers on-response on-error timeout cookie-jar (verify t)
+(defun http-head (url &key headers on-response on-error on-headers on-upload-progress
+                          (collect-body t)
+                          (body-limit cl-http1-codec:+default-body-limit+)
+                          timeout cookie-jar (verify t)
                           on-data proxy (keep-alive t) (follow-redirects t)
                           (max-redirects 5) (version :auto) ca-certificates server-name resolver)
   (http-request "HEAD" url :headers headers :on-response on-response
-                :on-error on-error :timeout timeout :cookie-jar cookie-jar
+                :on-error on-error :on-headers on-headers
+                :on-upload-progress on-upload-progress
+                :collect-body collect-body :body-limit body-limit
+                :timeout timeout :cookie-jar cookie-jar
                 :verify verify :on-data on-data :proxy proxy
                 :keep-alive keep-alive :follow-redirects follow-redirects
                 :max-redirects max-redirects :version version :ca-certificates ca-certificates :server-name server-name :resolver resolver))
 
-(defun http-put (url &key headers body on-response on-error timeout cookie-jar
+(defun http-put (url &key headers body on-response on-error on-headers on-upload-progress
+                         (collect-body t)
+                         (body-limit cl-http1-codec:+default-body-limit+)
+                         timeout cookie-jar
                          (verify t) on-data proxy (keep-alive t) (follow-redirects t)
                          (max-redirects 5) (version :auto) ca-certificates server-name resolver)
   (http-request "PUT" url :headers headers :body body
                 :on-response on-response :on-error on-error
+                :on-headers on-headers
+                :on-upload-progress on-upload-progress
+                :collect-body collect-body
+                :body-limit body-limit
                 :timeout timeout :cookie-jar cookie-jar :verify verify
                 :on-data on-data :proxy proxy :keep-alive keep-alive
                 :follow-redirects follow-redirects
                 :max-redirects max-redirects :version version :ca-certificates ca-certificates :server-name server-name :resolver resolver))
 
-(defun http-delete (url &key headers body on-response on-error timeout cookie-jar
+(defun http-delete (url &key headers body on-response on-error on-headers on-upload-progress
+                            (collect-body t)
+                            (body-limit cl-http1-codec:+default-body-limit+)
+                            timeout cookie-jar
                             (verify t) on-data proxy (keep-alive t) (follow-redirects t)
                             (max-redirects 5) (version :auto) ca-certificates server-name resolver)
   (http-request "DELETE" url :headers headers :body body
                 :on-response on-response :on-error on-error
+                :on-headers on-headers
+                :on-upload-progress on-upload-progress
+                :collect-body collect-body
+                :body-limit body-limit
                 :timeout timeout :cookie-jar cookie-jar :verify verify
                 :on-data on-data :proxy proxy :keep-alive keep-alive
                 :follow-redirects follow-redirects
