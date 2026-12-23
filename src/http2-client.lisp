@@ -973,7 +973,11 @@ window and the stream send window. ON-UPLOAD-PROGRESS, when set, gets
                                       (progn
                                         (setf (h2-stream-body-bytes stream) total)
                                         (let ((on-data-cb (h2-stream-on-data stream)))
-                                          (when on-data-cb
+                                          (when (and on-data-cb
+                                                     (not (%h2-redirect-followed-p
+                                                           stream
+                                                           (car (h2-stream-status stream))
+                                                           (h2-stream-response-headers stream))))
                                             (funcall on-data-cb body)))
                                         ;; A tunnel's DATA is a WebSocket frame
                                         ;; stream, not a response body, and an

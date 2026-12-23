@@ -3910,6 +3910,130 @@ followed redirects and interim answers, fires for bodyless answers, and
             (is (search "body exceeds" (princ-to-string error))
                 "~A over-limit error ~S" version error)))))))
 
+(defun redirect-body-callback-outcome (url version collect-body
+                                       &key (follow-redirects t) (max-redirects 5))
+  "Request URL (which redirects with a body) and return (values EVENTS DATA
+BODY ERROR). EVENTS records :HEADERS/:DATA in callback order."
+  (let ((events nil) (data "") (body :unset) (error :unset))
+    (balkort:http-request
+     "GET" url :version version :verify nil :timeout 4
+     :follow-redirects follow-redirects :max-redirects max-redirects
+     :collect-body collect-body
+     :on-headers (lambda (status headers)
+                   (declare (ignore headers))
+                   (push (list :headers status) events))
+     :on-data (lambda (chunk)
+                (push :data events)
+                (setf data (concatenate 'string data
+                                        (map 'string #'code-char chunk))))
+     :on-response (lambda (status headers response-body &optional trailers)
+                    (declare (ignore headers trailers))
+                    (setf body (list status response-body)))
+     :on-error (lambda (e) (setf error e)))
+    (is (wait-until (lambda () (or (not (eq body :unset))
+                                   (not (eq error :unset))))
+                    5)
+        "redirect request timed out")
+    (values (reverse events) data body
+            (if (eq error :unset) nil error))))
+
+(test redirect-body-not-delivered-to-on-data
+  "A followed redirect's own body is never passed to ON-DATA (nor is its
+head to ON-HEADERS); only the final response body is delivered, over
+HTTP/1.1, HTTP/2, :AUTO, plain HTTP and TLS."
+  ;; Raw plain HTTP.
+  (with-raw-loop
+    (let* ((port
+             (raw-h1-server
+              (lambda (conn buf)
+                (let ((redirect (string= (request-path buf) "/start")))
+                  (cl-pnet:send-data
+                   conn
+                   (bytes
+                    (if redirect
+                        (http1-response
+                         "302 Found"
+                         '(("Location" . "/final")
+                           ("Content-Length" . "13")
+                           ("Connection" . "close"))
+                         "REDIRECT-BODY")
+                        (http1-response
+                         "200 OK"
+                         '(("Content-Length" . "10")
+                           ("Connection" . "close"))
+                         "final-body"))))
+                  (cl-pnet:close-connection conn)
+                  nil))))
+           (url (format nil "http://127.0.0.1:~A/start" port)))
+      (dolist (version '(:1.1 :auto))
+        (multiple-value-bind (events data body error)
+            (redirect-body-callback-outcome url version nil)
+          (is (null error) "~A plain redirect error ~A" version error)
+          (is (equal data "final-body")
+              "~A plain ON-DATA got ~S" version data)
+          (is (equal body '(200 nil))
+              "~A plain ON-RESPONSE got ~S" version body)
+          (is (every (lambda (e)
+                       (or (equal e '(:headers 200)) (eq e :data)))
+                     events)
+              "~A plain redirect exposed callbacks ~S" version events)
+          (is (equal (first events) '(:headers 200))
+              "~A plain callback order ~S" version events))
+        ;; An unfollowed or exhausted redirect still delivers its body.
+        (dolist (options '((:follow-redirects nil) (:max-redirects 0)))
+          (multiple-value-bind (events data body error)
+              (apply #'redirect-body-callback-outcome url version t options)
+            (is (null error) "~A ~S error ~A" version options error)
+            (is (equal data "REDIRECT-BODY")
+                "~A ~S ON-DATA got ~S" version options data)
+            (is (equal body '(302 "REDIRECT-BODY"))
+                "~A ~S ON-RESPONSE got ~S" version options body)
+            (is (equal (first events) '(:headers 302))
+                "~A ~S callback order ~S" version options events))))))
+  ;; TLS app over HTTP/1.1, HTTP/2 and :AUTO, both collected and streamed.
+  (let ((server (start-tls-app
+                 (lambda (env)
+                   (let ((path (or (getf env :path-info) "/")))
+                     (if (string= path "/start")
+                         '(302 (:location "/final") ("REDIRECT-BODY"))
+                         '(200 (:content-type "text/plain")
+                           ("final-body")))))
+                 :alpn '("h2" "http/1.1"))))
+    (let ((url (format nil "https://127.0.0.1:~A/start"
+                       (tls-app-port server))))
+      (with-raw-loop
+        (dolist (version '(:1.1 :2 :auto))
+          (dolist (collect-body '(nil t))
+            (multiple-value-bind (events data body error)
+                (redirect-body-callback-outcome url version collect-body)
+              (is (null error)
+                  "~A/~S redirect error ~A" version collect-body error)
+              (is (equal data "final-body")
+                  "~A/~S ON-DATA got ~S" version collect-body data)
+              (is (equal body
+                         (list 200 (if collect-body "final-body" nil)))
+                  "~A/~S ON-RESPONSE got ~S" version collect-body body)
+              (is (every (lambda (e)
+                           (or (equal e '(:headers 200)) (eq e :data)))
+                         events)
+                  "~A/~S redirect exposed callbacks ~S"
+                  version collect-body events)
+              (is (equal (first events) '(:headers 200))
+                  "~A/~S callback order ~S"
+                  version collect-body events))))
+        ;; An unfollowed or exhausted redirect still delivers its body.
+        (dolist (version '(:1.1 :2 :auto))
+          (dolist (options '((:follow-redirects nil) (:max-redirects 0)))
+            (multiple-value-bind (events data body error)
+                (apply #'redirect-body-callback-outcome url version t options)
+              (is (null error) "~A ~S error ~A" version options error)
+              (is (equal data "REDIRECT-BODY")
+                  "~A ~S ON-DATA got ~S" version options data)
+              (is (equal body '(302 "REDIRECT-BODY"))
+                  "~A ~S ON-RESPONSE got ~S" version options body)
+              (is (equal (first events) '(:headers 302))
+                  "~A ~S callback order ~S" version options events))))))))
+
 (test on-headers-cancel-stops-every-callback
   "Cancelling from inside ON-HEADERS runs no body, response or error callback
 over HTTP/1.1, HTTP/2 and :AUTO."

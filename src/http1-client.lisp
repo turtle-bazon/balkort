@@ -635,13 +635,21 @@ handed to the connection."
              (do-req (m u hdrs bd depth attempt)
                (unless (%request-cancelled-p h)
                  (let ((*request-handle* h)
-                       (*pool-owner* owner))
+                       (*pool-owner* owner)
+                       ;; Set when this response is a redirect being followed;
+                       ;; its body is not the caller's response body.
+                       (redirect-response-p nil))
                    (handler-case
                        (%http1-request-raw
                         m u
                         :headers hdrs :body bd :timeout timeout
                         :cookie-jar cookie-jar :verify verify
-                        :on-data on-data :proxy proxy
+                        :on-data (when on-data
+                                   (lambda (octets)
+                                     (unless (or redirect-response-p
+                                                 (%request-cancelled-p h))
+                                       (funcall on-data octets))))
+                        :proxy proxy
                         :keep-alive keep-alive
                         :ca-certificates ca-certificates
                         :server-name server-name :resolver resolver
@@ -651,13 +659,15 @@ handed to the connection."
                         :on-upload-progress on-upload-progress
                         :on-headers
                         (lambda (status resp-headers)
+                          (setf redirect-response-p
+                                (and follow-redirects
+                                     (plusp depth)
+                                     (member status '(301 302 303 307 308))
+                                     (cdr (assoc "location" resp-headers
+                                                 :test #'string-equal))))
                           (unless (or finished
                                       (%request-cancelled-p h)
-                                      (and follow-redirects
-                                           (plusp depth)
-                                           (member status '(301 302 303 307 308))
-                                           (cdr (assoc "location" resp-headers
-                                                       :test #'string-equal))))
+                                      redirect-response-p)
                             (setf headers-delivered t)
                             (when on-headers
                               (funcall on-headers status resp-headers))))

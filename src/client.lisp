@@ -231,15 +231,18 @@
       (when handle
         (setf (balkort.http1:request-handle-cancelled handle) t)))))
 
+(defun %auto-redirect-p (state max-redirects status headers)
+  "True when STATUS and HEADERS are a redirect that AUTO will follow."
+  (and (%auto-state-follow-redirects state)
+       (plusp max-redirects)
+       (member status '(301 302 303 307 308))
+       (cdr (assoc "location" headers :test #'string-equal))))
+
 (defun %auto-on-response (state method url headers body max-redirects
                           origin host status resp-headers resp-body)
   (unless (%auto-stopped-p state)
     (%note-alt-svc origin host resp-headers)
-    (let ((location (and (%auto-state-follow-redirects state)
-                         (plusp max-redirects)
-                         (member status '(301 302 303 307 308))
-                         (cdr (assoc "location" resp-headers
-                                     :test #'string-equal)))))
+    (let ((location (%auto-redirect-p state max-redirects status resp-headers)))
       (if location
           (handler-case
               (multiple-value-bind (next-method next-url next-headers next-body)
@@ -264,19 +267,25 @@
   (lambda (reason)
     (%auto-fail state reason)))
 
-(defun %auto-headers-callback (state max-redirects)
-  "The ON-HEADERS callback for one AUTO exchange: skip redirects AUTO will
-follow, hand the final response head over once."
-  (lambda (status headers)
-    (unless (%auto-stopped-p state)
-      (let ((location (and (%auto-state-follow-redirects state)
-                           (plusp max-redirects)
-                           (member status '(301 302 303 307 308))
-                           (cdr (assoc "location" headers
-                                       :test #'string-equal)))))
-        (unless location
-          (let ((cb (%auto-state-on-headers state)))
-            (when cb (funcall cb status headers))))))))
+(defun %auto-exchange-callbacks (state max-redirects)
+  "Return (values ON-HEADERS ON-DATA) for one AUTO exchange. Both callbacks
+are held back for a redirect AUTO will follow, so the caller sees only the
+final response's head and body."
+  (let ((redirect-p nil)
+        (on-headers (%auto-state-on-headers state))
+        (on-data (%auto-state-on-data state)))
+    (values
+     (lambda (status headers)
+       (unless (%auto-stopped-p state)
+         (setf redirect-p
+               (%auto-redirect-p state max-redirects status headers))
+         (unless redirect-p
+           (when on-headers
+             (funcall on-headers status headers)))))
+     (when on-data
+       (lambda (data)
+         (unless (or redirect-p (%auto-stopped-p state))
+           (funcall on-data data)))))))
 
 ;;; ---- ALT-SVC HTTP/3 attempt ----
 
@@ -291,38 +300,40 @@ follow, hand the final response head over once."
                  (%auto-alpn-path state method url scheme host port path
                                   headers body max-redirects proxy-url
                                   proxy-host proxy-port))))
-      (balkort.http3:http3-request
-       method (%alt-url path alt)
-       :handle (%auto-state-handle state)
-       :headers headers :body body :timeout nil
-       :verify (%auto-state-verify state)
-       :ca-certificates (%auto-state-ca-certificates state)
-       :server-name (or (%auto-state-server-name state) host)
-       :resolver (%auto-state-resolver state)
-       :on-headers (%auto-headers-callback state max-redirects)
-       :on-upload-progress (%auto-state-on-upload-progress state)
-       :on-data (%auto-state-on-data state)
-       :collect-body (%auto-state-collect-body state)
-       :body-limit (%auto-state-body-limit state)
-       :raw-response-body (%auto-state-raw-response-body state)
-       :on-response
-       (lambda (status resp-headers resp-body &optional trailers)
-         (declare (ignore trailers))
-         (unless (or done (%auto-stopped-p state))
-           (setf done t)
-           (%auto-on-response state method url headers body max-redirects
-                              origin host status resp-headers resp-body)))
-       :on-error
-       (lambda (reason)
-         (unless (or done (%auto-stopped-p state))
-           (setf done t)
-           ;; The advertisement did not pay off; forget it. Only a connection
-           ;; that never opened is safe to retry, because nothing reached the
-           ;; server.
-           (cl-cht:cht-remhash origin *alt-svc*)
-           (if (eq reason :connect-failed)
-               (fallback)
-               (%auto-fail state reason))))))))
+      (multiple-value-bind (on-headers on-data)
+          (%auto-exchange-callbacks state max-redirects)
+        (balkort.http3:http3-request
+         method (%alt-url path alt)
+         :handle (%auto-state-handle state)
+         :headers headers :body body :timeout nil
+         :verify (%auto-state-verify state)
+         :ca-certificates (%auto-state-ca-certificates state)
+         :server-name (or (%auto-state-server-name state) host)
+         :resolver (%auto-state-resolver state)
+         :on-headers on-headers
+         :on-upload-progress (%auto-state-on-upload-progress state)
+         :on-data on-data
+         :collect-body (%auto-state-collect-body state)
+         :body-limit (%auto-state-body-limit state)
+         :raw-response-body (%auto-state-raw-response-body state)
+         :on-response
+         (lambda (status resp-headers resp-body &optional trailers)
+           (declare (ignore trailers))
+           (unless (or done (%auto-stopped-p state))
+             (setf done t)
+             (%auto-on-response state method url headers body max-redirects
+                                origin host status resp-headers resp-body)))
+         :on-error
+         (lambda (reason)
+           (unless (or done (%auto-stopped-p state))
+             (setf done t)
+             ;; The advertisement did not pay off; forget it. Only a connection
+             ;; that never opened is safe to retry, because nothing reached the
+             ;; server.
+             (cl-cht:cht-remhash origin *alt-svc*)
+             (if (eq reason :connect-failed)
+                 (fallback)
+                 (%auto-fail state reason)))))))))
 
 ;;; ---- fresh ALPN connection ----
 
@@ -401,93 +412,93 @@ given), offer h2 and http/1.1 through ALPN and start the request."
                              (origin (%origin-key host port)))
                         (setf (cl-cht:cht-gethash origin *negotiated-version*)
                               version)
-                        (let ((response-cb
-                                (%auto-response-callback
-                                 state method url headers body max-redirects
-                                 origin host))
-                              (error-cb (%auto-error-callback state)))
-                          (if (eq version :2)
-                              (let ((balkort.http1:*request-handle* handle)
-                                    (balkort.http1::*pool-owner* owner))
-                                (setf handler
-                                      (balkort.http2:http2-request-on-client
-                                       client method host port path
-                                       :headers headers :body body
-                                       :on-response response-cb
-                                       :on-error error-cb
-                                       :on-headers
-                                       (%auto-headers-callback state max-redirects)
-                                       :on-upload-progress
-                                       (%auto-state-on-upload-progress state)
-                                       :collect-body (%auto-state-collect-body state)
-                                       :body-limit (%auto-state-body-limit state)
-                                       :on-data (%auto-state-on-data state)
-                                       :timeout nil
-                                       :cookie-jar (%auto-state-cookie-jar state)
-                                       :verify (%auto-state-verify state)
-                                       :ca-certificates
-                                       (%auto-state-ca-certificates state)
-                                       :server-name (%auto-state-server-name state)
-                                       :follow-redirects nil :max-redirects 0
-                                       :retries 0
-                                       :handle handle
-                                       :raw-response-body
-                                       (%auto-state-raw-response-body state)
-                                       :proxy-url proxy-url
-                                       :conn-host pool-conn-host
-                                       :conn-port pool-conn-port)))
-                              (let* ((pool-key
-                                       (balkort.http1::%https-pool-key
-                                        (%auto-state-server-name state) host port
-                                        (%auto-state-verify state)
-                                        (%auto-state-ca-certificates state)
-                                        proxy-url))
-                                     (new-entry
-                                       (balkort.http1::%make-h1-tls-entry
-                                        :key pool-key :owner owner))
-                                     (settled-early nil)
-                                     (h1-handler nil))
-                                (setf entry new-entry
-                                      (balkort.http1::h1-tls-entry-client entry)
-                                      client)
-                                (let ((balkort.http1::*pool-owner* owner))
-                                  (setf h1-handler
-                                        (balkort.http1:http1-request-on-client
+                        (multiple-value-bind (on-headers on-data)
+                            (%auto-exchange-callbacks state max-redirects)
+                          (let ((response-cb
+                                  (%auto-response-callback
+                                   state method url headers body max-redirects
+                                   origin host))
+                                (error-cb (%auto-error-callback state)))
+                            (if (eq version :2)
+                                (let ((balkort.http1:*request-handle* handle)
+                                      (balkort.http1::*pool-owner* owner))
+                                  (setf handler
+                                        (balkort.http2:http2-request-on-client
                                          client method host port path
                                          :headers headers :body body
                                          :on-response response-cb
                                          :on-error error-cb
-                                         :on-headers
-                                         (%auto-headers-callback state max-redirects)
+                                         :on-headers on-headers
                                          :on-upload-progress
                                          (%auto-state-on-upload-progress state)
                                          :collect-body (%auto-state-collect-body state)
                                          :body-limit (%auto-state-body-limit state)
-                                         :on-data (%auto-state-on-data state)
+                                         :on-data on-data
                                          :timeout nil
                                          :cookie-jar (%auto-state-cookie-jar state)
                                          :verify (%auto-state-verify state)
-                                         :keep-alive (%auto-state-keep-alive state)
+                                         :ca-certificates
+                                         (%auto-state-ca-certificates state)
+                                         :server-name (%auto-state-server-name state)
+                                         :follow-redirects nil :max-redirects 0
+                                         :retries 0
                                          :handle handle
                                          :raw-response-body
                                          (%auto-state-raw-response-body state)
-                                         :on-settled
-                                         (lambda (reusable)
-                                           (setf settled-early t
-                                                 (balkort.http1::h1-tls-entry-handler
-                                                  entry)
-                                                 nil)
-                                           (if (and reusable
-                                                    (%auto-state-keep-alive state)
-                                                    (not (balkort.http1::h1-tls-entry-closed
-                                                          entry))
-                                                    (not (%auto-stopped-p state)))
-                                               (balkort.http1::%tls-pool-put entry)
-                                               (balkort.http1::%h1-tls-retire
-                                                entry :close t))))))
-                                (unless settled-early
-                                  (setf (balkort.http1::h1-tls-entry-handler entry)
-                                        h1-handler))))))
+                                         :proxy-url proxy-url
+                                         :conn-host pool-conn-host
+                                         :conn-port pool-conn-port)))
+                                (let* ((pool-key
+                                         (balkort.http1::%https-pool-key
+                                          (%auto-state-server-name state) host port
+                                          (%auto-state-verify state)
+                                          (%auto-state-ca-certificates state)
+                                          proxy-url))
+                                       (new-entry
+                                         (balkort.http1::%make-h1-tls-entry
+                                          :key pool-key :owner owner))
+                                       (settled-early nil)
+                                       (h1-handler nil))
+                                  (setf entry new-entry
+                                        (balkort.http1::h1-tls-entry-client entry)
+                                        client)
+                                  (let ((balkort.http1::*pool-owner* owner))
+                                    (setf h1-handler
+                                          (balkort.http1:http1-request-on-client
+                                           client method host port path
+                                           :headers headers :body body
+                                           :on-response response-cb
+                                           :on-error error-cb
+                                           :on-headers on-headers
+                                           :on-upload-progress
+                                           (%auto-state-on-upload-progress state)
+                                           :collect-body (%auto-state-collect-body state)
+                                           :body-limit (%auto-state-body-limit state)
+                                           :on-data on-data
+                                           :timeout nil
+                                           :cookie-jar (%auto-state-cookie-jar state)
+                                           :verify (%auto-state-verify state)
+                                           :keep-alive (%auto-state-keep-alive state)
+                                           :handle handle
+                                           :raw-response-body
+                                           (%auto-state-raw-response-body state)
+                                           :on-settled
+                                           (lambda (reusable)
+                                             (setf settled-early t
+                                                   (balkort.http1::h1-tls-entry-handler
+                                                    entry)
+                                                   nil)
+                                             (if (and reusable
+                                                      (%auto-state-keep-alive state)
+                                                      (not (balkort.http1::h1-tls-entry-closed
+                                                            entry))
+                                                      (not (%auto-stopped-p state)))
+                                                 (balkort.http1::%tls-pool-put entry)
+                                                 (balkort.http1::%h1-tls-retire
+                                                  entry :close t))))))
+                                  (unless settled-early
+                                    (setf (balkort.http1::h1-tls-entry-handler entry)
+                                          h1-handler)))))))
                     (error (e)
                       (setf failed t)
                       (close-attempt-transport)
@@ -566,30 +577,32 @@ given), offer h2 and http/1.1 through ALPN and start the request."
   (let ((balkort.http1:*request-handle* (%auto-state-handle state))
         (balkort.http1::*pool-owner* (%auto-state-owner state))
         (origin (%origin-key host port)))
-    (%dispatch :1.1 method url
-               :headers headers :body body
-               :on-response
-               (%auto-response-callback
-                state method url headers body max-redirects
-                origin host)
-               :on-error (%auto-error-callback state)
-               :on-headers (%auto-headers-callback state max-redirects)
-               :on-upload-progress (%auto-state-on-upload-progress state)
-               :collect-body (%auto-state-collect-body state)
-               :body-limit (%auto-state-body-limit state)
-               :timeout nil
-               :cookie-jar (%auto-state-cookie-jar state)
-               :verify (%auto-state-verify state)
-               :on-data (%auto-state-on-data state)
-               :proxy (%auto-state-proxy state)
-               :keep-alive (%auto-state-keep-alive state)
-               :follow-redirects nil
-               :max-redirects 0
-               :retries (%auto-state-retries state)
-               :ca-certificates (%auto-state-ca-certificates state)
-               :server-name (%auto-state-server-name state)
-               :resolver (%auto-state-resolver state)
-               :raw-response-body (%auto-state-raw-response-body state))))
+    (multiple-value-bind (on-headers on-data)
+        (%auto-exchange-callbacks state max-redirects)
+      (%dispatch :1.1 method url
+                 :headers headers :body body
+                 :on-response
+                 (%auto-response-callback
+                  state method url headers body max-redirects
+                  origin host)
+                 :on-error (%auto-error-callback state)
+                 :on-headers on-headers
+                 :on-upload-progress (%auto-state-on-upload-progress state)
+                 :collect-body (%auto-state-collect-body state)
+                 :body-limit (%auto-state-body-limit state)
+                 :timeout nil
+                 :cookie-jar (%auto-state-cookie-jar state)
+                 :verify (%auto-state-verify state)
+                 :on-data on-data
+                 :proxy (%auto-state-proxy state)
+                 :keep-alive (%auto-state-keep-alive state)
+                 :follow-redirects nil
+                 :max-redirects 0
+                 :retries (%auto-state-retries state)
+                 :ca-certificates (%auto-state-ca-certificates state)
+                 :server-name (%auto-state-server-name state)
+                 :resolver (%auto-state-resolver state)
+                 :raw-response-body (%auto-state-raw-response-body state)))))
 
 (defun %auto-alpn-path (state method url scheme host port path headers body
                         max-redirects proxy-url proxy-host proxy-port)
@@ -605,31 +618,33 @@ given), offer h2 and http/1.1 through ALPN and start the request."
         (cached
          (let ((balkort.http1:*request-handle* (%auto-state-handle state))
                (balkort.http1::*pool-owner* (%auto-state-owner state)))
-           (%dispatch :2 method url
-                      :headers headers :body body
-                      :on-response
-                      (%auto-response-callback
-                       state method url headers body max-redirects
-                       origin host)
-                      :on-error (%auto-error-callback state)
-                      :on-headers (%auto-headers-callback state max-redirects)
-                      :on-upload-progress (%auto-state-on-upload-progress state)
-                      :collect-body (%auto-state-collect-body state)
-                      :body-limit (%auto-state-body-limit state)
-                      :timeout nil
-                      :cookie-jar (%auto-state-cookie-jar state)
-                      :verify (%auto-state-verify state)
-                      :on-data (%auto-state-on-data state)
-                      :proxy (%auto-state-proxy state)
-                      :keep-alive (%auto-state-keep-alive state)
-                      :follow-redirects nil
-                      :max-redirects 0
-                      :retries (%auto-state-retries state)
-                      :ca-certificates (%auto-state-ca-certificates state)
-                      :server-name (%auto-state-server-name state)
-                      :resolver (%auto-state-resolver state)
-                      :raw-response-body
-                      (%auto-state-raw-response-body state))))
+           (multiple-value-bind (on-headers on-data)
+               (%auto-exchange-callbacks state max-redirects)
+             (%dispatch :2 method url
+                        :headers headers :body body
+                        :on-response
+                        (%auto-response-callback
+                         state method url headers body max-redirects
+                         origin host)
+                        :on-error (%auto-error-callback state)
+                        :on-headers on-headers
+                        :on-upload-progress (%auto-state-on-upload-progress state)
+                        :collect-body (%auto-state-collect-body state)
+                        :body-limit (%auto-state-body-limit state)
+                        :timeout nil
+                        :cookie-jar (%auto-state-cookie-jar state)
+                        :verify (%auto-state-verify state)
+                        :on-data on-data
+                        :proxy (%auto-state-proxy state)
+                        :keep-alive (%auto-state-keep-alive state)
+                        :follow-redirects nil
+                        :max-redirects 0
+                        :retries (%auto-state-retries state)
+                        :ca-certificates (%auto-state-ca-certificates state)
+                        :server-name (%auto-state-server-name state)
+                        :resolver (%auto-state-resolver state)
+                        :raw-response-body
+                        (%auto-state-raw-response-body state)))))
         ((not (burzay:numeric-address-p conn-host))
          (burzay:resolve-host-addresses
           conn-host
