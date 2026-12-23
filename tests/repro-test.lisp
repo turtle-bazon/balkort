@@ -97,6 +97,15 @@ request head arrives. Returns the port."
    :alpn alpn
    :app app))
 
+(defun start-tls-app (app &key (alpn '("h2" "http/1.1")))
+  (let ((server (start-app-server app :alpn alpn)))
+    (teardown-after
+     (lambda () (ignore-errors (pesekey.server:stop-tls-server server))))
+    server))
+
+(defun tls-app-port (server)
+  (cl-pnet-tls-server:tls-server-port server))
+
 (defmacro with-app-loop ((server app &key alpn) &body body)
   `(let ((,server (start-app-server ,app ,@(when alpn `(:alpn ',alpn)))))
      (let ((loop-thread (bt:make-thread (lambda () (cl-pnet:event-loop-run))
@@ -1513,21 +1522,186 @@ which nothing could cancel."
       (is (wait-until (lambda () (getf (car state) :resets)) 3) "the redirected stream was not reset")
       (is (equal '((3 8)) (getf (car state) :resets)) "reset: ~S" (getf (car state) :resets)))))
 
-(test auto-streaming-stays-off-http3
-  "A request with ON-DATA does not follow an Alt-Svc h3 advertisement: the
-HTTP/3 client hands over a body only once complete. It goes over ALPN."
+(test auto-streaming-uses-http3-via-alt-svc
+  "A request with ON-DATA follows an Alt-Svc h3 advertisement and streams the
+HTTP/3 response in DATA-frame chunks. A second :AUTO request to the same
+origin uses HTTP/3 again."
   (with-raw-loop
-    (let* ((state (list nil))
-           (port (raw-h2-server (streaming-h2-scenario state)))
-           (calls (list nil)))
-      ;; an advertisement for a port nothing listens on
-      (setf (cl-cht:cht-gethash (balkort::%origin-key "127.0.0.1" port) balkort::*alt-svc*)
-            (list "127.0.0.1" 1 (+ (get-universal-time) 600)))
-      (let ((box (start-streaming-request (format nil "https://127.0.0.1:~A/" port) calls
-                                          :version :auto)))
-        (is (wait-until (lambda () (saw-data-p calls)) 5) "no data: ~S" (car calls))
-        (is (equal "hello" (second (saw-data-p calls))))
-        (cl-pnet:call-on-loop (lambda () (balkort:cancel-request (car box))))))))
+    (let* ((h3-hits 0)
+           (body (make-string 140000 :initial-element #\h))
+           (sock nil) (h3-port nil))
+      (multiple-value-setq (sock h3-port)
+        (pesekey:start-quic-server
+         :address "127.0.0.1" :port 0
+         :cert-path (cert "server-cert.pem")
+         :key-path (cert "server-key.pem")
+         :app (lambda (env)
+                (declare (ignore env))
+                (incf h3-hits)
+                (list 200 (list :content-type "text/plain") (list body)))))
+      (teardown-after (lambda () (ignore-errors (pesekey:stop-quic-server sock))))
+      (let* ((tcp (start-tls-app
+                   (lambda (env)
+                     (declare (ignore env))
+                     (list 200
+                           (list :content-type "text/plain"
+                                 :alt-svc (format nil "h3=\":~A\"" h3-port))
+                           (list "tcp")))
+                   :alpn '("http/1.1")))
+             (url (format nil "https://127.0.0.1:~A/" (tls-app-port tcp))))
+        ;; The first response advertises HTTP/3 and is served over TCP.
+        (let ((first-body nil) (error nil))
+          (balkort:http-request
+           "GET" url :version :auto :verify nil :timeout 5
+           :follow-redirects nil
+           :on-response (lambda (s h b &optional tr)
+                          (declare (ignore s h tr))
+                          (setf first-body b))
+           :on-error (lambda (e) (setf error e)))
+          (is (wait-until (lambda () (or first-body error)) 6))
+          (is (null error) "advertise error ~A" error)
+          (is (equal "tcp" first-body)))
+        ;; Two streaming requests use the advertisement.
+        (dotimes (n 2)
+          (let ((events nil) (chunks nil) (error nil) (total 0)
+                (seen-body nil))
+            (balkort:http-request
+             "GET" url :version :auto :verify nil :timeout 8
+             :follow-redirects nil
+             :on-headers (lambda (status headers)
+                           (declare (ignore headers))
+                           (push (list :headers status) events))
+             :on-data (lambda (chunk)
+                        (push (length chunk) chunks)
+                        (incf total (length chunk)))
+             :on-response (lambda (s h b &optional tr)
+                            (declare (ignore s h tr))
+                            (setf seen-body b)
+                            (push :response events))
+             :on-error (lambda (e)
+                         (setf error e)
+                         (push :error events)))
+            (is (wait-until (lambda () (or seen-body error)) 10)
+                "streaming request ~D timed out" n)
+            (is (null error) "streaming request ~D error ~A" n error)
+            (is (equal events '(:response (:headers 200)))
+                "streaming request ~D events ~S" n events)
+            (is (= (length body) total)
+                "streaming request ~D on-data total ~D" n total)
+            (is (= (length body) (length seen-body)))
+            (is (plusp (length chunks))
+                "streaming request ~D got no on-data" n)
+            (is (every (lambda (len) (<= len 65536)) chunks)
+                "streaming request ~D chunks ~S" n chunks)
+            (is (> (length chunks) 1)
+                "streaming request ~D was not chunked: ~S" n chunks)))
+        (is (= 2 h3-hits) "HTTP/3 server saw ~D requests" h3-hits)))))
+
+(test auto-alt-svc-pre-delivery-failure-falls-back-and-clears
+  "A failed QUIC handshake before the request is sent forgets the Alt-Svc
+advertisement, retries the request over ALPN, and the next request stays on
+the origin because the advertisement is gone."
+  (with-raw-loop
+    (let* ((tcp-hits 0)
+           (tcp (start-tls-app
+                 (lambda (env)
+                   (declare (ignore env))
+                   (incf tcp-hits)
+                   (list 200 (list :content-type "text/plain")
+                         (list (format nil "tcp-~D" tcp-hits))))
+                 :alpn '("http/1.1")))
+           (tcp-port (tls-app-port tcp))
+           (sock nil) (quic-port nil))
+      (multiple-value-setq (sock quic-port)
+        (cl-pnet-quic:quic-server-start
+         :address "127.0.0.1" :port 0
+         :cert-path (cert "server-cert.pem")
+         :key-path (cert "server-key.pem")
+         :protocols '("not-h3")))
+      (teardown-after (lambda () (ignore-errors (cl-pnet-quic:quic-server-stop sock))))
+      (let* ((url (format nil "https://127.0.0.1:~A/" tcp-port))
+             (origin (balkort::%origin-key "127.0.0.1" tcp-port)))
+        (setf (cl-cht:cht-gethash origin balkort::*alt-svc*)
+              (list "127.0.0.1" quic-port (+ (get-universal-time) 600)))
+        (let ((chunks nil) (body nil) (error nil))
+          (balkort:http-request
+           "GET" url :version :auto :verify nil :timeout 6
+           :follow-redirects nil
+           :on-data (lambda (chunk)
+                      (push (map 'string #'code-char chunk) chunks))
+           :on-response (lambda (s h b &optional tr)
+                          (declare (ignore s h tr))
+                          (setf body b))
+           :on-error (lambda (e) (setf error e)))
+          (is (wait-until (lambda () (or body error)) 8))
+          (is (null error) "fallback error ~A" error)
+          (is (equal "tcp-1" body) "fallback body ~S" body)
+          (is (equal (list "tcp-1") (reverse chunks))
+              "fallback on-data ~S" chunks)
+          (is (= 1 tcp-hits))
+          (is (null (cl-cht:cht-gethash origin balkort::*alt-svc*))
+              "failed pre-delivery advertisement was not cleared"))
+        (let ((body nil) (error nil))
+          (balkort:http-request
+           "GET" url :version :auto :verify nil :timeout 4
+           :follow-redirects nil
+           :on-response (lambda (s h b &optional tr)
+                          (declare (ignore s h tr))
+                          (setf body b))
+           :on-error (lambda (e) (setf error e)))
+          (is (wait-until (lambda () (or body error)) 6))
+          (is (null error) "second request error ~A" error)
+          (is (equal "tcp-2" body) "second request body ~S" body)
+          (is (= 2 tcp-hits))
+          (is (null (cl-cht:cht-gethash origin balkort::*alt-svc*))))))))
+
+(test auto-alt-svc-post-delivery-failure-does-not-retry
+  "Once the request is handed to HTTP/3, a connection failure fails the
+request instead of retrying over ALPN (which could duplicate it), and the
+advertisement is kept."
+  (with-raw-loop
+    (let* ((tcp-hits 0)
+           (tcp (start-tls-app
+                 (lambda (env)
+                   (declare (ignore env))
+                   (incf tcp-hits)
+                   (list 200 (list :content-type "text/plain") (list "tcp")))
+                 :alpn '("http/1.1")))
+           (tcp-port (tls-app-port tcp))
+           (sock nil) (quic-port nil))
+      (multiple-value-setq (sock quic-port)
+        (pesekey:start-quic-server
+         :address "127.0.0.1" :port 0
+         :cert-path (cert "server-cert.pem")
+         :key-path (cert "server-key.pem")
+         :app (lambda (env)
+                (let ((h3 (getf env :h3-conn)))
+                  (when h3
+                    (cl-pnet-quic:quic-close-connection
+                     (cl-pnet-http3:h3-connection-quic-conn h3) 42)))
+                :async)))
+      (teardown-after (lambda () (ignore-errors (pesekey:stop-quic-server sock))))
+      (let* ((url (format nil "https://127.0.0.1:~A/" tcp-port))
+             (origin (balkort::%origin-key "127.0.0.1" tcp-port)))
+        (setf (cl-cht:cht-gethash origin balkort::*alt-svc*)
+              (list "127.0.0.1" quic-port (+ (get-universal-time) 600)))
+        (let ((body nil) (error nil))
+          (balkort:http-request
+           "GET" url :version :auto :verify nil :timeout 5
+           :follow-redirects nil
+           :on-response (lambda (s h b &optional tr)
+                          (declare (ignore s h tr))
+                          (setf body b))
+           :on-error (lambda (e) (setf error e)))
+          (is (wait-until (lambda () (or body error)) 8))
+          (is (null body) "post-delivery failure delivered a response")
+          (is (not (null error)) "post-delivery failure did not report an error")
+          (is (search "42" (princ-to-string error))
+              "post-delivery error ~S" error)
+          (is (zerop tcp-hits)
+              "the failed HTTP/3 request was retried over TCP")
+          (is (not (null (cl-cht:cht-gethash origin balkort::*alt-svc*)))
+              "a delivered request's advertisement was cleared"))))))
 
 ;;; ---- request fields over HTTP/2 ----
 
@@ -2589,15 +2763,6 @@ and the :AUTO facade."
         (is (search "timeout" (string-downcase (princ-to-string (second result)))))))))
 
 ;;; ---- audit integration helpers ----
-
-(defun start-tls-app (app &key (alpn '("h2" "http/1.1")))
-  (let ((server (start-app-server app :alpn alpn)))
-    (teardown-after
-     (lambda () (ignore-errors (pesekey.server:stop-tls-server server))))
-    server))
-
-(defun tls-app-port (server)
-  (cl-pnet-tls-server:tls-server-port server))
 
 (defun env-method-name (env)
   (string-upcase (string (getf env :request-method))))
@@ -4192,6 +4357,136 @@ bodies clearly, and stops after a cancel inside ON-HEADERS."
                (is (equal '(:headers) late)
                    "h3 callbacks after cancel: ~S" (reverse late))))
         (ignore-errors (cl-pnet-quic:quic-server-stop sock))
+        (ignore-errors (cl-pnet:event-loop-stop))
+        (ignore-errors (bt:join-thread loop-thread))))))
+
+(test h3-redirect-following-and-callbacks
+  "HTTP/3 follows 301/302/303/307/308 redirects within the one timeout and
+handle, suppresses a followed redirect's own head and body, and applies the
+shared redirect method/body/header policy across hops."
+  (let ((captured nil) (sock nil) (port nil))
+    (multiple-value-setq (sock port)
+      (pesekey:start-quic-server
+       :address "127.0.0.1" :port 0
+       :cert-path (cert "server-cert.pem")
+       :key-path (cert "server-key.pem")
+       :app (lambda (env)
+              (let ((path (or (getf env :path-info) "/")))
+                (cond
+                  ((string= path "/start")
+                   '(302 (:location "/final") ("REDIRECT-BODY")))
+                  ((string= path "/final")
+                   '(200 (:content-type "text/plain") ("final-body")))
+                  ((string= path "/hop")
+                   '(302 (:location "/hop2") ("hop-body")))
+                  ((string= path "/hop2")
+                   '(307 (:location "/echo") ("hop2-body")))
+                  ((string= path "/see")
+                   '(303 (:location "/echo") ("see-body")))
+                  ((string= path "/temp")
+                   '(307 (:location "/echo") ("temp-body")))
+                  ((string= path "/echo")
+                   (push (list :method (string-upcase
+                                        (string (getf env :request-method)))
+                               :path (or (getf env :path-info) "")
+                               :body (or (pesekey:env-body-string env) "")
+                               :x-keep (pesekey:env-header env "x-keep")
+                               :authorization
+                               (pesekey:env-header env "authorization"))
+                         captured)
+                   '(200 (:content-type "text/plain") ("echoed")))
+                  (t '(404 () ("not found"))))))))
+    (let ((loop-thread (bt:make-thread (lambda () (cl-pnet:event-loop-run))
+                                       :name "balkort-h3-redirect-loop")))
+      (sleep 0.3)
+      (unwind-protect
+           (let ((base (format nil "https://127.0.0.1:~A" port)))
+             (dolist (collect-body '(nil t))
+               (multiple-value-bind (events data body error)
+                   (redirect-body-callback-outcome
+                    (concatenate 'string base "/start") :3 collect-body)
+                 (is (null error) "h3/~S redirect error ~A" collect-body error)
+                 (is (equal data "final-body")
+                     "h3/~S ON-DATA got ~S" collect-body data)
+                 (is (equal body
+                            (list 200 (if collect-body "final-body" nil)))
+                     "h3/~S ON-RESPONSE got ~S" collect-body body)
+                 (is (every (lambda (e)
+                              (or (equal e '(:headers 200)) (eq e :data)))
+                            events)
+                     "h3/~S redirect exposed callbacks ~S"
+                     collect-body events)
+                 (is (equal (first events) '(:headers 200))
+                     "h3/~S callback order ~S" collect-body events)))
+             ;; An unfollowed or exhausted redirect still delivers its body.
+             (dolist (options '((:follow-redirects nil) (:max-redirects 0)))
+               (multiple-value-bind (events data body error)
+                   (apply #'redirect-body-callback-outcome
+                          (concatenate 'string base "/start")
+                          :3 t options)
+                 (is (null error) "h3 ~S error ~A" options error)
+                 (is (equal data "REDIRECT-BODY")
+                     "h3 ~S ON-DATA got ~S" options data)
+                 (is (equal body '(302 "REDIRECT-BODY"))
+                     "h3 ~S ON-RESPONSE got ~S" options body)
+                 (is (equal (first events) '(:headers 302))
+                     "h3 ~S callback order ~S" options events)))
+             ;; A chain dropping the body on the first hop must not recover the
+             ;; original body on the second; 307 preserves a later one.
+             (setf captured nil)
+             (multiple-value-bind (events data body error)
+                 (redirect-body-callback-outcome
+                  (concatenate 'string base "/hop") :3 t)
+               (declare (ignore events data))
+               (is (null error) "h3 hop error ~A" error)
+               (is (equal body '(200 "echoed")) "h3 hop response ~S" body))
+             (let ((seen (first captured)))
+               (is (equal "GET" (getf seen :method)) "h3 hop method ~S" seen)
+               (is (equal "" (getf seen :body)) "h3 hop body ~S" seen))
+             ;; 303 POST becomes a bodyless GET and keeps same-origin fields.
+             (setf captured nil)
+             (let ((response nil) (error nil))
+               (balkort:http-request
+                "POST" (concatenate 'string base "/see")
+                :version :3 :verify nil :timeout 5 :follow-redirects t
+                :headers '(("Content-Type" . "text/plain")
+                           ("X-Keep" . "yes")
+                           ("Authorization" . "Bearer token"))
+                :body "payload"
+                :on-response (lambda (s h b &optional tr)
+                               (declare (ignore h tr))
+                               (setf response (list s b)))
+                :on-error (lambda (e) (setf error e)))
+               (is (wait-until (lambda () (or response error)) 6))
+               (is (null error) "h3 303 error ~A" error)
+               (is (equal response '(200 "echoed")) "h3 303 response ~S" response))
+             (let ((seen (first captured)))
+               (is (equal "GET" (getf seen :method)) "h3 303 method ~S" seen)
+               (is (equal "" (getf seen :body)) "h3 303 body ~S" seen)
+               (is (equal "yes" (getf seen :x-keep)) "h3 303 header ~S" seen)
+               (is (equal "Bearer token" (getf seen :authorization))
+                   "h3 303 authorization ~S" seen))
+             ;; 307 POST preserves method and body.
+             (setf captured nil)
+             (let ((response nil) (error nil))
+               (balkort:http-request
+                "POST" (concatenate 'string base "/temp")
+                :version :3 :verify nil :timeout 5 :follow-redirects t
+                :headers '(("Content-Type" . "text/plain")
+                           ("X-Keep" . "yes"))
+                :body "payload"
+                :on-response (lambda (s h b &optional tr)
+                               (declare (ignore h tr))
+                               (setf response (list s b)))
+                :on-error (lambda (e) (setf error e)))
+               (is (wait-until (lambda () (or response error)) 6))
+               (is (null error) "h3 307 error ~A" error)
+               (is (equal response '(200 "echoed")) "h3 307 response ~S" response))
+             (let ((seen (first captured)))
+               (is (equal "POST" (getf seen :method)) "h3 307 method ~S" seen)
+               (is (equal "payload" (getf seen :body)) "h3 307 body ~S" seen)
+               (is (equal "yes" (getf seen :x-keep)) "h3 307 header ~S" seen)))
+        (ignore-errors (pesekey:stop-quic-server sock))
         (ignore-errors (cl-pnet:event-loop-stop))
         (ignore-errors (bt:join-thread loop-thread))))))
 

@@ -148,6 +148,8 @@
                                   :collect-body collect-body
                                   :body-limit body-limit
                                   :timeout timeout :verify verify
+                                  :follow-redirects follow-redirects
+                                  :max-redirects max-redirects
                                   :ca-certificates ca-certificates
                                   :server-name server-name
                                   :resolver resolver
@@ -293,6 +295,7 @@ final response's head and body."
                       headers body max-redirects proxy-url
                       proxy-host proxy-port)
   (let ((done nil)
+        (delivered nil)
         (origin (%origin-key host port)))
     (labels ((fallback ()
                (unless (%auto-stopped-p state)
@@ -310,12 +313,16 @@ final response's head and body."
          :ca-certificates (%auto-state-ca-certificates state)
          :server-name (or (%auto-state-server-name state) host)
          :resolver (%auto-state-resolver state)
+         :follow-redirects nil :max-redirects 0
          :on-headers on-headers
          :on-upload-progress (%auto-state-on-upload-progress state)
          :on-data on-data
          :collect-body (%auto-state-collect-body state)
          :body-limit (%auto-state-body-limit state)
          :raw-response-body (%auto-state-raw-response-body state)
+         :on-request-sent (lambda (sid)
+                            (declare (ignore sid))
+                            (setf delivered t))
          :on-response
          (lambda (status resp-headers resp-body &optional trailers)
            (declare (ignore trailers))
@@ -327,13 +334,15 @@ final response's head and body."
          (lambda (reason)
            (unless (or done (%auto-stopped-p state))
              (setf done t)
-             ;; The advertisement did not pay off; forget it. Only a connection
-             ;; that never opened is safe to retry, because nothing reached the
-             ;; server.
-             (cl-cht:cht-remhash origin *alt-svc*)
-             (if (eq reason :connect-failed)
-                 (fallback)
-                 (%auto-fail state reason)))))))))
+             ;; A failure before the request was handed to QUIC reached no
+             ;; server: forget the advertisement and retry over ALPN. Once the
+             ;; request was delivered a retry could duplicate it, so the error
+             ;; is the answer and the advertisement is left in place.
+             (if delivered
+                 (%auto-fail state reason)
+                 (progn
+                   (cl-cht:cht-remhash origin *alt-svc*)
+                   (fallback))))))))) )
 
 ;;; ---- fresh ALPN connection ----
 
@@ -691,7 +700,7 @@ given), offer h2 and http/1.1 through ALPN and start the request."
                  ((%auto-stopped-p state) nil)
                  ;; HTTP/3 does not go through the HTTP CONNECT proxy path;
                  ;; never bypass a configured proxy for an Alt-Svc origin.
-                 ((and alt (null (%auto-state-on-data state)) (null proxy-url))
+                 ((and alt (null proxy-url))
                   (%auto-try-alt state method url scheme host port path alt
                                  headers body max-redirects proxy-url
                                  proxy-host proxy-port))
@@ -771,8 +780,10 @@ VERSION is :AUTO (default), :1.1, :2 or :3. :AUTO offers \"h2\" and
 Alt-Svc HTTP/3 advertisement on later requests; over HTTP it uses HTTP/1.1.
 :1.1, :2 and :3 pin the protocol.
 
-HTTP/3 does not take a cookie jar, proxy, redirect or keep-alive policy in
-this client; only the connection-level keywords (:TIMEOUT, :VERIFY) apply.
+HTTP/3 follows redirects when :FOLLOW-REDIRECTS is true, within
+:MAX-REDIRECTS and the same one-timeout/one-handle policy; it does not take a
+cookie jar, proxy or keep-alive policy in this client, so only the
+connection-level keywords (:TIMEOUT, :VERIFY) apply to it besides redirects.
 
 :VERIFY (default T) checks the server's certificate against the system CA
 bundle, or :CA-CERTIFICATES, and its name; :VERIFY NIL accepts any
