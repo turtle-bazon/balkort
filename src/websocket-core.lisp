@@ -10,26 +10,6 @@
 (defun %utf8-to-string (octets)
   (cl-websocket-codec:utf8-octets-to-string octets))
 
-(defun %parse-url (url)
-  "Return (values scheme host port path), PATH including any query string."
-  (let* ((scheme "http")
-         (rest url))
-    (when (search "://" url)
-      (setf scheme (string-downcase (subseq url 0 (search "://" url)))
-            rest (subseq url (+ (search "://" url) 3))))
-    (let* ((slash (position #\/ rest))
-           (hostport (if slash (subseq rest 0 slash) rest))
-           (path (if slash (subseq rest slash) "/"))
-           (colon (position #\: hostport))
-           (host (if colon (subseq hostport 0 colon) hostport))
-           (port (if colon (parse-integer (subseq hostport (1+ colon)))
-                     (cond
-                       ((string= scheme "https") 443)
-                       ((string= scheme "wss") 443)
-                       ((string= scheme "ws") 80)
-                       (t 80)))))
-      (values scheme host port (if (string= path "") "/" path)))))
-
 (defun %random-key ()
   "A fresh Sec-WebSocket-Key: 16 random octets, base64 (RFC 6455 section 4.1)."
   (cl-websocket-codec:random-key))
@@ -120,8 +100,23 @@ Signals error on protocol violation."
 (setf (fdefinition 'ws-stream-id) (lambda (x) (when (consp (ws-conn-transport x)) (cdr (ws-conn-transport x)))))
 (setf (fdefinition 'ws-h3) (lambda (x) (if (consp (ws-conn-transport x)) (car (ws-conn-transport x)) (ws-conn-transport x))))
 
-(defun %ws-buffer-append (buf data)
-  (loop for b across data do (vector-push-extend b buf)))
+(defun %ws-buffer-append (ws data)
+  "Append DATA to WS's receive buffer in one copy, growing it geometrically."
+  (let* ((buffer (ws-conn-buffer ws))
+         (old (fill-pointer buffer))
+         (count (length data))
+         (new (+ old count))
+         (capacity (array-total-size buffer)))
+    (when (> new capacity)
+      (let ((grown (make-array (max new (* 2 (max capacity 256)))
+                               :element-type '(unsigned-byte 8)
+                               :adjustable t :fill-pointer old)))
+        (replace grown buffer :end2 old)
+        (setf buffer grown
+              (ws-conn-buffer ws) grown)))
+    (setf (fill-pointer buffer) new)
+    (replace buffer data :start1 old :end1 new :start2 0 :end2 count)
+    buffer))
 
 (defun %ws-deliver-message (ws opcode payload)
   (let ((textp (= opcode #x1)))
@@ -190,7 +185,7 @@ NIL means the transport reached EOF: report 1006 once, not a parse error."
          (ignore-errors (funcall (ws-conn-on-close ws) ws 1006 "abnormal closure")))))
     ((ws-conn-closed ws) nil)
     (t
-     (%ws-buffer-append (ws-conn-buffer ws) data)
+     (%ws-buffer-append ws data)
      (handler-case
          (loop
            (multiple-value-bind (fin opcode payload consumed)

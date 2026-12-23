@@ -20,6 +20,9 @@
   :components ((:module "src"
                 :serial t
                 :components ((:file "packages")
+                             (:file "url")
+                             ;; HTTP proxy CONNECT helpers
+                             (:file "proxy")
                              ;; HTTP/1.1 client
                              (:file "http1-client")
                              ;; HTTP/2 compatibility primitives (cl-http2-codec-backed)

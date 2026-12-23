@@ -37,6 +37,22 @@ sees the same arguments whichever transport carried the handshake."
                        headers))))
     (values status (nreverse headers))))
 
+(defun %ws-header-append (buffer data)
+  "Append DATA to adjustable octet BUFFER, growing geometrically."
+  (let* ((old (fill-pointer buffer))
+         (count (length data))
+         (new (+ old count))
+         (capacity (array-total-size buffer)))
+    (when (> new capacity)
+      (let ((grown (make-array (max new (* 2 (max capacity 256)))
+                               :element-type '(unsigned-byte 8)
+                               :adjustable t :fill-pointer old)))
+        (replace grown buffer :end2 old)
+        (setf buffer grown)))
+    (setf (fill-pointer buffer) new)
+    (replace buffer data :start1 old :end1 new)
+    buffer))
+
 (defun %ws-connect-h1 (scheme host port path url orig-scheme is-tls
                         &key on-open on-message on-close on-error
                           on-handshake on-ping subprotocol
@@ -94,10 +110,8 @@ sees the same arguments whichever transport carried the handshake."
                (when (and data-after (plusp (length data-after))
                           (not (ws-conn-closed ws)))
                  (ws-feed-data ws data-after))))
-      (let* ((host-header (if (and port (not (or (and (not is-tls) (= port 80))
-                                                   (and is-tls (= port 443)))))
-                              (format nil "~A:~A" host port)
-                              host))
+      (let* ((host-header (balkort.url:host-header-value
+                           host port (if is-tls "https" "http")))
              (extra-headers (with-output-to-string (s)
                               (when subprotocol
                                 (format s "Sec-WebSocket-Protocol: ~A~A"
@@ -126,7 +140,7 @@ sees the same arguments whichever transport carried the handshake."
                  (if upgraded
                      (ws-feed-data ws data)
                      (progn
-                       (loop for b across data do (vector-push-extend b header-buf))
+                       (setf header-buf (%ws-header-append header-buf data))
                        (let* ((raw (coerce header-buf '(vector (unsigned-byte 8))))
                               (idx (search +crlfcrlf+ raw)))
                          (when idx

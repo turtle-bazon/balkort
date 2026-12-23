@@ -47,12 +47,12 @@
     (when close (cl-pnet:close-connection conn))
     nil))
 
-(defun raw-h1-server (answer)
+(defun raw-h1-server (answer &key (address "127.0.0.1"))
   "ANSWER is called with (CONN REQUEST-BYTES) once per connection, after the
 request head arrives. Returns the port."
   (let* ((listener
            (cl-pnet:make-tcp-listener
-            "127.0.0.1" 0
+            address 0
             :on-accept
             (lambda (conn)
               (let ((buf (make-array 0 :element-type '(unsigned-byte 8)
@@ -86,7 +86,7 @@ request head arrives. Returns the port."
          (pos (search needle text :test #'char-equal)))
     (when pos
       (let* ((start (+ pos (length needle)))
-             (end (or (search +crlf+ text :start start) (length text))))
+             (end (or (search +crlf+ text :start2 start) (length text))))
         (string-trim '(#\Space #\Tab) (subseq text start end))))))
 
 (defun start-app-server (app &key (alpn '("http/1.1")))
@@ -111,6 +111,182 @@ request head arrives. Returns the port."
          (ignore-errors (pesekey.server:stop-tls-server ,server))
          (ignore-errors (cl-pnet:event-loop-stop))
          (ignore-errors (bt:join-thread loop-thread))))))
+
+(defmacro with-env-vars ((&rest bindings) &body body)
+  "Run BODY with environment variables BINDINGS set. A NIL value means the
+variable should look unset (we set it to the empty string, which the proxy
+helpers treat as unset); previous values are restored afterwards."
+  `(let ((saved (list ,@(mapcar (lambda (b)
+                                 `(cons ,(car b) (uiop:getenv ,(car b))))
+                               bindings))))
+     (unwind-protect
+          (progn
+            ,@(mapcar (lambda (b)
+                        `(setf (uiop:getenv ,(car b)) (or ,(second b) "")))
+                      bindings)
+            ,@body)
+       (dolist (entry saved)
+         (setf (uiop:getenv (car entry)) (or (cdr entry) ""))))))
+
+(defun start-plain-server (app)
+  (let ((listener (pesekey.server:start-server
+                   :address "127.0.0.1" :port 0 :app app)))
+    (teardown-after (lambda () (ignore-errors (pesekey.server:stop-server listener))))
+    (cl-pnet:listener-bound-port listener)))
+
+(defun raw-tls-h1-server (answer &key (address "127.0.0.1") (alpn '("http/1.1")))
+  "A TLS HTTP/1.1 server that feeds ANSWER (CONN HEAD-BYTES) for each request
+head on a connection. ANSWER may return :CLOSE to drop the connection after
+the turn. HEAD-BYTES is a fresh vector ending at the blank line."
+  (let* ((buffers (make-hash-table :test 'eq))
+         (server
+           (cl-pnet-tls-server:make-tls-server
+            :address address :port 0
+            :cert-path (cert "server-cert.pem")
+            :key-path (cert "server-key.pem")
+            :alpn alpn
+            :on-data
+            (lambda (srv conn alpn plain)
+              (declare (ignore alpn))
+              (let ((buf (or (gethash conn buffers)
+                             (setf (gethash conn buffers)
+                                   (make-array 0 :element-type '(unsigned-byte 8)
+                                                 :adjustable t :fill-pointer 0)))))
+                (loop for b across plain do (vector-push-extend b buf))
+                (let ((close nil))
+                  (loop
+                    (let ((pos (search #(13 10 13 10) buf)))
+                      (unless pos (return))
+                      (let ((head (subseq buf 0 (+ pos 4)))
+                            (rest (subseq buf (+ pos 4))))
+                        (setf (fill-pointer buf) 0)
+                        (loop for b across rest do (vector-push-extend b buf))
+                        (when (eq :close (funcall answer conn head srv))
+                          (setf close t)
+                          (return)))))
+                  (when close :close))))
+            :on-close
+            (lambda (srv conn reason)
+              (declare (ignore srv reason))
+              (remhash conn buffers)))))
+    (teardown-after
+     (lambda () (ignore-errors (cl-pnet-tls-server:close-tls-server server))))
+    server))
+
+(defun tls-h1-server-port (server)
+  (cl-pnet-tls-server:tls-server-port server))
+
+(defun raw-connect-proxy (target-port &key refuse)
+  "A raw HTTP CONNECT proxy forwarding to TARGET-PORT. Returns (values port
+requests-box). REQUESTS-BOX's car is a list of CONNECT request heads seen.
+With REFUSE, answer 407 and close instead of tunnelling."
+  (let* ((requests nil)
+        (conns nil)
+        (listener
+          (cl-pnet:make-tcp-listener
+           "127.0.0.1" 0
+           :on-accept
+           (lambda (client)
+             (push client conns)
+             (let ((buf (make-array 0 :element-type '(unsigned-byte 8)
+                                      :adjustable t :fill-pointer 0))
+                   (upstream nil)
+                   (responded nil))
+               (cl-pnet:on-data
+                client
+                (lambda (data)
+                  (cond
+                    ((null data)
+                     (when upstream
+                       (ignore-errors (cl-pnet:close-connection upstream))))
+                    (responded
+                     (when upstream (cl-pnet:send-data upstream data)))
+                    (t
+                     (loop for b across data do (vector-push-extend b buf))
+                     (let ((pos (search #(13 10 13 10) buf)))
+                       (when pos
+                         (let* ((head (subseq buf 0 (+ pos 4)))
+                                (rest (subseq buf (+ pos 4))))
+                           (push (map 'string #'code-char head) requests)
+                           (if refuse
+                               (progn
+                                 (cl-pnet:send-data
+                                  client
+                                  (bytes (http1-response
+                                          "407 Proxy Authentication Required"
+                                          (list (cons "Content-Length" "0")
+                                                (cons "Connection" "close"))
+                                          "")))
+                                 (cl-pnet:close-connection client))
+                               (ignore-errors
+                                (cl-pnet:make-tcp-connection
+                                 "127.0.0.1" target-port
+                                 :on-connect
+                                 (lambda (uc)
+                                   (setf upstream uc responded t)
+                                   (cl-pnet:send-data
+                                    client
+                                    (bytes (format nil "HTTP/1.1 200 Connection Established~C~C~C~C"
+                                                   #\Return #\Linefeed #\Return #\Linefeed)))
+                                   (when (plusp (length rest))
+                                     (cl-pnet:send-data uc rest))
+                                   (cl-pnet:on-data
+                                    uc
+                                    (lambda (udata)
+                                      (if (null udata)
+                                          (ignore-errors
+                                            (cl-pnet:close-connection client))
+                                          (cl-pnet:send-data client udata)))))
+                                 :on-error
+                                 (lambda (e)
+                                   (declare (ignore e))
+                                   (ignore-errors
+                                     (cl-pnet:close-connection client))))))))))))))))))
+    (teardown-after
+     (lambda ()
+       (ignore-errors (cl-pnet:close-listener listener))
+       (dolist (c conns) (ignore-errors (cl-pnet:close-connection c)))))
+    (values (cl-pnet:listener-bound-port listener) (lambda () requests))))
+
+(defun stalling-tcp-listener ()
+  "Accepts TCP connections and never answers. Returns (values port accepted-fn
+closed-fn)."
+  (let ((accepted 0) (closed 0))
+    (let ((listener
+            (cl-pnet:make-tcp-listener
+             "127.0.0.1" 0
+             :on-accept
+             (lambda (conn)
+               (incf accepted)
+               (cl-pnet:on-data conn
+                                (lambda (data)
+                                  (when (null data) (incf closed))))))))
+      (teardown-after
+       (lambda () (ignore-errors (cl-pnet:close-listener listener))))
+      (values (cl-pnet:listener-bound-port listener)
+              (lambda () accepted)
+              (lambda () closed)))))
+
+(defun blackhole-udp-port ()
+  "A bound UDP port that receives but never replies (for QUIC handshakes)."
+  (loop repeat 100
+        for port = (+ 30000 (random 30000))
+        for sock = (cl-pnet:make-udp-socket "127.0.0.1" port)
+        when sock
+          do (progn
+               (cl-pnet:recv-data sock (lambda (data address)
+                                         (declare (ignore data address))))
+               (teardown-after
+                (lambda () (ignore-errors (cl-pnet:close-udp-socket sock))))
+               (return port))
+        finally (error "could not bind a blackhole UDP port")))
+
+(defun bytes-vector (string)
+  (map '(vector (unsigned-byte 8)) #'char-code string))
+
+(defun request-lines (buf)
+  "The raw request head as a string."
+  (map 'string #'code-char buf))
 
 ;;; ---- HTTP/1.1 ----
 
@@ -1032,7 +1208,7 @@ split into legal DATA frames and resumed by WINDOW_UPDATE."
                                      #\Return #\Linefeed #\Return #\Linefeed
                                      #\Return #\Linefeed #\Return #\Linefeed
                                      #\Return #\Linefeed #\Return #\Linefeed
-                                     #\Return #\Linefeed #\Return #\Linefeed))))
+                                     #\Return #\Linefeed))))
            (port (raw-h1-server (raw-h1-responder response)))
            (status nil) (body nil) (error nil))
       (balkort:http-get (format nil "http://127.0.0.1:~A/" port)
@@ -1459,3 +1635,2086 @@ stream 1 again, and a server answered with GOAWAY (PROTOCOL_ERROR)."
         (let ((second (get-once)))
           (is (eql 200 second) "~A" second))
         (is (equal '(3 1) streams) "streams: ~S" streams)))))
+
+;;; ---- audit findings 0-13: unit and integration regressions ----
+
+(test parse-url-shared-variants-and-validity
+  "The shared URL parser handles query-only URLs, userinfo, IPv6 literals,
+fragments and Host formatting, and rejects malformed URLs."
+  (multiple-value-bind (scheme host port path userinfo)
+      (balkort.url:parse-url "http://127.0.0.1:8991?q=1")
+    (is (string= scheme "http"))
+    (is (string= host "127.0.0.1"))
+    (is (= port 8991))
+    (is (string= path "/?q=1"))
+    (is (null userinfo)))
+  (multiple-value-bind (scheme host port path userinfo)
+      (balkort.url:parse-url "http://u:p@127.0.0.1:8991/u")
+    (declare (ignore scheme host port))
+    (is (string= path "/u"))
+    (is (string= userinfo "u:p")))
+  (multiple-value-bind (scheme host port path userinfo)
+      (balkort.url:parse-url "http://[::1]:8993/six")
+    (declare (ignore scheme userinfo))
+    (is (string= host "::1"))
+    (is (= port 8993))
+    (is (string= path "/six"))
+    (is (string= "[::1]:8993"
+                 (balkort.url:host-header-value host port "http"))))
+  (multiple-value-bind (scheme host port path)
+      (balkort.url:parse-url "http://example.com/p?q=1#frag")
+    (declare (ignore scheme host port))
+    (is (string= path "/p?q=1")))
+  (multiple-value-bind (scheme host port path)
+      (balkort.url:parse-url "http://example.com#frag")
+    (declare (ignore scheme host port))
+    (is (string= path "/")))
+  (is (string= "example.com"
+               (balkort.url:host-header-value "example.com" 80 "http")))
+  (is (string= "example.com:8080"
+               (balkort.url:host-header-value "example.com" 8080 "http")))
+  (is (string= "example.com"
+               (balkort.url:host-header-value "example.com" 443 "https")))
+  (is (string= "example.com:8443"
+               (balkort.url:host-header-value "example.com" 8443 "https")))
+  (signals error (balkort.url:parse-url "http:///"))
+  (signals error (balkort.url:parse-url "http://example.com:99999/"))
+  (signals error (balkort.url:parse-url "http://example.com:/"))
+  (signals error (balkort.url:parse-url
+                  (format nil "http://example.com/~C" #\Return)))
+  (signals error (balkort.url:parse-url
+                  (format nil "http://exam~Cple.com/" #\Linefeed)))
+  (signals error (balkort.url:parse-url
+                  (format nil "http://example.com/~C" #\Nul))))
+
+(test next-redirect-request-policy-and-origin
+  "Redirects rewrite only the method/body browsers rewrite, keep harmless
+headers, strip Host, strip origin credentials on a cross-origin hop and
+always strip fragments."
+  (flet ((headers (&rest names)
+           (mapcar (lambda (n) (cons n "v")) names)))
+    (multiple-value-bind (method url headers body)
+        (balkort.url:next-redirect-request
+         302 "POST" "http://a.test/start"
+         (headers "Authorization" "Cookie" "Content-Type" "Content-Length"
+                  "X-Keep" "Host")
+         "payload" "/next#frag")
+      (is (string= method "GET"))
+      (is (string= url "http://a.test/next"))
+      (is (null body))
+      (is (assoc "x-keep" headers :test #'string-equal))
+      (is (assoc "authorization" headers :test #'string-equal))
+      (is (not (assoc "host" headers :test #'string-equal)))
+      (is (not (assoc "content-type" headers :test #'string-equal)))
+      (is (not (assoc "content-length" headers :test #'string-equal))))
+    (multiple-value-bind (method url)
+        (balkort.url:next-redirect-request
+         301 "POST" "http://a.test/start" '() "x" "/next")
+      (declare (ignore url))
+      (is (string= method "GET")))
+    (multiple-value-bind (method)
+        (balkort.url:next-redirect-request
+         303 "PUT" "http://a.test/start" '() "x" "/next")
+      (is (string= method "GET")))
+    (multiple-value-bind (method)
+        (balkort.url:next-redirect-request
+         303 "HEAD" "http://a.test/start" '() nil "/next")
+      (is (string= method "HEAD")))
+    (multiple-value-bind (method url headers body)
+        (balkort.url:next-redirect-request
+         307 "POST" "http://a.test/start"
+         (headers "Content-Type" "Host" "X-Keep") "payload" "/next")
+      (is (string= method "POST"))
+      (is (string= url "http://a.test/next"))
+      (is (equal body "payload"))
+      (is (assoc "content-type" headers :test #'string-equal))
+      (is (not (assoc "host" headers :test #'string-equal))))
+    (multiple-value-bind (method url headers body)
+        (balkort.url:next-redirect-request
+         308 "PUT" "http://a.test/start" '() "payload" "/next")
+      (declare (ignore url headers))
+      (is (string= method "PUT"))
+      (is (equal body "payload")))
+    (multiple-value-bind (method url headers body)
+        (balkort.url:next-redirect-request
+         302 "POST" "http://u:p@a.test:80/start"
+         (headers "Authorization" "Cookie" "Proxy-Authorization" "X-Keep")
+         "payload" "http://b.test:81/next")
+      (is (string= method "GET"))
+      (is (string= url "http://b.test:81/next"))
+      (is (null body))
+      (is (not (assoc "authorization" headers :test #'string-equal)))
+      (is (not (assoc "cookie" headers :test #'string-equal)))
+      (is (not (assoc "proxy-authorization" headers :test #'string-equal)))
+      (is (assoc "x-keep" headers :test #'string-equal)))
+    (multiple-value-bind (method url headers body)
+        (balkort.url:next-redirect-request
+         302 "GET" "http://a.test/start"
+         (headers "Authorization" "Cookie" "Proxy-Authorization" "X-Keep")
+         nil "https://a.test/next")
+      (declare (ignore body))
+      (is (string= method "GET"))
+      (is (string= url "https://a.test/next"))
+      (is (not (assoc "authorization" headers :test #'string-equal)))
+      (is (not (assoc "cookie" headers :test #'string-equal)))
+      (is (not (assoc "proxy-authorization" headers :test #'string-equal)))
+      (is (assoc "x-keep" headers :test #'string-equal)))))
+
+(test no-proxy-patterns-and-proxy-selection
+  "NO_PROXY matches exact hosts, domains, wildcards and ports; proxy-for-url
+honours explicit proxies and the scheme-specific environment variables."
+  (is (balkort.url:no-proxy-p "example.com" 80 "example.com"))
+  (is (balkort.url:no-proxy-p "www.example.com" 80 ".example.com"))
+  (is (balkort.url:no-proxy-p "a.b.example.com" 443 "*.example.com"))
+  (is (balkort.url:no-proxy-p "example.com" 8080 "example.com:8080"))
+  (is (not (balkort.url:no-proxy-p "example.com" 8081 "example.com:8080")))
+  (is (balkort.url:no-proxy-p "example.com" 80 "other.test, example.com"))
+  (is (balkort.url:no-proxy-p "::1" 8993 "[::1]:8993"))
+  (is (balkort.url:no-proxy-p "anything.test" 80 "*"))
+  (is (not (balkort.url:no-proxy-p "notexample.com" 80 "example.com")))
+  (is (string= "http://explicit:3128"
+               (balkort.url:proxy-for-url "http://example.com/"
+                                          "http://explicit:3128")))
+  (with-env-vars (("HTTP_PROXY" "http://http-proxy:8080")
+                  ("http_proxy" nil)
+                  ("HTTPS_PROXY" "http://https-proxy:8443")
+                  ("https_proxy" nil)
+                  ("ALL_PROXY" "http://all-proxy:1080")
+                  ("all_proxy" nil)
+                  ("NO_PROXY" nil)
+                  ("no_proxy" nil))
+    (is (string= "http://http-proxy:8080"
+                 (balkort.url:proxy-for-url "http://example.com/")))
+    (is (string= "http://https-proxy:8443"
+                 (balkort.url:proxy-for-url "https://example.com/")))
+    (with-env-vars (("HTTPS_PROXY" nil))
+      (is (string= "http://all-proxy:1080"
+                   (balkort.url:proxy-for-url "https://example.com/"))))
+    (with-env-vars (("NO_PROXY" "example.com")
+                    ("no_proxy" nil))
+      (is (null (balkort.url:proxy-for-url "http://www.example.com/")))
+      (is (string= "http://explicit:3128"
+                   (balkort.url:proxy-for-url
+                    "http://www.example.com/" "http://explicit:3128"))))
+    (with-env-vars (("HTTP_PROXY" "")
+                    ("NO_PROXY" nil)
+                    ("no_proxy" nil))
+      (is (string= "http://all-proxy:1080"
+                   (balkort.url:proxy-for-url "http://example.com/"))))))
+
+(test codec-serializer-rejects-controls
+  "The HTTP/1 codec refuses CR, LF and NUL in method, target, header names,
+header values and reason, and rejects malformed header pairs."
+  (flet ((req (&key (method "GET") (uri "/") (headers nil) (body nil))
+           (cl-http1-codec:%make-http-request
+            :method method :uri uri :version-major 1 :version-minor 1
+            :headers headers :body body))
+         (resp (&key (reason "OK") (headers nil))
+           (cl-http1-codec:%make-http-response
+            :status 200 :reason reason :version-major 1 :version-minor 1
+            :headers headers)))
+    (dolist (bad (list (format nil "GE~CT" #\Return)
+                       (format nil "GE~CT" #\Linefeed)
+                       (format nil "GE~CT" #\Nul)))
+      (signals error (cl-http1-codec:serialize-http-request (req :method bad))))
+    (dolist (bad (list (format nil "/a~Cb" #\Return)
+                       (format nil "/a~Cb" #\Linefeed)
+                       (format nil "/a~Cb" #\Nul)))
+      (signals error (cl-http1-codec:serialize-http-request (req :uri bad))))
+    (dolist (bad (list (format nil "X-Bad~CName" #\Return)
+                       (format nil "X-Bad~CName" #\Linefeed)
+                       (format nil "X-Bad~CName" #\Nul)))
+      (signals error
+        (cl-http1-codec:serialize-http-request
+         (req :headers (list (cons bad "ok"))))))
+    (dolist (bad (list (format nil "ok~CX: y" #\Return)
+                       (format nil "ok~CX: y" #\Linefeed)
+                       (format nil "ok~C" #\Nul)))
+      (signals error
+        (cl-http1-codec:serialize-http-request
+         (req :headers (list (cons "X-Test" bad))))))
+    (dolist (bad (list (format nil "O~CK" #\Return)
+                       (format nil "O~CK" #\Linefeed)
+                       (format nil "O~CK" #\Nul)))
+      (signals error (cl-http1-codec:serialize-http-response (resp :reason bad))))
+    (signals error (cl-http1-codec:serialize-http-request
+                    (req :headers (list '("X-Test" "a" "b")))))
+    (signals error (cl-http1-codec:serialize-http-request
+                    (req :headers (list "X-Test"))))
+    ;; A valid request still serializes.
+    (is (typep (cl-http1-codec:serialize-http-request
+                (req :method "POST" :uri "/ok"
+                     :headers (list (cons "Host" "example.com"))))
+               '(simple-array (unsigned-byte 8) (*))))))
+
+(defun parser-outcome (text &rest keys)
+  "Feed TEXT to a fresh streaming response parser. Returns (values status
+body error done trailers)."
+  (let ((body (make-array 0 :element-type '(unsigned-byte 8)
+                            :adjustable t :fill-pointer 0))
+        (status nil) (error nil) (done nil) (trailers nil))
+    (let ((parser (apply #'cl-http1-codec:make-http1-parser
+                         :kind :response
+                         :on-status-line
+                         (lambda (major minor code reason)
+                           (declare (ignore major minor reason))
+                           (setf status code))
+                         :on-body
+                         (lambda (buf start end)
+                           (loop for i from start below end
+                                 do (vector-push-extend (aref buf i) body)))
+                         :on-message-end
+                         (lambda (tr) (setf done t trailers tr))
+                         :on-error (lambda (e) (setf error e))
+                         keys)))
+      (cl-http1-codec:http1-parser-feed parser (bytes text))
+      (values status body error done trailers))))
+
+(test streaming-parser-limits
+  "The streaming HTTP/1 parser bounds lines, header bytes, header count,
+chunk-size syntax, trailers and body size, and still decodes normal frames."
+  (multiple-value-bind (status body error done)
+      (parser-outcome
+       (http1-response "200 OK"
+                       (list (cons "Content-Length" "5"))
+                       "hello"))
+    (is (null error))
+    (is (eql 200 status))
+    (is (not (null done)))
+    (is (string= "hello" (map 'string #'code-char body))))
+  ;; A single long line exceeds the default 8192 byte line limit.
+  (multiple-value-bind (status body error done)
+      (parser-outcome
+       (concatenate 'string "HTTP/1.1 200 "
+                    (make-string 9000 :initial-element #\x)
+                    +crlf+ +crlf+))
+    (declare (ignore status body done))
+    (is (not (null error)))
+    (is (search "line exceeds" (princ-to-string error))))
+  ;; Many legal-length headers exceed the default 65536 byte header budget.
+  (multiple-value-bind (status body error done)
+      (parser-outcome
+       (with-output-to-string (s)
+         (format s "HTTP/1.1 200 OK~AContent-Length: 0~A" +crlf+ +crlf+)
+         (dotimes (i 10)
+           (format s "X-Pad-~D: ~A~A" i
+                   (make-string 7000 :initial-element #\y) +crlf+))
+         (format s "~A" +crlf+)))
+    (declare (ignore status body done))
+    (is (not (null error)))
+    (is (search "headers exceed" (princ-to-string error))))
+  ;; Header count limit.
+  (multiple-value-bind (status body error done)
+      (parser-outcome
+       (with-output-to-string (s)
+         (format s "HTTP/1.1 200 OK~AContent-Length: 0~A" +crlf+ +crlf+)
+         (dotimes (i 129)
+           (format s "X-N: ~D~A" i +crlf+))
+         (format s "~A" +crlf+)))
+    (declare (ignore status body done))
+    (is (not (null error)))
+    (is (search "too many headers" (princ-to-string error))))
+  ;; Chunk-size line with too many hex digits.
+  (multiple-value-bind (status body error done)
+      (parser-outcome
+       (concatenate 'string "HTTP/1.1 200 OK" +crlf+
+                    "Transfer-Encoding: chunked" +crlf+ +crlf+
+                    (make-string 20 :initial-element #\f) +crlf+ "x"))
+    (declare (ignore status body done))
+    (is (not (null error)))
+    (is (search "chunk size is too long" (princ-to-string error))))
+  ;; Body limit for Content-Length and for chunked bodies.
+  (multiple-value-bind (status body error done)
+      (parser-outcome
+       (http1-response "200 OK" (list (cons "Content-Length" "20"))
+                       (make-string 20 :initial-element #\z))
+       :body-limit 10)
+    (declare (ignore status body done))
+    (is (not (null error)))
+    (is (search "body exceeds" (princ-to-string error))))
+  (multiple-value-bind (status body error done)
+      (parser-outcome
+       (concatenate 'string "HTTP/1.1 200 OK" +crlf+
+                    "Transfer-Encoding: chunked" +crlf+ +crlf+
+                    "14" +crlf+ (make-string 20 :initial-element #\z) +crlf+
+                    "0" +crlf+ +crlf+)
+       :body-limit 10)
+    (declare (ignore status body done))
+    (is (not (null error)))
+    (is (search "body exceeds" (princ-to-string error))))
+  ;; Trailer bytes and count are bounded too.
+  (multiple-value-bind (status body error done)
+      (parser-outcome
+       (concatenate 'string "HTTP/1.1 200 OK" +crlf+
+                    "Transfer-Encoding: chunked" +crlf+ +crlf+
+                    "0" +crlf+
+                    "X-Trailer: " (make-string 500 :initial-element #\t) +crlf+
+                    +crlf+)
+       :header-limit 100)
+    (declare (ignore status body done))
+    (is (not (null error)))
+    (is (search "trailers exceed" (princ-to-string error))))
+  (multiple-value-bind (status body error done)
+      (parser-outcome
+       (with-output-to-string (s)
+         (format s "HTTP/1.1 200 OK~ATransfer-Encoding: chunked~A~A0~A"
+                 +crlf+ +crlf+ +crlf+ +crlf+)
+         (dotimes (i 130)
+           (format s "X-T~D: v~A" i +crlf+))
+         (format s "~A" +crlf+)))
+    (declare (ignore status body done))
+    (is (not (null error)))
+    (is (search "too many trailers" (princ-to-string error))))
+  ;; Ambiguous framing is rejected.
+  (multiple-value-bind (status body error done)
+      (parser-outcome
+       (concatenate 'string "HTTP/1.1 200 OK" +crlf+
+                    "Content-Length: 1" +crlf+
+                    "Content-Length: 2" +crlf+ +crlf+ "hi"))
+    (declare (ignore status body done))
+    (is (not (null error)))
+    (is (search "conflicting Content-Length" (princ-to-string error))))
+  (multiple-value-bind (status body error done)
+      (parser-outcome
+       (concatenate 'string "HTTP/1.1 200 OK" +crlf+
+                    "Content-Length: 1" +crlf+
+                    "Transfer-Encoding: chunked" +crlf+ +crlf+
+                    "1" +crlf+ "a" +crlf+ "0" +crlf+ +crlf+))
+    (declare (ignore status body done))
+    (is (not (null error))))
+  ;; Feeding a normal response in many small chunks works and stays linear
+  ;; enough for a header sized near the default limit.
+  (let ((parser (cl-http1-codec:make-http1-parser :kind :response))
+        (body (make-array 0 :element-type '(unsigned-byte 8)
+                            :adjustable t :fill-pointer 0))
+        (done nil) (error nil)
+        (wire (bytes (with-output-to-string (s)
+                       (format s "HTTP/1.1 200 OK~A" +crlf+)
+                       (dotimes (i 8)
+                         (format s "X-Pad-~D: ~A~A" i
+                                 (make-string 4000 :initial-element #\p) +crlf+))
+                       (format s "Content-Length: 2~A~Aok" +crlf+ +crlf+)))))
+    (setf (cl-http1-codec::http1-parser-callbacks parser)
+          (list :on-body
+                (lambda (buf start end)
+                  (loop for i from start below end
+                        do (vector-push-extend (aref buf i) body)))
+                :on-message-end (lambda (tr)
+                                  (declare (ignore tr))
+                                  (setf done t))
+                :on-error (lambda (e) (setf error e))))
+    (let ((start (get-internal-real-time)))
+      (loop for i from 0 below (length wire) by 64
+            do (cl-http1-codec:http1-parser-feed
+                parser wire :start i :end (min (length wire) (+ i 64))))
+      ;; A 32 KB head fed in 64-byte pieces must not take anything like
+      ;; quadratic time (the old per-piece rescan was millions of scans).
+      (is (< (- (get-internal-real-time) start)
+             (* 2 internal-time-units-per-second))))
+    (is (null error))
+    (is (not (null done)))
+    (is (string= "ok" (map 'string #'code-char body))))
+  ;; The client response-parser helper passes BODY-LIMIT through, and NIL
+  ;; really disables it.
+  (let ((errors nil))
+    (let ((parse (balkort.http1::make-http1-response-parser
+                  "GET" :body-limit 4
+                  :on-error (lambda (e) (push e errors)))))
+      (funcall parse
+               (bytes (http1-response
+                       "200 OK" (list (cons "Content-Length" "5")) "hello"))
+               nil)
+      (is (not (null errors)))
+      (is (search "body exceeds" (princ-to-string (first errors))))))
+  (let ((body nil) (errors nil))
+    (let ((parse (balkort.http1::make-http1-response-parser
+                  "GET" :body-limit nil
+                  :on-body (lambda (octets) (setf body octets))
+                  :on-error (lambda (e) (push e errors)))))
+      (funcall parse
+               (bytes (http1-response
+                       "200 OK" (list (cons "Content-Length" "5")) "hello"))
+               nil)
+      (is (null errors))
+      (is (string= "hello" (map 'string #'code-char body))))))
+
+(test h1-host-port-and-url-variants-on-wire
+  "Plain HTTP sends the non-default port in Host, accepts query-only URLs,
+userinfo, and strips fragments before sending the request target."
+  (with-raw-loop
+    (let ((captured nil))
+      (let ((port (raw-h1-server
+                   (lambda (conn buf)
+                     (push (list :head (request-lines buf)
+                                 :path (request-path buf)
+                                 :host (request-header buf "host")
+                                 :auth (request-header buf "authorization"))
+                           captured)
+                     (cl-pnet:send-data
+                      conn
+                      (bytes (http1-response
+                              "200 OK"
+                              (list (cons "Content-Length" "2")
+                                    (cons "Connection" "close"))
+                              "ok")))
+                     (cl-pnet:close-connection conn)
+                     nil))))
+        (flet ((fetch (url)
+                 (let ((result nil))
+                   (balkort:http-get url
+                                     :version :1.1 :timeout 3
+                                     :keep-alive nil :follow-redirects nil
+                                     :on-response (lambda (s h b &optional tr)
+                                                    (declare (ignore h tr))
+                                                    (setf result (list s b)))
+                                     :on-error (lambda (e) (setf result (list :error e))))
+                   (is (wait-until (lambda () result) 4))
+                   result)))
+          (is (equal '(200 "ok")
+                     (fetch (format nil "http://127.0.0.1:~A?q=1#frag" port))))
+          (let ((last (first captured)))
+            (is (string= (getf last :path) "/?q=1"))
+            (is (string= (getf last :host) (format nil "127.0.0.1:~A" port)))
+            (is (null (getf last :auth))))
+          (is (equal '(200 "ok")
+                     (fetch (format nil "http://u:p@127.0.0.1:~A/u" port))))
+          (let ((last (first captured)))
+            (is (string= (getf last :path) "/u"))
+            (is (string= (getf last :host) (format nil "127.0.0.1:~A" port)))
+            (is (null (getf last :auth))
+                "userinfo must not become an Authorization header"))
+          (is (equal '(200 "ok")
+                     (fetch (format nil "http://127.0.0.1:~A/p?q=1#gone" port))))
+          (let ((last (first captured)))
+            (is (string= (getf last :path) "/p?q=1"))))))))
+
+(test h1-ipv6-url
+  "An IPv6 literal URL is connected to and sent with bracketed authority."
+  (with-raw-loop
+    (let* ((captured nil)
+           (port (handler-case
+                     (raw-h1-server
+                      (lambda (conn buf)
+                        (push (list :path (request-path buf)
+                                    :host (request-header buf "host"))
+                              captured)
+                        (cl-pnet:send-data
+                         conn
+                         (bytes (http1-response
+                                 "200 OK"
+                                 (list (cons "Content-Length" "2")
+                                       (cons "Connection" "close"))
+                                 "ok")))
+                        (cl-pnet:close-connection conn)
+                        nil)
+                      :address "::1")
+                   (error () nil))))
+      (if (null port)
+          (is (null port))
+          (let ((result nil))
+            (balkort:http-get (format nil "http://[::1]:~A/six" port)
+                              :version :1.1 :timeout 3 :keep-alive nil
+                              :follow-redirects nil
+                              :on-response (lambda (s h b &optional tr)
+                                             (declare (ignore h tr))
+                                             (setf result (list s b)))
+                              :on-error (lambda (e) (setf result (list :error e))))
+            (is (wait-until (lambda () result) 4))
+            (is (equal '(200 "ok") result))
+            (is (string= (getf (first captured) :path) "/six"))
+            (is (string= (getf (first captured) :host)
+                         (format nil "[::1]:~A" port))))))))
+
+(test h2-query-url-without-slash
+  "HTTP/2 sends :path with the leading slash and target :authority for a
+query-only URL."
+  (with-raw-loop
+    (let ((path nil) (authority nil) (responded nil) (status nil) (error nil))
+      (let ((port
+              (raw-h2-server
+               (make-h2-accumulator
+                (lambda (srv conn frames)
+                  (dolist (f frames)
+                    (when (= (getf f :type) balkort.h2:+frame-headers+)
+                      (let* ((hpack (balkort.hpack:make-hpack-context))
+                             (decoded
+                               (balkort.hpack:decode-headers
+                                hpack (getf f :payload)))
+                             (sid (getf f :stream-id)))
+                        (setf path (second (find ":path" decoded
+                                                 :key #'first
+                                                 :test #'string=))
+                              authority (second (find ":authority" decoded
+                                                      :key #'first
+                                                      :test #'string=)))
+                        (unless responded
+                          (setf responded t)
+                          (send-h2-response srv conn sid "ok"))))))))))
+        (balkort.http2:http2-request
+         "GET" (format nil "https://127.0.0.1:~A?q=1" port)
+         :verify nil :timeout 3 :follow-redirects nil
+         :on-response (lambda (s h b &optional tr)
+                        (declare (ignore h b tr))
+                        (setf status s))
+         :on-error (lambda (e) (setf error e)))
+        (is (wait-until (lambda () (or status error)) 4))
+        (is (null error))
+        (is (eql 200 status))
+        (is (string= path "/?q=1"))
+        (is (string= authority (format nil "127.0.0.1:~A" port)))))))
+
+(test h2-response-body-bytes-exact-across-frames
+  "A >16 KB HTTP/2 response split into many DATA frames keeps every byte.
+This is the byte-exact companion to H2-LARGE-BODY: the old append buffer
+corrupted bytes when it grew while DATA frames were appended."
+  (let* ((size 60000)
+         (body (make-array size :element-type '(unsigned-byte 8))))
+    (dotimes (i size)
+      (setf (aref body i) (mod (+ (* i 37) 11) 256)))
+    (let ((expected (map 'string #'code-char body))
+          (status nil) (response-body nil) (error nil)
+          (chunks (make-array 0 :element-type '(unsigned-byte 8)
+                                :adjustable t :fill-pointer 0)))
+      (with-raw-loop
+        (let ((port
+                (raw-h2-server
+                 (let ((greeted nil))
+                   (make-h2-accumulator
+                    (lambda (srv conn frames)
+                      (dolist (f frames)
+                        (when (and (= (getf f :type) balkort.h2:+frame-headers+)
+                                   (not greeted))
+                          (setf greeted t)
+                          (let* ((sid (getf f :stream-id))
+                                 (hpack (balkort.hpack:make-hpack-context))
+                                 (head-block
+                                   (balkort.hpack:encode-headers
+                                    hpack (list (list ":status" "200")
+                                                (list "content-type" "text/plain"))))
+                                 (frame-list
+                                   (list (balkort.h2:make-frame
+                                          balkort.h2:+frame-headers+ sid
+                                          head-block
+                                          balkort.h2:+flag-end-headers+))))
+                            (loop for start from 0 below size by 1000
+                                  for end = (min size (+ start 1000))
+                                  for last = (= end size)
+                                  do (push
+                                      (balkort.h2:make-frame
+                                       balkort.h2:+frame-data+ sid
+                                       (subseq body start end)
+                                       (if last balkort.h2:+flag-end-stream+ 0))
+                                      frame-list))
+                            ;; One write: every frame arrives in one read.
+                            (cl-pnet-tls-server:tls-server-send
+                             srv conn
+                             (apply #'concatenate '(vector (unsigned-byte 8))
+                                    (mapcar #'balkort.h2:encode-frame
+                                            (nreverse frame-list)))))))))))))
+          (balkort.http2:http2-request
+           "GET" (format nil "https://127.0.0.1:~A/" port)
+           :verify nil :timeout 4 :follow-redirects nil
+           :on-data (lambda (chunk)
+                      (loop for b across chunk
+                            do (vector-push-extend b chunks)))
+           :on-response (lambda (s h b &optional tr)
+                          (declare (ignore h tr))
+                          (setf status s response-body b))
+           :on-error (lambda (e) (setf error e)))
+          (is (wait-until (lambda () (or status error)) 5))
+          (is (null error) "~A" error)
+          (is (eql 200 status))
+          (is (= size (length response-body)))
+          (is (string= expected response-body))
+          (is (= size (length chunks)))
+          (is (equalp body chunks)))))))
+
+(test h1-large-response-body-and-limits
+  "A large HTTP/1 response is delivered exactly, and client-side response
+header/body limits fail the request with an error rather than reading
+unbounded input."
+  (with-raw-loop
+    ;; Large body split across many socket writes.
+    (let* ((size 200000)
+           (body (make-array size :element-type '(unsigned-byte 8))))
+      (dotimes (i size)
+        (setf (aref body i) (mod (* i 19) 256)))
+      (let ((status nil) (body-str nil) (error nil)
+            (on-data-bytes 0)
+            (port
+              (raw-h1-server
+               (lambda (conn buf)
+                 (declare (ignore buf))
+                 (let* ((head (bytes (format nil "HTTP/1.1 200 OK~AContent-Length: ~D~A~A"
+                                             +crlf+ size +crlf+ +crlf+)))
+                        (all (concatenate '(vector (unsigned-byte 8)) head body)))
+                   (loop for start from 0 below (length all) by 4096
+                         do (cl-pnet:send-data
+                             conn (subseq all start (min (length all) (+ start 4096)))
+                             :on-write nil))
+                   (cl-pnet:close-connection conn))
+                 nil))))
+        (balkort:http-get (format nil "http://127.0.0.1:~A/" port)
+                          :version :1.1 :timeout 4 :keep-alive nil
+                          :follow-redirects nil
+                          :on-data (lambda (chunk) (incf on-data-bytes (length chunk)))
+                          :on-response (lambda (s h b &optional tr)
+                                         (declare (ignore h tr))
+                                         (setf status s body-str b))
+                          :on-error (lambda (e) (setf error e)))
+        (is (wait-until (lambda () (or status error)) 5))
+        (is (null error) "~A" error)
+        (is (eql 200 status))
+        (is (= size (length body-str)))
+        (is (equalp body (map '(vector (unsigned-byte 8)) #'char-code body-str)))
+        (is (= size on-data-bytes))))
+    ;; Over-limit response header block.
+    (let* ((oversized
+             (with-output-to-string (s)
+               (format s "HTTP/1.1 200 OK~AContent-Length: 0~A" +crlf+ +crlf+)
+               (dotimes (i 10)
+                 (format s "X-Pad-~D: ~A~A" i
+                         (make-string 7000 :initial-element #\q) +crlf+))
+               (format s "~A" +crlf+)))
+           (port (raw-h1-server (raw-h1-responder (bytes oversized))))
+           (status nil) (error nil))
+      (balkort:http-get (format nil "http://127.0.0.1:~A/" port)
+                        :version :1.1 :timeout 3 :keep-alive nil
+                        :follow-redirects nil
+                        :on-response (lambda (s &rest args)
+                                       (declare (ignore args))
+                                       (setf status s))
+                        :on-error (lambda (e) (setf error e)))
+      (is (wait-until (lambda () (or status error)) 4))
+      (is (null status))
+      (is (not (null error)))
+      (is (search "headers exceed" (princ-to-string error))))
+    ;; Over-limit response body when the caller sets :body-limit.
+    (let* ((response (bytes (http1-response
+                             "200 OK"
+                             (list (cons "Content-Length" "20")
+                                   (cons "Connection" "close"))
+                             (make-string 20 :initial-element #\z))))
+           (port (raw-h1-server (raw-h1-responder response)))
+           (status nil) (error nil))
+      (balkort.http1:http1-request
+       "GET" (format nil "http://127.0.0.1:~A/" port)
+       :timeout 3 :follow-redirects nil :body-limit 10
+       :on-response (lambda (s &rest args)
+                      (declare (ignore args))
+                      (setf status s))
+       :on-error (lambda (e) (setf error e)))
+      (is (wait-until (lambda () (or status error)) 4))
+      (is (null status))
+      (is (not (null error)))
+      (is (search "body exceeds" (princ-to-string error))))))
+
+(test h1-timeout-covers-dns-connect-and-response
+  "One timeout bounds HTTP/1.1 name resolution, a stalled response and a
+pending connection; the transport closes when it fires."
+  (with-raw-loop
+    ;; DNS stalls.
+    (let ((error nil)
+          (start (get-internal-real-time)))
+      (balkort.http1:http1-request
+       "GET" "http://slow.invalid/"
+       :timeout 0.25 :follow-redirects nil
+       :resolver (lambda (host ok err)
+                   (declare (ignore host ok err))
+                   nil)
+       :on-response (lambda (&rest args) (declare (ignore args)))
+       :on-error (lambda (e) (setf error e)))
+      (is (wait-until (lambda () error) 2))
+      (is (not (null error)))
+      (is (search "timeout" (string-downcase (princ-to-string error))))
+      (is (< (- (get-internal-real-time) start)
+             (* 2 internal-time-units-per-second))))
+    ;; TCP connect hangs: use a blackhole address through the resolver. The
+    ;; listener address is a bogus route (192.0.2.1, TEST-NET-1) and should
+    ;; not connect; the timeout must fire regardless.
+    (let ((error nil)
+          (start (get-internal-real-time)))
+      (balkort.http1:http1-request
+       "GET" "http://blackhole.invalid/"
+       :timeout 0.25 :follow-redirects nil
+       :resolver (lambda (host ok err)
+                   (declare (ignore host err))
+                   (funcall ok "192.0.2.1"))
+       :on-response (lambda (&rest args) (declare (ignore args)))
+       :on-error (lambda (e) (setf error e)))
+      (is (wait-until (lambda () error) 2))
+      (is (not (null error)))
+      (is (search "timeout" (string-downcase (princ-to-string error))))
+      (is (< (- (get-internal-real-time) start)
+             (* 2 internal-time-units-per-second))))
+    ;; TLS handshake stalls: listener accepts and never answers.
+    (multiple-value-bind (port accepted closed) (stalling-tcp-listener)
+      (declare (ignore accepted))
+      (let ((error nil))
+        (balkort.http1:http1-request
+         "GET" (format nil "https://127.0.0.1:~A/" port)
+         :verify nil :timeout 0.25 :follow-redirects nil
+         :on-response (lambda (&rest args) (declare (ignore args)))
+         :on-error (lambda (e) (setf error e)))
+        (is (wait-until (lambda () error) 2))
+        (is (not (null error)))
+        (is (wait-until (lambda () (>= (funcall closed) 1)) 1))))
+    ;; Plain response stalls.
+    (multiple-value-bind (port accepted closed) (stalling-tcp-listener)
+      (declare (ignore accepted))
+      (let ((error nil))
+        (balkort.http1:http1-request
+         "GET" (format nil "http://127.0.0.1:~A/" port)
+         :timeout 0.25 :follow-redirects nil
+         :on-response (lambda (&rest args) (declare (ignore args)))
+         :on-error (lambda (e) (setf error e)))
+        (is (wait-until (lambda () error) 2))
+        (is (not (null error)))
+        (is (search "timeout" (string-downcase (princ-to-string error))))
+        (is (wait-until (lambda () (>= (funcall closed) 1)) 1)))))
+  ;; A stalled resolver for an HTTP/2 request too.
+  (with-raw-loop
+    (let ((error nil)
+          (start (get-internal-real-time)))
+      (balkort.http2:http2-request
+       "GET" "https://slow.invalid/"
+       :verify nil :timeout 0.25 :follow-redirects nil
+       :resolver (lambda (host ok err) (declare (ignore host ok err)) nil)
+       :on-response (lambda (&rest args) (declare (ignore args)))
+       :on-error (lambda (e) (setf error e)))
+      (is (wait-until (lambda () error) 2))
+      (is (not (null error)))
+      (is (search "timeout" (string-downcase (princ-to-string error))))
+      (is (< (- (get-internal-real-time) start)
+             (* 2 internal-time-units-per-second))))
+    ;; TLS handshake stalls for HTTP/2: timeout abandons and closes.
+    (multiple-value-bind (port accepted closed) (stalling-tcp-listener)
+      (declare (ignore accepted))
+      (let ((error nil))
+        (balkort.http2:http2-request
+         "GET" (format nil "https://127.0.0.1:~A/" port)
+         :verify nil :timeout 0.25 :follow-redirects nil
+         :on-response (lambda (&rest args) (declare (ignore args)))
+         :on-error (lambda (e) (setf error e)))
+        (is (wait-until (lambda () error) 2))
+        (is (not (null error)))
+        (is (wait-until (lambda () (>= (funcall closed) 1)) 1))))))
+
+(test h3-timeout-and-cancel-during-dns-and-handshake
+  "HTTP/3 uses one timeout covering DNS, handshake and response, and a cancel
+during DNS or a pending QUIC handshake stops without callbacks."
+  (with-raw-loop
+    ;; Blackhole UDP: handshake never completes.
+    (let* ((port (blackhole-udp-port))
+           (errors nil)
+           (responses 0)
+           (start (get-internal-real-time)))
+      (balkort.http3:http3-request
+       "GET" (format nil "https://127.0.0.1:~A/" port)
+       :verify nil :timeout 0.25
+       :on-response (lambda (&rest args)
+                      (declare (ignore args))
+                      (incf responses))
+       :on-error (lambda (e) (push e errors)))
+      (is (wait-until (lambda () errors) 2))
+      (is (= 1 (length errors)))
+      (is (eq :timeout (first errors)))
+      (is (< (- (get-internal-real-time) start)
+             (* 2 internal-time-units-per-second)))
+      (sleep 0.2)
+      (is (= 1 (length errors)))
+      (is (zerop responses)))
+    ;; DNS stalls.
+    (let ((errors nil))
+      (balkort.http3:http3-request
+       "GET" "https://slow.invalid/"
+       :timeout 0.2
+       :resolver (lambda (host ok err)
+                   (declare (ignore host ok err))
+                   nil)
+       :on-error (lambda (e) (push e errors)))
+      (is (wait-until (lambda () errors) 2))
+      (is (equal '(:timeout) errors)))
+    ;; Cancel while DNS is pending: no callback, and a late resolver answer
+    ;; must not start the connection either.
+    (let ((errors nil) (responses 0) (resolver-called nil)
+          (saved-ok nil))
+      (let ((handle
+              (balkort:http-request
+               "GET" "https://cancel.invalid/"
+               :version :3 :timeout 5
+               :resolver (lambda (host ok err)
+                           (declare (ignore host err))
+                           (setf resolver-called t
+                                 saved-ok ok))
+               :on-response (lambda (&rest args)
+                              (declare (ignore args))
+                              (incf responses))
+               :on-error (lambda (e) (push e errors)))))
+        (is (not (null resolver-called)))
+        (balkort:cancel-request handle)
+        (sleep 0.2)
+        (when saved-ok (ignore-errors (funcall saved-ok "127.0.0.1")))
+        (sleep 0.2)
+        (is (null errors))
+        (is (zerop responses))))
+    ;; Cancel while a QUIC handshake is pending against the blackhole.
+    (let ((errors nil) (responses 0)
+          (handle nil)
+          (port (blackhole-udp-port)))
+      (setf handle
+            (balkort:http-request
+             "GET" (format nil "https://127.0.0.1:~A/" port)
+             :version :3 :verify nil :timeout 5
+             :on-response (lambda (&rest args)
+                            (declare (ignore args))
+                            (incf responses))
+             :on-error (lambda (e) (push e errors))))
+      (sleep 0.1)
+      (balkort:cancel-request handle)
+      (sleep 0.4)
+      (is (null errors))
+      (is (zerop responses)))))
+
+(defun make-delayed-h1-chain (delays)
+  "Start a chain of DELAYS-count HTTP/1 redirectors ending in a 200 server.
+Returns the first port."
+  (labels ((build (remaining)
+             (if (null remaining)
+                 (raw-h1-server
+                  (lambda (conn buf)
+                    (declare (ignore buf))
+                    (cl-pnet:send-data
+                     conn
+                     (bytes (http1-response
+                             "200 OK"
+                             (list (cons "Content-Length" "4")
+                                   (cons "Connection" "close"))
+                             "done")))
+                    (cl-pnet:close-connection conn)
+                    nil))
+                 (let ((next (build (rest remaining)))
+                       (delay (first remaining)))
+                   (raw-h1-server
+                    (lambda (conn buf)
+                      (declare (ignore buf))
+                      (let ((target-port next)
+                            (d delay))
+                        (cl-pnet:timer-start
+                         d 0
+                         (lambda ()
+                           (cl-pnet:send-data
+                            conn
+                            (bytes (http1-response
+                                    "302 Found"
+                                    (list (cons "Location"
+                                                (format nil "http://127.0.0.1:~A/next"
+                                                        target-port))
+                                          (cons "Content-Length" "0")
+                                          (cons "Connection" "close"))
+                                    "")))
+                           (cl-pnet:close-connection conn))))
+                      nil))))))
+    (build delays)))
+
+(defun send-h2-redirect-delayed (srv conn sid location delay)
+  (let ((hpack (balkort.hpack:make-hpack-context)))
+    (cl-pnet:timer-start
+     delay 0
+     (lambda ()
+       (cl-pnet-tls-server:tls-server-send
+        srv conn
+        (balkort.h2:encode-frame
+         (balkort.h2:make-frame
+          balkort.h2:+frame-headers+ sid
+          (balkort.hpack:encode-headers
+           hpack (list (list ":status" "302")
+                       (list "location" location)))
+          (logior balkort.h2:+flag-end-headers+
+                  balkort.h2:+flag-end-stream+))))))))
+
+(defun make-delayed-h2-chain (delays)
+  (labels ((build (remaining)
+             (if (null remaining)
+                 (raw-h2-server
+                  (make-h2-accumulator
+                   (lambda (srv conn frames)
+                     (dolist (f frames)
+                       (when (= (getf f :type) balkort.h2:+frame-headers+)
+                         (send-h2-response srv conn (getf f :stream-id) "done"))))))
+                 (let ((next (build (rest remaining)))
+                       (delay (first remaining)))
+                   (raw-h2-server
+                    (make-h2-accumulator
+                     (lambda (srv conn frames)
+                       (dolist (f frames)
+                         (when (= (getf f :type) balkort.h2:+frame-headers+)
+                           (send-h2-redirect-delayed
+                            srv conn (getf f :stream-id)
+                            (format nil "https://127.0.0.1:~A/next" next)
+                            delay))))))))))
+    (build delays)))
+
+(test redirect-chain-shares-one-timeout
+  "A chain of redirects whose total time exceeds :TIMEOUT fails at the one
+deadline instead of resetting the budget on each hop, for HTTP/1.1, HTTP/2
+and the :AUTO facade."
+  (with-raw-loop
+    (let ((port (make-delayed-h1-chain '(0.15 0.15 0.15 0.15))))
+      (dolist (version '(:1.1 :auto))
+        (let ((result nil))
+          (balkort:http-request
+           "GET" (format nil "http://127.0.0.1:~A/start" port)
+           :version version :timeout 0.4 :follow-redirects t
+           :on-response (lambda (s &rest args)
+                          (declare (ignore args))
+                          (setf result (list :response s)))
+           :on-error (lambda (e) (setf result (list :error e))))
+          (is (wait-until (lambda () result) 3))
+          (is (consp result))
+          (is (eq :error (first result)))
+          (is (search "timeout" (string-downcase (princ-to-string (second result)))))))))
+  (with-raw-loop
+    (let ((port (make-delayed-h2-chain '(0.15 0.15 0.15 0.15))))
+      (let ((result nil))
+        (balkort.http2:http2-request
+         "GET" (format nil "https://127.0.0.1:~A/start" port)
+         :verify nil :timeout 0.4 :follow-redirects t
+         :on-response (lambda (s &rest args)
+                        (declare (ignore args))
+                        (setf result (list :response s)))
+         :on-error (lambda (e) (setf result (list :error e))))
+        (is (wait-until (lambda () result) 3))
+        (is (eq :error (first result)))
+        (is (search "timeout" (string-downcase (princ-to-string (second result)))))))))
+
+;;; ---- audit integration helpers ----
+
+(defun start-tls-app (app &key (alpn '("h2" "http/1.1")))
+  (let ((server (start-app-server app :alpn alpn)))
+    (teardown-after
+     (lambda () (ignore-errors (pesekey.server:stop-tls-server server))))
+    server))
+
+(defun tls-app-port (server)
+  (cl-pnet-tls-server:tls-server-port server))
+
+(defun env-method-name (env)
+  (string-upcase (string (getf env :request-method))))
+
+(defun env-request-host (env)
+  (or (pesekey:env-header env "host")
+      (getf env :server-name)))
+
+(defun capture-request (env)
+  (list :method (env-method-name env)
+        :path (or (getf env :path-info) "")
+        :host (env-request-host env)
+        :authorization (pesekey:env-header env "authorization")
+        :cookie (pesekey:env-header env "cookie")
+        :proxy-auth (pesekey:env-header env "proxy-authorization")
+        :x-keep (pesekey:env-header env "x-keep")
+        :content-type (pesekey:env-header env "content-type")
+        :body (or (getf env :body) "")))
+
+(defun request-outcome (method url &key (version :auto) (timeout 5)
+                                     headers body cookie-jar
+                                     (follow-redirects t) (max-redirects 5)
+                                     (retries 0) proxy (keep-alive t) on-data
+                                     (verify nil))
+  "Run BALKORT:HTTP-REQUEST with test-friendly defaults and wait for one
+callback. Returns (values RESULT CALLBACK-COUNT)."
+  (let ((result nil) (calls 0))
+    (balkort:http-request
+     method url
+     :version version :timeout timeout :headers headers :body body
+     :cookie-jar cookie-jar :follow-redirects follow-redirects
+     :max-redirects max-redirects :retries retries
+     :proxy proxy :keep-alive keep-alive :on-data on-data
+     :verify verify
+     :on-response (lambda (status resp-headers resp-body &optional trailers)
+                    (declare (ignore resp-headers trailers))
+                    (incf calls)
+                    (setf result (list :response status resp-body)))
+     :on-error (lambda (e)
+                 (incf calls)
+                 (setf result (list :error e))))
+    (wait-until (lambda () result) (+ timeout 2))
+    (values result calls)))
+
+(defun raw-keepalive-proxy-server (responder)
+  "A raw HTTP/1.1 server on 127.0.0.1 that parses request heads on a
+connection repeatedly, calling RESPONDER as (CONN HEAD-TEXT HEAD-OCTETS).
+RESPONDER returns a response string, or NIL to close. Returns (values port
+requests-fn accepted-fn)."
+  (let ((requests nil) (accepted 0) (conns nil))
+    (let ((listener
+            (cl-pnet:make-tcp-listener
+             "127.0.0.1" 0
+             :on-accept
+             (lambda (conn)
+               (incf accepted)
+               (push conn conns)
+               (let ((buf (make-array 0 :element-type '(unsigned-byte 8)
+                                      :adjustable t :fill-pointer 0)))
+                 (cl-pnet:on-data
+                  conn
+                  (lambda (octets)
+                    (when octets
+                      (loop for b across octets do (vector-push-extend b buf))
+                      (loop
+                        (let ((pos (search #(13 10 13 10) buf)))
+                          (unless pos (return))
+                          (let* ((head (subseq buf 0 (+ pos 4)))
+                                 (rest (subseq buf (+ pos 4)))
+                                 (text (map 'string #'code-char head)))
+                            (setf (fill-pointer buf) 0)
+                            (loop for b across rest do (vector-push-extend b buf))
+                            (push (list :text text :head head :conn conn) requests)
+                            (let ((response (funcall responder conn text head)))
+                              (if response
+                                  (cl-pnet:send-data conn (bytes response))
+                                  (progn
+                                    (ignore-errors
+                                      (cl-pnet:close-connection conn))
+                                    (return)))))))))))))))
+      (teardown-after
+       (lambda ()
+         (ignore-errors (cl-pnet:close-listener listener))
+         (dolist (c conns) (ignore-errors (cl-pnet:close-connection c)))))
+      (values (cl-pnet:listener-bound-port listener)
+              (lambda () (reverse requests))
+              (lambda () accepted)))))
+
+(defun raw-h1-send-and-count-close (response)
+  "Send RESPONSE (a string) after a request head arrives, leaving the
+connection open so the client's close is observable. Returns (values port
+closed-fn accepted-fn)."
+  (let ((closed 0) (accepted 0) (conns nil))
+    (let ((listener
+            (cl-pnet:make-tcp-listener
+             "127.0.0.1" 0
+             :on-accept
+             (lambda (conn)
+               (incf accepted)
+               (push conn conns)
+               (let ((buf (make-array 0 :element-type '(unsigned-byte 8)
+                                      :adjustable t :fill-pointer 0))
+                     (sent nil))
+                 (cl-pnet:on-data
+                  conn
+                  (lambda (octets)
+                    (cond
+                      ((null octets) (incf closed))
+                      ((not sent)
+                       (loop for b across octets do (vector-push-extend b buf))
+                       (when (search #(13 10 13 10) buf)
+                         (setf sent t)
+                         (cl-pnet:send-data conn (bytes response))))
+                      (t nil)))))))))
+      (teardown-after
+       (lambda ()
+         (ignore-errors (cl-pnet:close-listener listener))
+         (dolist (c conns) (ignore-errors (cl-pnet:close-connection c)))))
+      (values (cl-pnet:listener-bound-port listener)
+              (lambda () closed)
+              (lambda () accepted)))))
+
+(defun stale-h1-server (&key (fresh-responds t))
+  "First connection answers one keep-alive request, then drops the
+connection silently when a second request arrives on it. Later connections
+either answer \"fresh\" and close (FRESH-RESPONDS true) or close before
+answering. Returns (values port accepted-fn requests-fn)."
+  (let ((accepted 0) (requests 0) (conns nil))
+    (let ((listener
+            (cl-pnet:make-tcp-listener
+             "127.0.0.1" 0
+             :on-accept
+             (lambda (conn)
+               (let ((n (incf accepted))
+                     (seen nil))
+                 (push conn conns)
+                 (let ((buf (make-array 0 :element-type '(unsigned-byte 8)
+                                        :adjustable t :fill-pointer 0)))
+                   (cl-pnet:on-data
+                    conn
+                    (lambda (octets)
+                      (when octets
+                        (loop for b across octets do (vector-push-extend b buf))
+                        (loop
+                          (let ((pos (search #(13 10 13 10) buf)))
+                            (unless pos (return))
+                            (let ((rest (subseq buf (+ pos 4))))
+                              (setf (fill-pointer buf) 0)
+                              (loop for b across rest do (vector-push-extend b buf)))
+                            (incf requests)
+                            (cond
+                              ((and (= n 1) (not seen))
+                               (setf seen t)
+                               (cl-pnet:send-data
+                                conn
+                                (bytes (http1-response
+                                        "200 OK"
+                                        (list (cons "Content-Length" "2")
+                                              (cons "Connection" "keep-alive"))
+                                        "ok"))))
+                              ((= n 1)
+                               (ignore-errors (cl-pnet:close-connection conn))
+                               (return))
+                              (fresh-responds
+                               (cl-pnet:send-data
+                                conn
+                                (bytes (http1-response
+                                        "200 OK"
+                                        (list (cons "Content-Length" "5")
+                                              (cons "Connection" "close"))
+                                        "fresh")))
+                               (ignore-errors (cl-pnet:close-connection conn))
+                               (return))
+                              (t
+                               (ignore-errors (cl-pnet:close-connection conn))
+                               (return))))))))))))))
+      (teardown-after
+       (lambda ()
+         (ignore-errors (cl-pnet:close-listener listener))
+         (dolist (c conns) (ignore-errors (cl-pnet:close-connection c)))))
+      (values (cl-pnet:listener-bound-port listener)
+              (lambda () accepted)
+              (lambda () requests)))))
+
+(defun flaky-h1-server ()
+  "First accepted connection closes after the request head without answering;
+later connections answer 200 \"ok\" and close. Returns (values port
+accepted-fn)."
+  (let ((accepted 0) (conns nil))
+    (let ((listener
+            (cl-pnet:make-tcp-listener
+             "127.0.0.1" 0
+             :on-accept
+             (lambda (conn)
+               (let ((n (incf accepted)))
+                 (push conn conns)
+                 (let ((buf (make-array 0 :element-type '(unsigned-byte 8)
+                                        :adjustable t :fill-pointer 0)))
+                   (cl-pnet:on-data
+                    conn
+                    (lambda (octets)
+                      (when octets
+                        (loop for b across octets do (vector-push-extend b buf))
+                        (when (search #(13 10 13 10) buf)
+                          (if (= n 1)
+                              (ignore-errors (cl-pnet:close-connection conn))
+                              (progn
+                                (cl-pnet:send-data
+                                 conn
+                                 (bytes (http1-response
+                                         "200 OK"
+                                         (list (cons "Content-Length" "2")
+                                               (cons "Connection" "close"))
+                                         "ok")))
+                                (ignore-errors
+                                  (cl-pnet:close-connection conn))))))))))))))
+      (teardown-after
+       (lambda ()
+         (ignore-errors (cl-pnet:close-listener listener))
+         (dolist (c conns) (ignore-errors (cl-pnet:close-connection c)))))
+      (values (cl-pnet:listener-bound-port listener)
+              (lambda () accepted)))))
+
+(defun closing-tcp-listener ()
+  "Accept TCP connections and close them immediately. Returns (values port
+accepted-fn)."
+  (let ((accepted 0) (conns nil))
+    (let ((listener
+            (cl-pnet:make-tcp-listener
+             "127.0.0.1" 0
+             :on-accept
+             (lambda (conn)
+               (incf accepted)
+               (push conn conns)
+               (ignore-errors (cl-pnet:close-connection conn))))))
+      (teardown-after
+       (lambda ()
+         (ignore-errors (cl-pnet:close-listener listener))
+         (dolist (c conns) (ignore-errors (cl-pnet:close-connection c)))))
+      (values (cl-pnet:listener-bound-port listener)
+              (lambda () accepted)))))
+
+;;; ---- host values and WebSocket HTTP/1 handshake ----
+
+(test host-header-values-and-websocket-h1
+  "Host values omit only the scheme's default port, bracket IPv6, and the
+WebSocket HTTP/1 handshake uses the target authority with fragment stripped."
+  (is (string= "example.com"
+               (balkort.url:host-header-value "example.com" 80 "http")))
+  (is (string= "example.com"
+               (balkort.url:host-header-value "example.com" 443 "https")))
+  (is (string= "example.com:8080"
+               (balkort.url:host-header-value "example.com" 8080 "http")))
+  (is (string= "example.com:8443"
+               (balkort.url:host-header-value "example.com" 8443 "https")))
+  (is (string= "[::1]"
+               (balkort.url:host-header-value "::1" 80 "http")))
+  (is (string= "[::1]:8983"
+               (balkort.url:host-header-value "::1" 8983 "http")))
+  (with-raw-loop
+    (let ((captured nil) (opened nil) (error nil) (ws nil))
+      (let ((port
+              (raw-h1-server
+               (lambda (conn buf)
+                 (push (list :path (request-path buf)
+                             :host (request-header buf "host"))
+                       captured)
+                 (let* ((key (request-header buf "sec-websocket-key"))
+                        (accept (and key
+                                     (cl-websocket-codec:accept-key key))))
+                   (cl-pnet:send-data
+                    conn
+                    (bytes (concatenate
+                            'string
+                            "HTTP/1.1 101 Switching Protocols" +crlf+
+                            "Upgrade: websocket" +crlf+
+                            "Connection: Upgrade" +crlf+
+                            "Sec-WebSocket-Accept: " (or accept "") +crlf+
+                            +crlf+)))
+                   (cl-pnet:timer-start
+                    0.2 0
+                    (lambda ()
+                      (ignore-errors (cl-pnet:close-connection conn)))))
+                 nil))))
+        (setf ws
+              (balkort.websocket:websocket-connect
+               (format nil "ws://127.0.0.1:~A/ws?q=1#frag" port)
+               :version :h1 :timeout 3
+               :on-open (lambda (w) (declare (ignore w)) (setf opened t))
+               :on-error (lambda (&rest args) (setf error args))))
+        (is (wait-until (lambda () (or opened error)) 4))
+        (is (null error) "~S" error)
+        (is (not (null opened)))
+        (let ((req (first captured)))
+          (is (string= "/ws?q=1" (getf req :path)))
+          (is (string= (format nil "127.0.0.1:~A" port) (getf req :host))))
+        (when ws
+          (ignore-errors (balkort.websocket:websocket-close ws)))))))
+
+;;; ---- redirect policy across HTTP/1.1, HTTP/2 and AUTO ----
+
+(test redirects-credentials-and-method-policy-all-versions
+  "Cross-origin redirects replace Host and drop Authorization, Cookie and
+Proxy-Authorization; same-origin redirects keep credentials; 302 POST and 303
+PUT become bodyless GETs while 307 POST and 308 PUT keep method and body.
+The same policy holds for :1.1, :2 and :auto."
+  (with-raw-loop
+    (dolist (version '(:1.1 :2 :auto))
+      (cl-cht:cht-clrhash balkort::*negotiated-version*)
+      (cl-cht:cht-clrhash balkort::*alt-svc*)
+      (let ((a-reqs nil) (b-reqs nil) (b-port nil))
+        (let* ((b (start-tls-app
+                   (lambda (env)
+                     (push (capture-request env) b-reqs)
+                     (list 200 (list :content-type "text/plain")
+                           (list "final")))))
+               (b-port (tls-app-port b))
+               (a (start-tls-app
+                   (lambda (env)
+                     (push (capture-request env) a-reqs)
+                     (let ((path (getf env :path-info)))
+                       (cond
+                         ((string= path "/cross")
+                          (list 302
+                                (list :location
+                                      (format nil "https://127.0.0.1:~A/land"
+                                              b-port))
+                                nil))
+                         ((string= path "/same")
+                          (list 302 (list :location "/same-ok") nil))
+                         ((string= path "/same-ok")
+                          (list 200 (list :content-type "text/plain")
+                                (list "same-ok")))
+                         ((string= path "/see-other")
+                          (list 303 (list :location "/after-303") nil))
+                         ((string= path "/after-303")
+                          (list 200 (list :content-type "text/plain")
+                                (list "after-303")))
+                         ((string= path "/temp")
+                          (list 307 (list :location "/after-307") nil))
+                         ((string= path "/after-307")
+                          (list 200 (list :content-type "text/plain")
+                                (list "after-307")))
+                         ((string= path "/perm")
+                          (list 308 (list :location "/after-308") nil))
+                         ((string= path "/after-308")
+                          (list 200 (list :content-type "text/plain")
+                                (list "after-308")))
+                         (t (list 200 (list :content-type "text/plain")
+                                  (list "ok"))))))))
+               (a-port (tls-app-port a))
+               (base (format nil "https://127.0.0.1:~A" a-port)))
+          (declare (ignorable b-port))
+          ;; Cross-origin POST -> 302 GET to another origin.
+          (setf a-reqs nil b-reqs nil)
+          (multiple-value-bind (outcome calls)
+              (request-outcome
+               "POST" (concatenate 'string base "/cross")
+               :version version :follow-redirects t :timeout 4
+               :headers '(("Authorization" . "Bearer secret")
+                          ("Cookie" . "session=1")
+                          ("Proxy-Authorization" . "Basic x")
+                          ("Content-Type" . "text/plain")
+                          ("X-Keep" . "yes"))
+               :body "payload")
+            (is (equal '(:response 200 "final") outcome)
+                "~A cross outcome ~S" version outcome)
+            (is (= 1 calls))
+            (let ((req (first b-reqs)))
+              (is (string= "GET" (getf req :method)))
+              (is (string= "/land" (getf req :path)))
+              (is (string= (format nil "127.0.0.1:~A" b-port)
+                           (getf req :host)))
+              (is (null (getf req :authorization)))
+              (is (null (getf req :cookie)))
+              (is (null (getf req :proxy-auth)))
+              (is (string= "yes" (getf req :x-keep)))
+              (is (null (getf req :content-type)))
+              (is (string= "" (getf req :body)))))
+          ;; Same-origin POST -> 302 GET keeps origin credentials.
+          (setf a-reqs nil b-reqs nil)
+          (multiple-value-bind (outcome calls)
+              (request-outcome
+               "POST" (concatenate 'string base "/same")
+               :version version :follow-redirects t :timeout 4
+               :headers '(("Authorization" . "Bearer same")
+                          ("Cookie" . "session=same")
+                          ("Proxy-Authorization" . "Basic same")
+                          ("Content-Type" . "text/plain")
+                          ("X-Keep" . "yes"))
+               :body "payload")
+            (is (equal '(:response 200 "same-ok") outcome)
+                "~A same outcome ~S" version outcome)
+            (is (= 1 calls))
+            (let ((req (first a-reqs)))
+              (is (string= "GET" (getf req :method)))
+              (is (string= "/same-ok" (getf req :path)))
+              (is (string= (format nil "127.0.0.1:~A" a-port)
+                           (getf req :host)))
+              (is (string= "Bearer same" (getf req :authorization)))
+              (is (string= "session=same" (getf req :cookie)))
+              (is (string= "Basic same" (getf req :proxy-auth)))
+              (is (string= "yes" (getf req :x-keep)))
+              (is (null (getf req :content-type)))
+              (is (string= "" (getf req :body)))))
+          ;; 303 PUT -> GET, harmless headers kept, entity headers dropped.
+          (setf a-reqs nil b-reqs nil)
+          (multiple-value-bind (outcome calls)
+              (request-outcome
+               "PUT" (concatenate 'string base "/see-other")
+               :version version :follow-redirects t :timeout 4
+               :headers '(("Content-Type" . "application/octet-stream")
+                          ("X-Keep" . "yes"))
+               :body "put-body")
+            (is (equal '(:response 200 "after-303") outcome)
+                "~A 303 outcome ~S" version outcome)
+            (is (= 1 calls))
+            (let ((req (first a-reqs)))
+              (is (string= "GET" (getf req :method)))
+              (is (string= "/after-303" (getf req :path)))
+              (is (string= "yes" (getf req :x-keep)))
+              (is (null (getf req :content-type)))
+              (is (string= "" (getf req :body)))))
+          ;; 307 POST preserves method and body.
+          (setf a-reqs nil b-reqs nil)
+          (multiple-value-bind (outcome calls)
+              (request-outcome
+               "POST" (concatenate 'string base "/temp")
+               :version version :follow-redirects t :timeout 4
+               :headers '(("Content-Type" . "text/plain"))
+               :body "kept-body")
+            (is (equal '(:response 200 "after-307") outcome)
+                "~A 307 outcome ~S" version outcome)
+            (is (= 1 calls))
+            (let ((req (first a-reqs)))
+              (is (string= "POST" (getf req :method)))
+              (is (string= "/after-307" (getf req :path)))
+              (is (string= "text/plain" (getf req :content-type)))
+              (is (string= "kept-body" (getf req :body)))))
+          ;; 308 PUT preserves method and body.
+          (setf a-reqs nil b-reqs nil)
+          (multiple-value-bind (outcome calls)
+              (request-outcome
+               "PUT" (concatenate 'string base "/perm")
+               :version version :follow-redirects t :timeout 4
+               :headers '(("Content-Type" . "text/plain"))
+               :body "perm-body")
+            (is (equal '(:response 200 "after-308") outcome)
+                "~A 308 outcome ~S" version outcome)
+            (is (= 1 calls))
+            (let ((req (first a-reqs)))
+              (is (string= "PUT" (getf req :method)))
+              (is (string= "/after-308" (getf req :path)))
+              (is (string= "text/plain" (getf req :content-type)))
+              (is (string= "perm-body" (getf req :body))))))))))
+
+;;; ---- plain HTTP proxy, cookie jar and pooling ----
+
+(test h1-plain-proxy-target-host-and-auth
+  "A plain HTTP proxy receives an absolute-form target, Proxy-Authorization
+from the proxy URL, and Host naming the target (not the proxy), with default
+ports omitted."
+  (with-raw-loop
+    (let ((seen nil))
+      (multiple-value-bind (port requests-fn)
+          (raw-keepalive-proxy-server
+           (lambda (conn text head)
+             (declare (ignore conn text))
+             (push (list :target (request-path head)
+                         :host (request-header head "host")
+                         :proxy-auth
+                         (request-header head "proxy-authorization"))
+                   seen)
+             (http1-response
+              "200 OK"
+              (list (cons "Content-Length" "2"))
+              "ok")))
+        (let ((proxy (format nil "http://user:pass@127.0.0.1:~A" port)))
+          (multiple-value-bind (outcome calls)
+              (request-outcome
+               "GET" "http://127.0.0.1:8991/foo?x=1#frag"
+               :version :1.1 :proxy proxy :keep-alive nil
+               :follow-redirects nil :timeout 3)
+            (is (equal '(:response 200 "ok") outcome) "~S" outcome)
+            (is (= 1 calls)))
+          (multiple-value-bind (outcome calls)
+              (request-outcome
+               "GET" "http://example.com/path"
+               :version :1.1 :proxy proxy :keep-alive nil
+               :follow-redirects nil :timeout 3)
+            (is (equal '(:response 200 "ok") outcome) "~S" outcome)
+            (is (= 1 calls)))
+          (let ((reqs (reverse seen)))
+            (is (= 2 (length reqs)))
+            (let ((first-req (first reqs))
+                  (second-req (second reqs)))
+              (is (string= "http://127.0.0.1:8991/foo?x=1"
+                           (getf first-req :target)))
+              (is (string= "127.0.0.1:8991" (getf first-req :host)))
+              (is (string= "Basic dXNlcjpwYXNz"
+                           (getf first-req :proxy-auth)))
+              (is (string= "http://example.com/path"
+                           (getf second-req :target)))
+              (is (string= "example.com" (getf second-req :host)))
+              (is (string= "Basic dXNlcjpwYXNz"
+                           (getf second-req :proxy-auth))))))))))
+
+(test proxy-cookie-jar-and-pool-keyed-separately
+  "Behind HTTP_PROXY the pool key is the proxy endpoint while the cookie jar
+is keyed by the target host: requests to different target hosts reuse the
+proxy connection without leaking one origin's cookie to another."
+  (with-raw-loop
+    (let ((seen nil))
+      (multiple-value-bind (port requests-fn accepted-fn)
+          (raw-keepalive-proxy-server
+           (lambda (conn text head)
+             (declare (ignore conn text))
+             (let ((host (request-header head "host"))
+                   (target (request-path head)))
+               (push (list :host host
+                           :target target
+                           :cookie (request-header head "cookie"))
+                     seen)
+               (http1-response
+                "200 OK"
+                (append (list (cons "Content-Length" "2"))
+                        (when (search "/set" target)
+                          (list (cons "Set-Cookie" "a=1; Path=/"))))
+                "ok"))))
+        (let ((proxy (format nil "http://127.0.0.1:~A" port))
+              (jar (make-hash-table :test 'equal)))
+          (dolist (url '("http://a.test/set"
+                         "http://a.test/two"
+                         "http://b.test/other"
+                         "http://a.test/again"))
+            (multiple-value-bind (outcome calls)
+                (request-outcome
+                 "GET" url
+                 :version :1.1 :proxy proxy :cookie-jar jar
+                 :keep-alive t :follow-redirects nil :timeout 3)
+              (is (equal '(:response 200 "ok") outcome)
+                  "~A ~S" url outcome)
+              (is (= 1 calls))))
+          (let ((reqs (reverse seen)))
+            (is (= 4 (length reqs)))
+            (is (string= "a.test" (getf (nth 0 reqs) :host)))
+            (is (string= "a.test" (getf (nth 1 reqs) :host)))
+            (is (null (getf (nth 0 reqs) :cookie)))
+            (is (string= "a=1" (getf (nth 1 reqs) :cookie)))
+            (is (string= "b.test" (getf (nth 2 reqs) :host)))
+            (is (null (getf (nth 2 reqs) :cookie)))
+            (is (string= "a.test" (getf (nth 3 reqs) :host)))
+            (is (string= "a=1" (getf (nth 3 reqs) :cookie)))
+            (is (string= "http://a.test/set"
+                         (getf (nth 0 reqs) :target)))
+            (is (string= "http://b.test/other"
+                         (getf (nth 2 reqs) :target))))
+          (is (= 1 (funcall accepted-fn))
+              "the same proxy connection should serve every target host"))))))
+
+;;; ---- HTTPS CONNECT proxy ----
+
+(test https-connect-proxy-auth-all-versions
+  "HTTPS over an HTTP CONNECT proxy with credentials works for :1.1, :2 and
+:auto: the CONNECT names the target authority and carries proxy auth, the
+tunnel forwards TLS, and the origin sees the target Host, not the proxy."
+  (with-raw-loop
+    (dolist (version '(:1.1 :2 :auto))
+      (cl-cht:cht-clrhash balkort::*negotiated-version*)
+      (cl-cht:cht-clrhash balkort::*alt-svc*)
+      (let ((seen nil))
+        (let* ((app (start-tls-app
+                     (lambda (env)
+                       (push (capture-request env) seen)
+                       (list 200 (list :content-type "text/plain")
+                             (list "ok")))))
+               (target-port (tls-app-port app)))
+          (multiple-value-bind (proxy-port requests-fn)
+              (raw-connect-proxy target-port)
+            (let* ((proxy-url (format nil "http://puser:ppass@127.0.0.1:~A"
+                                      proxy-port))
+                   (target-url (format nil "https://127.0.0.1:~A/via-tunnel"
+                                       target-port)))
+              (multiple-value-bind (outcome calls)
+                  (request-outcome
+                   "GET" target-url
+                   :version version :proxy proxy-url
+                   :follow-redirects nil :timeout 4)
+                (is (equal '(:response 200 "ok") outcome)
+                    "~A outcome ~S" version outcome)
+                (is (= 1 calls)))
+              (let ((connect-head (first (funcall requests-fn)))
+                    (req (first seen)))
+                (is (not (null connect-head)))
+                (is (search (format nil "CONNECT 127.0.0.1:~A HTTP/1.1"
+                                    target-port)
+                            connect-head))
+                (is (search (format nil "Host: 127.0.0.1:~A" target-port)
+                            connect-head))
+                (is (search "Proxy-Authorization: Basic cHVzZXI6cHBhc3M="
+                            connect-head))
+                (is (not (null req)))
+                (is (string= (format nil "127.0.0.1:~A" target-port)
+                             (getf req :host)))
+                (is (null (getf req :proxy-auth)))))))))))
+
+(test https-connect-proxy-refusal-errors
+  "A 407 refusal of CONNECT reaches ON-ERROR for :1.1, :2 and :auto and never
+runs ON-RESPONSE."
+  (with-raw-loop
+    (let ((seen nil))
+      (multiple-value-bind (proxy-port requests-fn)
+          (raw-connect-proxy 443 :refuse t)
+        (declare (ignore requests-fn))
+        (let ((proxy-url (format nil "http://127.0.0.1:~A" proxy-port)))
+          (dolist (version '(:1.1 :2 :auto))
+            (multiple-value-bind (outcome calls)
+                (request-outcome
+                 "GET" "https://127.0.0.1:4443/refused"
+                 :version version :proxy proxy-url
+                 :follow-redirects nil :timeout 2)
+              (is (consp outcome))
+              (is (eq :error (first outcome))
+                  "~A refusal outcome ~S" version outcome)
+              (is (= 1 calls))
+              (is (search "refused CONNECT"
+                          (princ-to-string (second outcome)))))))))))
+
+(test https-proxy-env-selection-and-no-proxy-bypass
+  "HTTPS uses HTTPS_PROXY (not HTTP_PROXY) through the CONNECT path, and
+NO_PROXY bypasses the environment proxy and connects directly. Environment
+values are restored afterwards."
+  (with-raw-loop
+    (let* ((app (start-tls-app
+                 (lambda (env)
+                   (declare (ignore env))
+                   (list 200 (list :content-type "text/plain")
+                         (list "direct-ok")))))
+           (target-port (tls-app-port app))
+           (target-url (format nil "https://127.0.0.1:~A/env" target-port)))
+      (multiple-value-bind (proxy-port requests-fn)
+          (raw-connect-proxy target-port)
+        (with-env-vars (("HTTP_PROXY" "http://wrong.invalid:1")
+                        ("http_proxy" nil)
+                        ("HTTPS_PROXY"
+                         (format nil "http://envuser:envpass@127.0.0.1:~A"
+                                 proxy-port))
+                        ("https_proxy" nil)
+                        ("ALL_PROXY" nil)
+                        ("all_proxy" nil)
+                        ("NO_PROXY" nil)
+                        ("no_proxy" nil))
+          (multiple-value-bind (outcome calls)
+              (request-outcome
+               "GET" target-url :version :auto
+               :follow-redirects nil :timeout 4)
+            (is (equal '(:response 200 "direct-ok") outcome) "~S" outcome)
+            (is (= 1 calls)))
+          (let ((connects (funcall requests-fn)))
+            (is (= 1 (length connects)))
+            (is (search "Proxy-Authorization: Basic ZW52dXNlcjplbnZwYXNz"
+                        (first connects)))))
+        ;; NO_PROXY must bypass the proxy and connect straight to the origin.
+        (with-env-vars (("HTTP_PROXY" "http://wrong.invalid:1")
+                        ("http_proxy" nil)
+                        ("HTTPS_PROXY"
+                         (format nil "http://127.0.0.1:~A" proxy-port))
+                        ("https_proxy" nil)
+                        ("NO_PROXY" "127.0.0.1")
+                        ("no_proxy" nil))
+          (multiple-value-bind (outcome calls)
+              (request-outcome
+               "GET" target-url :version :auto
+               :follow-redirects nil :timeout 4)
+            (is (equal '(:response 200 "direct-ok") outcome) "~S" outcome)
+            (is (= 1 calls)))
+          (is (= 1 (length (funcall requests-fn)))
+              "NO_PROXY bypass must not use the proxy"))))))
+
+;;; ---- HTTPS/1.1 connection pooling ----
+
+(test h1-https-pooling-and-close
+  "HTTPS/1.1 reuses an idle TLS connection for sequential keep-alive requests
+(:1.1 and :auto); Connection: close and :keep-alive nil open a new connection."
+  (with-raw-loop
+    ;; Direct :1.1 pool: same server-side remote port for both requests.
+    (let ((ports-seen nil))
+      (let ((app (start-tls-app
+                  (lambda (env)
+                    (push (getf env :remote-port) ports-seen)
+                    (list 200 (list :content-type "text/plain")
+                          (list "ok")))
+                  :alpn '("http/1.1"))))
+        (let ((url (format nil "https://127.0.0.1:~A/" (tls-app-port app))))
+          (dotimes (i 2)
+            (multiple-value-bind (outcome calls)
+                (request-outcome "GET" url :version :1.1
+                                 :keep-alive t :follow-redirects nil
+                                 :timeout 3)
+              (is (equal '(:response 200 "ok") outcome) "~S" outcome)
+              (is (= 1 calls)))))
+        (is (= 2 (length ports-seen)))
+        (is (= 1 (length (remove-duplicates ports-seen))))))
+    ;; :auto selecting HTTP/1.1 pools it too.
+    (cl-cht:cht-clrhash balkort::*negotiated-version*)
+    (let ((ports-seen nil))
+      (let ((app (start-tls-app
+                  (lambda (env)
+                    (push (getf env :remote-port) ports-seen)
+                    (list 200 (list :content-type "text/plain")
+                          (list "ok")))
+                  :alpn '("http/1.1"))))
+        (let ((url (format nil "https://127.0.0.1:~A/" (tls-app-port app))))
+          (dotimes (i 2)
+            (multiple-value-bind (outcome calls)
+                (request-outcome "GET" url :version :auto
+                                 :keep-alive t :follow-redirects nil
+                                 :timeout 3)
+              (is (equal '(:response 200 "ok") outcome) "~S" outcome)
+              (is (= 1 calls)))))
+        (is (= 2 (length ports-seen)))
+        (is (= 1 (length (remove-duplicates ports-seen))))))
+    ;; Response Connection: close is not pooled.
+    (let ((answers 0))
+      (let ((server (raw-tls-h1-server
+                     (lambda (conn head srv)
+                       (declare (ignore head))
+                       (incf answers)
+                       (cl-pnet-tls-server:tls-server-send
+                        srv conn
+                        (bytes (http1-response
+                                "200 OK"
+                                (list (cons "Content-Length" "2")
+                                      (cons "Connection" "close"))
+                                "ok")))
+                       :close))))
+        (let ((url (format nil "https://127.0.0.1:~A/"
+                           (tls-h1-server-port server))))
+          (dotimes (i 2)
+            (multiple-value-bind (outcome calls)
+                (request-outcome "GET" url :version :1.1
+                                 :keep-alive t :follow-redirects nil
+                                 :timeout 3)
+              (is (equal '(:response 200 "ok") outcome) "~S" outcome)
+              (is (= 1 calls)))))
+        (is (= 2 answers))))
+    ;; :keep-alive nil never pools.
+    (let ((ports-seen nil))
+      (let ((app (start-tls-app
+                  (lambda (env)
+                    (push (getf env :remote-port) ports-seen)
+                    (list 200 (list :content-type "text/plain")
+                          (list "ok")))
+                  :alpn '("http/1.1"))))
+        (let ((url (format nil "https://127.0.0.1:~A/" (tls-app-port app))))
+          (dotimes (i 2)
+            (multiple-value-bind (outcome calls)
+                (request-outcome "GET" url :version :1.1
+                                 :keep-alive nil :follow-redirects nil
+                                 :timeout 3)
+              (is (equal '(:response 200 "ok") outcome) "~S" outcome)
+              (is (= 1 calls)))))
+        (is (= 2 (length ports-seen)))
+        (is (= 2 (length (remove-duplicates ports-seen))))))))
+
+;;; ---- URL errors, fallback addresses and response limits ----
+
+(defun outcome-without-sync-error (method url version)
+  "Run REQUEST-OUTCOME, returning (values SYNC-ERROR RESULT CALLS)."
+  (let ((sync nil) (result nil) (calls 0))
+    (handler-case
+        (multiple-value-bind (r c)
+            (request-outcome method url :version version :timeout 1)
+          (setf result r calls c))
+      (error (e) (setf sync e)))
+    (values sync result calls)))
+
+(test url-and-request-building-errors-reach-on-error
+  "Malformed URLs and request-building errors reach ON-ERROR instead of
+escaping synchronously from HTTP/1.1, HTTP/2, :AUTO, HTTP/3 and WebSocket."
+  (with-raw-loop
+    (dolist (version '(:1.1 :2 :auto :3))
+      (dolist (url '("http://127.0.0.1:99999/" "http:///"))
+        (multiple-value-bind (sync result calls)
+            (outcome-without-sync-error "GET" url version)
+          (is (null sync) "~A ~A signalled ~A" version url sync)
+          (is (consp result) "~A ~A no callback" version url)
+          (is (eq :error (first result)) "~A ~A outcome ~S" version url result)
+          (is (= 1 calls) "~A ~A calls ~S" version url calls))))
+    ;; HTTP/1.1 request-building validation reports through ON-ERROR.
+    (multiple-value-bind (port accepted closed)
+        (stalling-tcp-listener)
+      (declare (ignore accepted closed))
+      (let ((sync nil) (result nil))
+        (handler-case
+            (balkort:http-request
+             "GET" (format nil "http://127.0.0.1:~A/" port)
+             :version :1.1 :timeout 1 :follow-redirects nil
+             :headers (list (cons "X-Bad"
+                                  (format nil "bad~Cvalue" #\Return)))
+             :on-response (lambda (&rest a)
+                            (declare (ignore a))
+                            (setf result :response))
+             :on-error (lambda (e) (setf result (list :error e))))
+          (error (e) (setf sync e)))
+        (is (null sync) "request building signalled ~A" sync)
+        (is (wait-until (lambda () result) 2))
+        (is (and (consp result) (eq :error (first result))) "~S" result)
+        (is (search "invalid HTTP header value"
+                    (princ-to-string (second result))))))
+    ;; WebSocket parse errors go to ON-ERROR and the call returns NIL.
+    (let ((sync nil) (errs nil) (ws :unset))
+      (handler-case
+          (setf ws (balkort.websocket:websocket-connect
+                    "http://127.0.0.1:99999/" :version :h1 :timeout 1
+                    :on-error (lambda (&rest args) (push args errs))))
+        (error (e) (setf sync e)))
+      (is (null sync) "websocket parse signalled ~A" sync)
+      (is (null ws))
+      (is (= 1 (length errs))))
+    ;; A malformed Location on a redirect reaches ON-ERROR, not a signal.
+    (let* ((bad (format nil "http://127.0.0.1:99999/next"))
+           (response (bytes (http1-response
+                             "302 Found"
+                             (list (cons "Location" bad)
+                                   (cons "Content-Length" "0")
+                                   (cons "Connection" "close"))
+                             "")))
+           (port (raw-h1-server (raw-h1-responder response))))
+      (dolist (version '(:1.1 :auto))
+        (multiple-value-bind (sync result calls)
+            (outcome-without-sync-error
+             "GET" (format nil "http://127.0.0.1:~A/start" port) version)
+          (is (null sync) "~A bad Location signalled ~A" version sync)
+          (is (consp result))
+          (is (eq :error (first result)) "~A ~S" version result)
+          (is (= 1 calls)))))
+    ;; The HTTP/2 redirect path does the same.
+    (let ((app (lambda (env)
+                 (declare (ignore env))
+                 (list 302
+                       (list :location "http://127.0.0.1:99999/next")
+                       nil))))
+      (let ((server (start-tls-app app :alpn '("h2"))))
+        (let ((url (format nil "https://127.0.0.1:~A/start"
+                           (tls-app-port server))))
+          (multiple-value-bind (sync result calls)
+              (outcome-without-sync-error "GET" url :2)
+            (is (null sync) "h2 bad Location signalled ~A" sync)
+            (is (consp result))
+            (is (eq :error (first result)) "~S" result)
+            (is (= 1 calls))))))))
+
+(test address-fallback-and-single-timeout
+  "A resolver returning a refused address then a stalled one falls back
+within the same single timeout for HTTP/1.1, HTTP/2 and :AUTO."
+  (with-raw-loop
+    (dolist (version '(:1.1 :2 :auto))
+      (multiple-value-bind (port accepted closed)
+          (stalling-tcp-listener)
+        (declare (ignore accepted))
+        (let ((result nil)
+              (start (get-internal-real-time)))
+          (balkort:http-request
+           "GET" (format nil "http://stall.invalid:~A/" port)
+           :version version :timeout 0.3 :follow-redirects nil
+           :resolver (lambda (host ok err)
+                       (declare (ignore host err))
+                       (funcall ok '("127.0.0.2" "127.0.0.1")))
+           :on-response (lambda (&rest args)
+                          (declare (ignore args))
+                          (setf result :response))
+           :on-error (lambda (e) (setf result (list :error e))))
+          (is (wait-until (lambda () result) 2)
+              "~A stalled without a timeout" version)
+          (is (consp result) "~A got ~S" version result)
+          (is (search "timeout"
+                      (string-downcase (princ-to-string (second result))))
+              "~A error ~S" version result)
+          (is (< (- (get-internal-real-time) start)
+                 (* 2 internal-time-units-per-second))
+              "~A took too long" version)
+          (is (wait-until (lambda () (>= (funcall closed) 1)) 1)
+              "~A left the stalled connection open" version))))))
+
+(test h1-response-limits-fail-cleanly-on-wire
+  "Oversized response lines, header counts, chunk lines, trailers and body
+limits reach ON-ERROR over a real socket and close the connection."
+  (with-raw-loop
+    (labels ((run-limit (response &key body-limit)
+               (multiple-value-bind (port closed accepted)
+                   (raw-h1-send-and-count-close response)
+                 (declare (ignore accepted))
+                 (let ((result nil)
+                       (url (format nil "http://127.0.0.1:~A/" port)))
+                   (if body-limit
+                       (balkort.http1:http1-request
+                        "GET" url
+                        :timeout 2 :follow-redirects nil :keep-alive t
+                        :body-limit body-limit
+                        :on-response (lambda (&rest a)
+                                       (declare (ignore a))
+                                       (setf result :response))
+                        :on-error (lambda (e) (setf result (list :error e))))
+                       (balkort:http-request
+                        "GET" url
+                        :version :1.1 :timeout 2 :follow-redirects nil
+                        :keep-alive t
+                        :on-response (lambda (&rest a)
+                                       (declare (ignore a))
+                                       (setf result :response))
+                        :on-error (lambda (e) (setf result (list :error e)))))
+                   (wait-until (lambda () result) 3)
+                   (wait-until (lambda () (>= (funcall closed) 1)) 1)
+                   (values result (funcall closed)))))
+             (check-limit (name response expected &key body-limit)
+               (multiple-value-bind (result closed)
+                   (run-limit response :body-limit body-limit)
+                 (is (consp result) "~A no outcome" name)
+                 (is (eq :error (first result)) "~A outcome ~S" name result)
+                 (is (search expected
+                             (princ-to-string (second result)))
+                     "~A error ~S" name result)
+                 (is (>= closed 1) "~A left the connection open" name))))
+      (check-limit
+       "long response line"
+       (concatenate 'string "HTTP/1.1 200 OK" +crlf+
+                    "X-Long: " (make-string 9000 :initial-element #\x)
+                    +crlf+ "Content-Length: 0" +crlf+ +crlf+)
+       "line exceeds")
+      (check-limit
+       "too many response headers"
+       (with-output-to-string (s)
+         (format s "HTTP/1.1 200 OK~A" +crlf+)
+         (dotimes (i 130)
+           (format s "X-N-~D: v~A" i +crlf+))
+         (format s "Content-Length: 0~A~A" +crlf+ +crlf+))
+       "too many headers")
+      (check-limit
+       "too long chunk-size line"
+       (concatenate 'string "HTTP/1.1 200 OK" +crlf+
+                    "Transfer-Encoding: chunked" +crlf+ +crlf+
+                    (make-string 20 :initial-element #\f) +crlf+ "x")
+       "chunk size is too long")
+      (check-limit
+       "too many trailers"
+       (with-output-to-string (s)
+         (format s "HTTP/1.1 200 OK~ATransfer-Encoding: chunked~A~A0~A"
+                 +crlf+ +crlf+ +crlf+ +crlf+)
+         (dotimes (i 130)
+           (format s "X-T-~D: v~A" i +crlf+))
+         (format s "~A" +crlf+))
+       "too many trailers")
+      (check-limit
+       "chunked body over :BODY-LIMIT"
+       (concatenate 'string "HTTP/1.1 200 OK" +crlf+
+                    "Transfer-Encoding: chunked" +crlf+ +crlf+
+                    "14" +crlf+ (make-string 20 :initial-element #\z)
+                    +crlf+ "0" +crlf+ +crlf+)
+       "body exceeds" :body-limit 10))))
+
+(test h1-retry-policy-and-stale-connection
+  "Stale pooled connections are resent only for safe methods and :RETRIES
+never repeats POST."
+  (with-raw-loop
+    ;; Safe GET on a stale pooled connection opens a fresh connection.
+    (multiple-value-bind (port accepted requests)
+        (stale-h1-server)
+      (multiple-value-bind (outcome calls)
+          (request-outcome "GET" (format nil "http://127.0.0.1:~A/one" port)
+                           :version :1.1 :follow-redirects nil :timeout 3)
+        (is (equal '(:response 200 "ok") outcome) "~S" outcome)
+        (is (= 1 calls)))
+      (multiple-value-bind (outcome calls)
+          (request-outcome "GET" (format nil "http://127.0.0.1:~A/two" port)
+                           :version :1.1 :follow-redirects nil :timeout 3)
+        (is (equal '(:response 200 "fresh") outcome) "~S" outcome)
+        (is (= 1 calls)))
+      (is (= 2 (funcall accepted)))
+      (is (= 3 (funcall requests))))
+    ;; POST on a stale pooled connection fails without a resend.
+    (multiple-value-bind (port accepted requests)
+        (stale-h1-server)
+      (multiple-value-bind (outcome calls)
+          (request-outcome "GET" (format nil "http://127.0.0.1:~A/one" port)
+                           :version :1.1 :follow-redirects nil :timeout 3)
+        (is (equal '(:response 200 "ok") outcome))
+        (is (= 1 calls)))
+      (multiple-value-bind (outcome calls)
+          (request-outcome "POST" (format nil "http://127.0.0.1:~A/two" port)
+                           :version :1.1 :follow-redirects nil :timeout 3
+                           :body "payload")
+        (is (consp outcome))
+        (is (eq :error (first outcome)) "POST was resent: ~S" outcome)
+        (is (= 1 calls)))
+      (is (= 1 (funcall accepted)))
+      (is (= 2 (funcall requests)))
+      (sleep 0.2)
+      (is (= 1 (funcall accepted))))
+    ;; Fresh connection failures: POST is never retried even with :RETRIES.
+    (multiple-value-bind (port accepted)
+        (flaky-h1-server)
+      (multiple-value-bind (outcome calls)
+          (request-outcome "POST" (format nil "http://127.0.0.1:~A/" port)
+                           :version :1.1 :follow-redirects nil :timeout 3
+                           :retries 2 :body "payload")
+        (is (consp outcome))
+        (is (eq :error (first outcome)))
+        (is (= 1 calls)))
+      (sleep 1.3)
+      (is (= 1 (funcall accepted)) "POST was retried"))
+    ;; A safe GET is retried when :RETRIES allows it.
+    (multiple-value-bind (port accepted)
+        (flaky-h1-server)
+      (multiple-value-bind (outcome calls)
+          (request-outcome "GET" (format nil "http://127.0.0.1:~A/" port)
+                           :version :1.1 :follow-redirects nil :timeout 4
+                           :retries 1)
+        (is (equal '(:response 200 "ok") outcome) "~S" outcome)
+        (is (= 1 calls)))
+      (is (= 2 (funcall accepted))))))
+
+;;; ---- HTTP/2 stale and retry policy ----
+
+(defun stale-h2-server (&key (fresh-responds t))
+  "First connection answers the first request \"ok\", then closes on the next
+request. Later connections answer \"fresh\" (or close unanswered when
+FRESH-RESPONDS is NIL). Returns (values port accepted-fn requests-fn)."
+  (let ((accepted 0) (requests 0) (conns nil))
+    (let* ((port
+             (raw-h2-server
+              (make-h2-accumulator
+               (lambda (srv conn frames)
+                 (let ((close nil))
+                   (unless (member conn conns :test #'eq)
+                     (push conn conns)
+                     (incf accepted))
+                   (dolist (f frames)
+                     (when (= (getf f :type) balkort.h2:+frame-headers+)
+                       (incf requests)
+                       (let ((sid (getf f :stream-id)))
+                         (cond
+                           ((= accepted 1)
+                            (if (= requests 1)
+                                (send-h2-response srv conn sid "ok")
+                                (setf close t)))
+                           (fresh-responds
+                            (send-h2-response srv conn sid "fresh"))))))
+                   (when close :close)))))))
+      (values port
+              (lambda () accepted)
+              (lambda () requests)))))
+
+(test h2-retry-policy-and-stale-connection
+  "HTTP/2 resends a safe request on a fresh connection when a pooled one is
+stale, and never repeats POST on stale pooled connections or connection
+failures."
+  (with-raw-loop
+    ;; Safe GET on a stale pooled HTTP/2 connection.
+    (multiple-value-bind (port accepted requests)
+        (stale-h2-server)
+      (let ((one (format nil "https://127.0.0.1:~A/one" port))
+            (two (format nil "https://127.0.0.1:~A/two" port)))
+        (multiple-value-bind (outcome calls)
+            (request-outcome "GET" one :version :2 :verify nil
+                             :follow-redirects nil :timeout 3)
+          (is (equal '(:response 200 "ok") outcome) "~S" outcome)
+          (is (= 1 calls)))
+        (multiple-value-bind (outcome calls)
+            (request-outcome "GET" two :version :2 :verify nil
+                             :follow-redirects nil :timeout 5)
+          (is (equal '(:response 200 "fresh") outcome) "~S" outcome)
+          (is (= 1 calls)))
+        (is (= 2 (funcall accepted)))
+        (is (= 3 (funcall requests)))))
+    ;; POST on a stale pooled HTTP/2 connection must not be resent.
+    (multiple-value-bind (port accepted requests)
+        (stale-h2-server)
+      (let ((one (format nil "https://127.0.0.1:~A/one" port))
+            (two (format nil "https://127.0.0.1:~A/two" port)))
+        (multiple-value-bind (outcome calls)
+            (request-outcome "GET" one :version :2 :verify nil
+                             :follow-redirects nil :timeout 3)
+          (is (equal '(:response 200 "ok") outcome))
+          (is (= 1 calls)))
+        (multiple-value-bind (outcome calls)
+            (request-outcome "POST" two :version :2 :verify nil
+                             :follow-redirects nil :timeout 4 :retries 2
+                             :body "payload")
+          (is (consp outcome))
+          (is (eq :error (first outcome)) "POST was resent: ~S" outcome)
+          (is (= 1 calls)))
+        (is (= 1 (funcall accepted)))
+        (is (= 2 (funcall requests)))
+        (sleep 0.2)
+        (is (= 1 (funcall accepted)))))
+    ;; Fresh connection failures: POST not retried, GET retried when allowed.
+    (multiple-value-bind (port accepted)
+        (closing-tcp-listener)
+      (let ((url (format nil "https://127.0.0.1:~A/" port)))
+        (multiple-value-bind (outcome calls)
+            (request-outcome "POST" url :version :2 :verify nil
+                             :follow-redirects nil :timeout 4 :retries 2
+                             :body "payload")
+          (is (consp outcome))
+          (is (eq :error (first outcome)))
+          (is (= 1 calls)))
+        (sleep 1.2)
+        (is (= 1 (funcall accepted)) "H2 POST retried on connection failure")))
+    (multiple-value-bind (port accepted)
+        (closing-tcp-listener)
+      (let ((url (format nil "https://127.0.0.1:~A/" port)))
+        (multiple-value-bind (outcome calls)
+            (request-outcome "GET" url :version :2 :verify nil
+                             :follow-redirects nil :timeout 5 :retries 1)
+          (is (consp outcome))
+          (is (eq :error (first outcome)))
+          (is (= 1 calls)))
+        (is (= 2 (funcall accepted))
+            "H2 GET did not retry on connection failure")))))

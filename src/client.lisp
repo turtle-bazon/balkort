@@ -25,41 +25,6 @@
 (defun %origin-key (host port)
   (format nil "~A:~A" host port))
 
-(defun %url-parts (url)
-  "Return (values SCHEME HOST PORT PATH), PATH including any query string."
-  (let ((scheme "http")
-        (rest url))
-    (when (search "://" url)
-      (setf scheme (string-downcase (subseq url 0 (search "://" url)))
-            rest (subseq url (+ (search "://" url) 3))))
-    (let* ((slash (position #\/ rest))
-           (hostport (if slash (subseq rest 0 slash) rest))
-           (path (if slash (subseq rest slash) "/"))
-           (colon (position #\: hostport))
-           (host (if colon (subseq hostport 0 colon) hostport))
-           (port (if colon
-                     (parse-integer (subseq hostport (1+ colon)))
-                     (if (string= scheme "https") 443 80))))
-      (values scheme host port (if (string= path "") "/" path)))))
-
-(defun %resolve-location (base location)
-  "LOCATION from a redirect, absolute, or resolved against BASE."
-  (cond
-    ((search "://" location) location)
-    (t
-     (multiple-value-bind (scheme host port path) (%url-parts base)
-       (cond
-         ((and (>= (length location) 2)
-               (char= (aref location 0) #\/)
-               (char= (aref location 1) #\/))
-          (format nil "~A:~A" scheme location))
-         ((and (plusp (length location)) (char= (aref location 0) #\/))
-          (format nil "~A://~A:~A~A" scheme host port location))
-         (t
-          (let* ((slash (position #\/ path :from-end t))
-                 (dir (if slash (subseq path 0 (1+ slash)) "/")))
-            (format nil "~A://~A:~A~A~A" scheme host port dir location))))))))
-
 (defun %trim-space (string)
   (string-trim '(#\Space #\Tab) string))
 
@@ -118,7 +83,15 @@
       entry)))
 
 (defun %alt-url (path alt)
-  (format nil "https://~A:~A~A" (first alt) (second alt) path))
+  (format nil "https://~A:~A~A"
+          (balkort.url:format-host (first alt))
+          (second alt)
+          path))
+
+(defun %default-ca-certificates (ca-certificates)
+  (or ca-certificates
+      (probe-file "/etc/ssl/certs/ca-certificates.crt")
+      (probe-file "/etc/pki/tls/certs/ca-bundle.crt")))
 
 (defun %dispatch (version method url &key headers body on-response on-error
                                    timeout cookie-jar verify on-data proxy
@@ -164,229 +137,527 @@
                                   :resolver resolver
                                   :raw-response-body raw-response-body))))
 
-(defun %auto-https (method url &key headers body on-response on-error timeout
+;;; ---- shared auto request state ----
+
+(defstruct %auto-state
+  timer
+  (settled nil)
+  owner
+  handle
+  timeout
+  on-response
+  on-error
+  cookie-jar
+  verify
+  on-data
+  proxy
+  keep-alive
+  follow-redirects
+  retries
+  ca-certificates
+  server-name
+  resolver
+  raw-response-body)
+
+(defun %auto-stopped-p (state)
+  (or (%auto-state-settled state)
+      (and (%auto-state-handle state)
+           (balkort.http1:request-handle-cancelled
+            (%auto-state-handle state)))))
+
+(defun %auto-stop-timer (state)
+  (let ((timer (%auto-state-timer state)))
+    (when timer
+      (setf (%auto-state-timer state) nil)
+      (ignore-errors (cl-pnet:timer-stop timer)))))
+
+(defun %auto-clear-abort (state)
+  (let ((handle (%auto-state-handle state)))
+    (when handle
+      (setf (balkort.http1::request-handle-abort handle) nil))))
+
+(defun %auto-finish-response (state status headers body)
+  (unless (%auto-stopped-p state)
+    (setf (%auto-state-settled state) t)
+    (%auto-stop-timer state)
+    (%auto-clear-abort state)
+    (let ((on-response (%auto-state-on-response state)))
+      (when on-response
+        (funcall on-response status headers body)))))
+
+(defun %auto-fail (state reason)
+  (unless (%auto-stopped-p state)
+    (setf (%auto-state-settled state) t)
+    (%auto-stop-timer state)
+    (%auto-clear-abort state)
+    (let ((on-error (%auto-state-on-error state)))
+      (when on-error
+        (funcall on-error reason)))))
+
+(defun %auto-timeout (state)
+  (unless (%auto-stopped-p state)
+    (setf (%auto-state-settled state) t)
+    (%auto-stop-timer state)
+    (let ((handle (%auto-state-handle state)))
+      (when handle
+        (let ((abort (balkort.http1::request-handle-abort handle)))
+          (setf (balkort.http1::request-handle-abort handle) nil)
+          (when abort (ignore-errors (funcall abort)))))
+      (let ((on-error (%auto-state-on-error state)))
+        (when on-error
+          (funcall on-error
+                   (make-condition 'simple-error
+                                   :format-control "request timeout"))))
+      (when handle
+        (setf (balkort.http1:request-handle-cancelled handle) t)))))
+
+(defun %auto-on-response (state method url headers body max-redirects
+                          origin host status resp-headers resp-body)
+  (unless (%auto-stopped-p state)
+    (%note-alt-svc origin host resp-headers)
+    (let ((location (and (%auto-state-follow-redirects state)
+                         (plusp max-redirects)
+                         (member status '(301 302 303 307 308))
+                         (cdr (assoc "location" resp-headers
+                                     :test #'string-equal)))))
+      (if location
+          (handler-case
+              (multiple-value-bind (next-method next-url next-headers next-body)
+                  (balkort.url:next-redirect-request
+                   status method url headers body location)
+                ;; The redirected exchange is the same request and handle.
+                (%auto-clear-abort state)
+                (%auto-request state next-method next-url
+                               :headers next-headers :body next-body
+                               :max-redirects (1- max-redirects)))
+            (error (e) (%auto-fail state e)))
+          (%auto-finish-response state status resp-headers resp-body)))))
+
+(defun %auto-response-callback (state method url headers body max-redirects
+                                origin host)
+  (lambda (status resp-headers resp-body &optional trailers)
+    (declare (ignore trailers))
+    (%auto-on-response state method url headers body max-redirects
+                       origin host status resp-headers resp-body)))
+
+(defun %auto-error-callback (state)
+  (lambda (reason)
+    (%auto-fail state reason)))
+
+;;; ---- ALT-SVC HTTP/3 attempt ----
+
+(defun %auto-try-alt (state method url scheme host port path alt
+                      headers body max-redirects proxy-url
+                      proxy-host proxy-port)
+  (let ((done nil)
+        (origin (%origin-key host port)))
+    (labels ((fallback ()
+               (unless (%auto-stopped-p state)
+                 (%auto-clear-abort state)
+                 (%auto-alpn-path state method url scheme host port path
+                                  headers body max-redirects proxy-url
+                                  proxy-host proxy-port))))
+      (balkort.http3:http3-request
+       method (%alt-url path alt)
+       :handle (%auto-state-handle state)
+       :headers headers :body body :timeout nil
+       :verify (%auto-state-verify state)
+       :ca-certificates (%auto-state-ca-certificates state)
+       :server-name (or (%auto-state-server-name state) host)
+       :resolver (%auto-state-resolver state)
+       :raw-response-body (%auto-state-raw-response-body state)
+       :on-response
+       (lambda (status resp-headers resp-body &optional trailers)
+         (declare (ignore trailers))
+         (unless (or done (%auto-stopped-p state))
+           (setf done t)
+           (%auto-on-response state method url headers body max-redirects
+                              origin host status resp-headers resp-body)))
+       :on-error
+       (lambda (reason)
+         (unless (or done (%auto-stopped-p state))
+           (setf done t)
+           ;; The advertisement did not pay off; forget it. Only a connection
+           ;; that never opened is safe to retry, because nothing reached the
+           ;; server.
+           (cl-cht:cht-remhash origin *alt-svc*)
+           (if (eq reason :connect-failed)
+               (fallback)
+               (%auto-fail state reason))))))))
+
+;;; ---- fresh ALPN connection ----
+
+(defun %auto-fresh-attempt (state method url scheme host port path
+                            headers body max-redirects
+                            proxy-url proxy-host proxy-port
+                            connect-address connect-addresses)
+  "Open one fresh connection to CONNECT-ADDRESS (the proxy when PROXY-URL is
+given), offer h2 and http/1.1 through ALPN and start the request."
+  (let ((owner (%auto-state-owner state))
+        (handle (%auto-state-handle state))
+        (pool-conn-host (if proxy-url proxy-host host))
+        (pool-conn-port (if proxy-url proxy-port port))
+        (opened nil)
+        (failed nil)
+        (tls-client nil)
+        (raw-conn nil)
+        (entry nil)
+        (handler nil))
+    (labels ((close-attempt-transport ()
+               (cond
+                 (entry
+                  (ignore-errors (balkort.http1::%h1-tls-retire entry :close t)))
+                 (tls-client
+                  (ignore-errors
+                    (cl-pnet-tls-client:tls-client-close tls-client)))
+                 (raw-conn
+                  (ignore-errors (cl-pnet:close-connection raw-conn)))))
+             (attempt-fail (e)
+               (unless (or failed opened (%auto-stopped-p state))
+                 (setf failed t)
+                 (close-attempt-transport)
+                 (if (and connect-addresses
+                          (not (%auto-stopped-p state)))
+                     (%auto-fresh-attempt
+                      state method url scheme host port path headers body
+                      max-redirects proxy-url proxy-host proxy-port
+                      (first connect-addresses) (rest connect-addresses))
+                     (%auto-fail state e))))
+             (abort-attempt ()
+               (close-attempt-transport))
+             (dispatch-data (data)
+               (cond
+                 (entry
+                  (balkort.http1::%h1-tls-on-data entry data))
+                 (handler
+                  (funcall handler :data data))))
+             (dispatch-error (e)
+               (cond
+                 (entry
+                  (balkort.http1::%h1-tls-on-error entry e))
+                 (handler
+                  (funcall handler :error e))
+                 (t (attempt-fail e))))
+             (dispatch-close (reason)
+               (cond
+                 (entry
+                  (balkort.http1::%h1-tls-on-close entry reason))
+                 (handler
+                  (funcall handler :close reason))
+                 (t
+                  (unless (or failed opened)
+                    (attempt-fail
+                     (make-condition
+                      'simple-error :format-control "connection closed"))))))
+             (on-open (client alpn)
+               (setf opened t
+                     tls-client client)
+               (cond
+                 ((or (%auto-stopped-p state) failed)
+                  (ignore-errors
+                    (cl-pnet-tls-client:tls-client-close client)))
+                 (t
+                  (handler-case
+                      (let* ((version (if (string-equal alpn "h2") :2 :1.1))
+                             (origin (%origin-key host port)))
+                        (setf (cl-cht:cht-gethash origin *negotiated-version*)
+                              version)
+                        (let ((response-cb
+                                (%auto-response-callback
+                                 state method url headers body max-redirects
+                                 origin host))
+                              (error-cb (%auto-error-callback state)))
+                          (if (eq version :2)
+                              (let ((balkort.http1:*request-handle* handle)
+                                    (balkort.http1::*pool-owner* owner))
+                                (setf handler
+                                      (balkort.http2:http2-request-on-client
+                                       client method host port path
+                                       :headers headers :body body
+                                       :on-response response-cb
+                                       :on-error error-cb
+                                       :on-data (%auto-state-on-data state)
+                                       :timeout nil
+                                       :cookie-jar (%auto-state-cookie-jar state)
+                                       :verify (%auto-state-verify state)
+                                       :ca-certificates
+                                       (%auto-state-ca-certificates state)
+                                       :server-name (%auto-state-server-name state)
+                                       :follow-redirects nil :max-redirects 0
+                                       :retries 0
+                                       :raw-response-body
+                                       (%auto-state-raw-response-body state)
+                                       :proxy-url proxy-url
+                                       :conn-host pool-conn-host
+                                       :conn-port pool-conn-port)))
+                              (let* ((pool-key
+                                       (balkort.http1::%https-pool-key
+                                        (%auto-state-server-name state) host port
+                                        (%auto-state-verify state)
+                                        (%auto-state-ca-certificates state)
+                                        proxy-url))
+                                     (new-entry
+                                       (balkort.http1::%make-h1-tls-entry
+                                        :key pool-key :owner owner))
+                                     (settled-early nil)
+                                     (h1-handler nil))
+                                (setf entry new-entry
+                                      (balkort.http1::h1-tls-entry-client entry)
+                                      client)
+                                (let ((balkort.http1::*pool-owner* owner))
+                                  (setf h1-handler
+                                        (balkort.http1:http1-request-on-client
+                                         client method host port path
+                                         :headers headers :body body
+                                         :on-response response-cb
+                                         :on-error error-cb
+                                         :on-data (%auto-state-on-data state)
+                                         :timeout nil
+                                         :cookie-jar (%auto-state-cookie-jar state)
+                                         :verify (%auto-state-verify state)
+                                         :keep-alive (%auto-state-keep-alive state)
+                                         :raw-response-body
+                                         (%auto-state-raw-response-body state)
+                                         :on-settled
+                                         (lambda (reusable)
+                                           (setf settled-early t
+                                                 (balkort.http1::h1-tls-entry-handler
+                                                  entry)
+                                                 nil)
+                                           (if (and reusable
+                                                    (%auto-state-keep-alive state)
+                                                    (not (balkort.http1::h1-tls-entry-closed
+                                                          entry))
+                                                    (not (%auto-stopped-p state)))
+                                               (balkort.http1::%tls-pool-put entry)
+                                               (balkort.http1::%h1-tls-retire
+                                                entry :close t))))))
+                                (unless settled-early
+                                  (setf (balkort.http1::h1-tls-entry-handler entry)
+                                        h1-handler))))))
+                    (error (e)
+                      (setf failed t)
+                      (close-attempt-transport)
+                      (unless (%auto-stopped-p state)
+                        (%auto-fail state e)))))))
+             (tls-callbacks ()
+               (list
+                :verify-mode (if (%auto-state-verify state) :peer :none)
+                :ca-certificates
+                (when (%auto-state-verify state)
+                  (%default-ca-certificates
+                   (%auto-state-ca-certificates state)))
+                :hostname (or (%auto-state-server-name state) host)
+                :alpn '("h2" "http/1.1")
+                :timeout nil
+                :on-open #'on-open
+                :on-data (lambda (c data)
+                           (declare (ignore c))
+                           (dispatch-data data))
+                :on-error (lambda (c e)
+                            (declare (ignore c))
+                            (dispatch-error e))
+                :on-close (lambda (c r)
+                            (declare (ignore c))
+                            (dispatch-close r)))))
+      ;; Install cancellation/abort for this attempt before any I/O starts.
+      (let ((balkort.http1:*request-handle* handle))
+        (when handle
+          (balkort.http1:note-request-abort #'abort-attempt)))
+      (cond
+        ((or (%auto-stopped-p state) failed) nil)
+        (proxy-url
+         (setf raw-conn
+               (cl-pnet:tcp-connect
+                (or connect-address proxy-host) proxy-port
+                :on-connect
+                (lambda (conn)
+                  (setf raw-conn conn)
+                  (cond
+                    ((or (%auto-stopped-p state) failed)
+                     (ignore-errors (cl-pnet:close-connection conn)))
+                    (t
+                     (balkort.http1:proxy-connect-on-connection
+                      conn proxy-url host port
+                      (lambda (connection)
+                        (declare (ignore connection))
+                        (unless (or (%auto-stopped-p state) failed)
+                          (handler-case
+                              (let ((client
+                                      (apply
+                                       #'cl-pnet-tls-client:make-tls-client-on-connection
+                                       conn (tls-callbacks))))
+                                (setf tls-client client)
+                                (when (%auto-stopped-p state)
+                                  (close-attempt-transport)))
+                            (error (e) (attempt-fail e)))))
+                      (lambda (reason)
+                        (setf raw-conn nil)
+                        (attempt-fail reason))))))
+                :on-error #'attempt-fail))
+         (when (%auto-stopped-p state)
+           (close-attempt-transport)))
+        (t
+         (handler-case
+             (setf tls-client
+                   (apply #'cl-pnet-tls-client:make-tls-client
+                          connect-address port (tls-callbacks)))
+           (error (e) (attempt-fail e)))
+         (when (%auto-stopped-p state)
+           (close-attempt-transport))))
+      nil)))
+
+(defun %auto-http1-dispatch (state method url headers body max-redirects
+                              host port)
+  "Dispatch one plain-HTTP exchange for the shared AUTO request STATE."
+  (let ((balkort.http1:*request-handle* (%auto-state-handle state))
+        (balkort.http1::*pool-owner* (%auto-state-owner state))
+        (origin (%origin-key host port)))
+    (%dispatch :1.1 method url
+               :headers headers :body body
+               :on-response
+               (%auto-response-callback
+                state method url headers body max-redirects
+                origin host)
+               :on-error (%auto-error-callback state)
+               :timeout nil
+               :cookie-jar (%auto-state-cookie-jar state)
+               :verify (%auto-state-verify state)
+               :on-data (%auto-state-on-data state)
+               :proxy (%auto-state-proxy state)
+               :keep-alive (%auto-state-keep-alive state)
+               :follow-redirects nil
+               :max-redirects 0
+               :retries (%auto-state-retries state)
+               :ca-certificates (%auto-state-ca-certificates state)
+               :server-name (%auto-state-server-name state)
+               :resolver (%auto-state-resolver state)
+               :raw-response-body (%auto-state-raw-response-body state))))
+
+(defun %auto-alpn-path (state method url scheme host port path headers body
+                        max-redirects proxy-url proxy-host proxy-port)
+  (unless (%auto-stopped-p state)
+    (let* ((origin (%origin-key host port))
+           (cached (cl-cht:cht-gethash origin *negotiated-version*))
+           (conn-host (if proxy-url proxy-host host)))
+      (cond
+        ((%auto-stopped-p state) nil)
+        ((eql cached :1.1)
+         (%auto-http1-dispatch state method url headers body max-redirects
+                               host port))
+        (cached
+         (let ((balkort.http1:*request-handle* (%auto-state-handle state))
+               (balkort.http1::*pool-owner* (%auto-state-owner state)))
+           (%dispatch :2 method url
+                      :headers headers :body body
+                      :on-response
+                      (%auto-response-callback
+                       state method url headers body max-redirects
+                       origin host)
+                      :on-error (%auto-error-callback state)
+                      :timeout nil
+                      :cookie-jar (%auto-state-cookie-jar state)
+                      :verify (%auto-state-verify state)
+                      :on-data (%auto-state-on-data state)
+                      :proxy (%auto-state-proxy state)
+                      :keep-alive (%auto-state-keep-alive state)
+                      :follow-redirects nil
+                      :max-redirects 0
+                      :retries (%auto-state-retries state)
+                      :ca-certificates (%auto-state-ca-certificates state)
+                      :server-name (%auto-state-server-name state)
+                      :resolver (%auto-state-resolver state)
+                      :raw-response-body
+                      (%auto-state-raw-response-body state))))
+        ((not (burzay:numeric-address-p conn-host))
+         (burzay:resolve-host-addresses
+          conn-host
+          (lambda (addresses)
+            (unless (%auto-stopped-p state)
+              (%auto-fresh-attempt
+               state method url scheme host port path headers body
+               max-redirects proxy-url proxy-host proxy-port
+               (first addresses) (rest addresses))))
+          (lambda (e) (%auto-fail state e))
+          :resolver (%auto-state-resolver state)))
+        (t
+         (%auto-fresh-attempt
+          state method url scheme host port path headers body
+          max-redirects proxy-url proxy-host proxy-port
+          conn-host nil))))))
+
+(defun %auto-request (state method url &key headers body max-redirects)
+  (unless (%auto-stopped-p state)
+    (handler-case
+        (multiple-value-bind (scheme host port path)
+            (balkort.url:parse-url url)
+          (cond
+            ((%auto-stopped-p state) nil)
+            ((not (string-equal scheme "https"))
+             ;; A redirect may leave HTTPS for plain HTTP: the AUTO state
+             ;; still owns the timeout and redirect policy, but the exchange
+             ;; itself is HTTP/1.1 over TCP.
+             (%auto-clear-abort state)
+             (%auto-http1-dispatch state method url headers body max-redirects
+                                   host port))
+            (t
+             (let* ((proxy-url (balkort.url:proxy-for-url
+                                url (%auto-state-proxy state)))
+                    (proxy-parts
+                      (when proxy-url
+                        (multiple-value-list
+                         (balkort.url:parse-url proxy-url))))
+                    (proxy-host (nth 1 proxy-parts))
+                    (proxy-port (nth 2 proxy-parts))
+                    (origin (%origin-key host port))
+                    (alt (%alt-svc-fresh origin)))
+               (cond
+                 ((%auto-stopped-p state) nil)
+                 ;; HTTP/3 does not go through the HTTP CONNECT proxy path;
+                 ;; never bypass a configured proxy for an Alt-Svc origin.
+                 ((and alt (null (%auto-state-on-data state)) (null proxy-url))
+                  (%auto-try-alt state method url scheme host port path alt
+                                 headers body max-redirects proxy-url
+                                 proxy-host proxy-port))
+                 (t
+                  (%auto-alpn-path state method url scheme host port path
+                                   headers body max-redirects proxy-url
+                                   proxy-host proxy-port)))))))
+      (error (e) (%auto-fail state e)))))
+
+(defun %auto-start (method url &key headers body on-response on-error timeout
                                  cookie-jar verify on-data proxy keep-alive
                                  follow-redirects max-redirects retries
-                                 ca-certificates server-name connect-address
-                                 connect-addresses resolver raw-response-body
-                                 (handle *request-handle*))
-  "Negotiate the protocol, then run the request on the result.
-
-An Alt-Svc h3 alternative is tried first when fresh; if the QUIC connection
-cannot be made at all, drop the alternative and fall back to ALPN. A request
-with ON-DATA never takes it: the HTTP/3 client hands over the body only once
-complete, and a streamed answer would arrive all at the end.
-
-HANDLE is the request a cancel stops, on whichever protocol and connection
-it ends up - also after DNS, a redirect or a fallback, which run later from
-callbacks."
-  (multiple-value-bind (scheme host port path) (%url-parts url)
-    (declare (ignore scheme))
-    (when (and (null connect-address)
-               (not (burzay:numeric-address-p host)))
-      (return-from %auto-https
-        (burzay:resolve-host-addresses
-         host
-         (lambda (addresses)
-           (%auto-https method url :handle handle
-                        :headers headers :body body
-                        :on-response on-response :on-error on-error
-                        :timeout timeout :cookie-jar cookie-jar :verify verify
-                        :on-data on-data :proxy proxy :keep-alive keep-alive
-                        :follow-redirects follow-redirects
-                        :max-redirects max-redirects :retries retries
-                        :ca-certificates ca-certificates
-                        :server-name server-name
-                        :connect-address (first addresses)
-                        :connect-addresses (rest addresses)
-                        :resolver resolver
-                        :raw-response-body raw-response-body))
-         (lambda (e) (when on-error (funcall on-error e)))
-         :resolver resolver)))
-    (let* ((origin (%origin-key host port))
-           (alt (%alt-svc-fresh origin)))
-      (labels ((note-response (status resp-headers resp-body)
-                 (%note-alt-svc origin host resp-headers)
-                 (when on-response
-                   (funcall on-response status resp-headers resp-body)))
-               (wrap-response (status resp-headers resp-body &optional trailers)
-                 (declare (ignore trailers))
-                 (let ((location (and follow-redirects
-                                      (member status '(301 302 303 307 308))
-                                      (cdr (assoc "location" resp-headers
-                                                  :test #'string-equal)))))
-                   (if (and location (plusp max-redirects))
-                       (let ((next-url (%resolve-location url location))
-                             (next-method (if (= status 303) "GET" method))
-                             (next-headers (if (= status 303) nil headers))
-                             (next-body (if (= status 303) nil body)))
-                         ;; the same request, so the same handle: a
-                         ;; cancel stops the redirected exchange too
-                         (let ((*request-handle* handle))
-                           (%http-request-start next-method next-url :auto
-                                                :headers next-headers :body next-body
-                                                :on-response on-response :on-error on-error
-                                                :timeout timeout :cookie-jar cookie-jar
-                                                :verify verify :on-data on-data
-                                                :proxy proxy :keep-alive keep-alive
-                                                :follow-redirects follow-redirects
-                                                :max-redirects (1- max-redirects)
-                                                :retries retries
-                                                :ca-certificates ca-certificates
-                                                :server-name server-name
-                                                :resolver resolver
-                                                :raw-response-body raw-response-body)))
-                       (note-response status resp-headers resp-body))))
-               (alpn-path ()
-                 (let ((cached (cl-cht:cht-gethash origin *negotiated-version*))
-                       (*request-handle* handle))
-                   (if cached
-                       (%dispatch (if (eq cached :2) :2 :1.1) method url
-                                  :headers headers :body body
-                                  :on-response
-                                  (lambda (status resp-headers resp-body
-                                           &optional trailers)
-                                    (declare (ignore trailers))
-                                    (note-response status resp-headers resp-body))
-                                  :on-error on-error :timeout timeout
-                                  :cookie-jar cookie-jar :verify verify
-                                  :on-data on-data :proxy proxy
-                                  :keep-alive keep-alive
-                                  :follow-redirects follow-redirects
-                                  :max-redirects max-redirects
-                                  :retries retries
-                                  :ca-certificates ca-certificates
-                                  :server-name server-name
-                                  :resolver resolver
-                                  :raw-response-body raw-response-body)
-                       (let ((handler nil)
-                             (client nil)
-                             ;; the response or the error was handed over:
-                             ;; a cancel after that must not close a
-                             ;; connection the pool may have reused
-                             (settled nil))
-                         (flet ((respond (status resp-headers resp-body &optional trailers)
-                                  (setf settled t)
-                                  (wrap-response status resp-headers resp-body trailers))
-                                (fail (e)
-                                  (setf settled t)
-                                  (when on-error (funcall on-error e))))
-                           (setf client
-                                 (cl-pnet-tls-client:make-tls-client
-                                  (or connect-address host) port
-                                  :verify-mode (if verify :peer :none)
-                                  :ca-certificates
-                                  (when verify
-                                    (or ca-certificates
-                                        (probe-file "/etc/ssl/certs/ca-certificates.crt")
-                                        (probe-file "/etc/pki/tls/certs/ca-bundle.crt")))
-                                  :hostname (or server-name host)
-                                  :alpn '("h2" "http/1.1")
-                                  :timeout timeout
-                                  :on-open
-                                  (lambda (client alpn)
-                                    (let ((version (if (string= alpn "h2") :2 :1.1)))
-                                      (setf (cl-cht:cht-gethash origin *negotiated-version*) version)
-                                      (setf handler
-                                            (if (eq version :2)
-                                                (balkort.http2:http2-request-on-client
-                                                 client method host port path
-                                                 :headers headers :body body
-                                                 :on-response #'respond
-                                                 :on-error #'fail :on-data on-data
-                                                 :timeout timeout :cookie-jar cookie-jar
-                                                 :verify verify
-                                                 :ca-certificates ca-certificates
-                                                 :server-name server-name
-                                                 :follow-redirects nil :max-redirects 0
-                                                 :raw-response-body raw-response-body)
-                                                (balkort.http1:http1-request-on-client
-                                                 client method host port path
-                                                 :headers headers :body body
-                                                 :on-response #'respond
-                                                 :on-error #'fail :on-data on-data
-                                                 :timeout timeout :cookie-jar cookie-jar
-                                                 :verify verify
-                                                 :raw-response-body raw-response-body)))))
-                                  :on-data (lambda (client data)
-                                             (declare (ignore client))
-                                             (when handler (funcall handler :data data)))
-                                  :on-error (lambda (client e)
-                                              (declare (ignore client))
-                                              (cond
-                                                (handler
-                                                 (funcall handler :error e))
-                                                ((and connect-addresses
-                                                      (not (and handle
-                                                                (balkort.http1:request-handle-cancelled
-                                                                 handle))))
-                                                 ;; The first address was
-                                                 ;; refused before the
-                                                 ;; connection opened, so
-                                                 ;; nothing reached a
-                                                 ;; server: try the next one
-                                                 ;; the resolver returned.
-                                                 (setf settled t)
-                                                 (let ((*request-handle* handle))
-                                                   (%auto-https
-                                                    method url :handle handle
-                                                    :headers headers :body body
-                                                    :on-response on-response
-                                                    :on-error on-error
-                                                    :timeout timeout
-                                                    :cookie-jar cookie-jar
-                                                    :verify verify
-                                                    :on-data on-data :proxy proxy
-                                                    :keep-alive keep-alive
-                                                    :follow-redirects follow-redirects
-                                                    :max-redirects max-redirects
-                                                    :retries retries
-                                                    :ca-certificates ca-certificates
-                                                    :server-name server-name
-                                                    :connect-address (first connect-addresses)
-                                                    :connect-addresses (rest connect-addresses)
-                                                    :resolver resolver
-                                                    :raw-response-body raw-response-body)))
-                                                (t (fail e))))
-                                  :on-close (lambda (client reason)
-                                              (declare (ignore client reason))
-                                              (when handler (funcall handler :close nil)))))
-                           ;; a fresh connection of this request alone:
-                           ;; closing it stops the exchange at the server
-                           (note-request-abort
-                            (lambda ()
-                              (unless settled
-                                (setf settled t)
-                                (ignore-errors
-                                  (cl-pnet-tls-client:tls-client-close client)))))
-                           t))))))
-        (if (and alt (null on-data))
-            (let ((done nil))
-              (balkort.http3:http3-request
-               method (%alt-url path alt) :handle handle
-               :headers headers :body body :timeout timeout :verify verify
-               :ca-certificates ca-certificates
-               :server-name (or server-name host)
-               :resolver resolver
-               :raw-response-body raw-response-body
-               :on-response
-               (lambda (status resp-headers resp-body &optional trailers)
-                 (declare (ignore trailers))
-                 (unless done
-                   (setf done t)
-                   (note-response status resp-headers resp-body)))
-               :on-error
-               (lambda (reason)
-                 (unless done
-                   (setf done t)
-                   ;; The advertisement is not paying off; forget it. Only a
-                   ;; connection that never opened is safe to retry, because
-                   ;; nothing reached the server.
-                   (cl-cht:cht-remhash origin *alt-svc*)
-                   (if (eq reason :connect-failed)
-                       (alpn-path)
-                       (when on-error (funcall on-error reason)))))))
-            (alpn-path))))))
+                                 ca-certificates server-name resolver
+                                 raw-response-body)
+  (let* ((handle (or *request-handle* (balkort.http1::make-request-handle)))
+         (state (make-%auto-state
+                 :owner (or balkort.http1::*pool-owner* (bt:current-thread))
+                 :handle handle
+                 :timeout timeout
+                 :on-response on-response
+                 :on-error on-error
+                 :cookie-jar cookie-jar
+                 :verify verify
+                 :on-data on-data
+                 :proxy proxy
+                 :keep-alive keep-alive
+                 :follow-redirects follow-redirects
+                 :retries retries
+                 :ca-certificates ca-certificates
+                 :server-name server-name
+                 :resolver resolver
+                 :raw-response-body raw-response-body)))
+    (when (and timeout (plusp timeout))
+      (setf (%auto-state-timer state)
+            (cl-pnet:timer-start
+             timeout 0
+             (lambda () (%auto-timeout state)))))
+    (let ((balkort.http1:*request-handle* handle)
+          (balkort.http1::*pool-owner* (%auto-state-owner state)))
+      (%auto-request state method url
+                     :headers headers :body body
+                     :max-redirects max-redirects))))
 
 (defun cancel-request (handle)
   "Cancel the request HANDLE (what HTTP-REQUEST returned): none of its
@@ -437,51 +708,41 @@ upstream bytes without decoding and re-encoding them."
                        (lambda (&rest args)
                          (unless (request-handle-cancelled handle)
                            (apply on-data args))))))
-   (%http-request-start method url version
-                        :headers headers :body body
-                        :on-response on-response :on-error on-error
-                        :timeout timeout :cookie-jar cookie-jar :verify verify
-                        :on-data on-data :proxy proxy :keep-alive keep-alive
-                        :follow-redirects follow-redirects
-                        :max-redirects max-redirects :retries retries
-                        :ca-certificates ca-certificates
-                        :server-name server-name :resolver resolver
-                        :raw-response-body raw-response-body)
-   handle))
+    (handler-case
+        (%http-request-start method url version
+                             :headers headers :body body
+                             :on-response on-response :on-error on-error
+                             :timeout timeout :cookie-jar cookie-jar :verify verify
+                             :on-data on-data :proxy proxy :keep-alive keep-alive
+                             :follow-redirects follow-redirects
+                             :max-redirects max-redirects :retries retries
+                             :ca-certificates ca-certificates
+                             :server-name server-name :resolver resolver
+                             :raw-response-body raw-response-body)
+      (error (e)
+        (unless (request-handle-cancelled handle)
+          (when on-error (funcall on-error e)))))
+    handle))
 
 (defun %http-request-start (method url version &key headers body on-response on-error
-                                                 timeout cookie-jar verify on-data proxy
-                                                 keep-alive follow-redirects
-                                                 max-redirects retries
-                                                 ca-certificates server-name resolver
-                                                 raw-response-body)
+                                                  timeout cookie-jar verify on-data proxy
+                                                  keep-alive follow-redirects
+                                                  max-redirects retries
+                                                  ca-certificates server-name resolver
+                                                  raw-response-body)
   "Start the exchange for HTTP-REQUEST, which made the handle."
   (if (eq version :auto)
-      (multiple-value-bind (scheme host port path) (%url-parts url)
-        (declare (ignore host port path))
-        (if (string= scheme "https")
-            (%auto-https method url
-                         :headers headers :body body
-                         :on-response on-response :on-error on-error
-                         :timeout timeout :cookie-jar cookie-jar :verify verify
-                         :on-data on-data :proxy proxy :keep-alive keep-alive
-                         :follow-redirects follow-redirects
-                         :max-redirects max-redirects :retries retries
-                         :ca-certificates ca-certificates
-                         :server-name server-name
-                         :resolver resolver
-                         :raw-response-body raw-response-body)
-            (%dispatch :1.1 method url
-                       :headers headers :body body
-                       :on-response on-response :on-error on-error
-                       :timeout timeout :cookie-jar cookie-jar :verify verify
-                       :on-data on-data :proxy proxy :keep-alive keep-alive
-                       :follow-redirects follow-redirects
-                       :max-redirects max-redirects :retries retries
-                       :ca-certificates ca-certificates
-                       :server-name server-name
-                       :resolver resolver
-                       :raw-response-body raw-response-body)))
+      (%auto-start method url
+                   :headers headers :body body
+                   :on-response on-response :on-error on-error
+                   :timeout timeout :cookie-jar cookie-jar :verify verify
+                   :on-data on-data :proxy proxy :keep-alive keep-alive
+                   :follow-redirects follow-redirects
+                   :max-redirects max-redirects :retries retries
+                   :ca-certificates ca-certificates
+                   :server-name server-name
+                   :resolver resolver
+                   :raw-response-body raw-response-body)
       (%dispatch version method url
                  :headers headers :body body
                  :on-response on-response :on-error on-error
@@ -546,4 +807,3 @@ starts the exchange and returns; the callback delivers the response."
                 :on-data on-data :proxy proxy :keep-alive keep-alive
                 :follow-redirects follow-redirects
                 :max-redirects max-redirects :version version :ca-certificates ca-certificates :server-name server-name :resolver resolver))
-

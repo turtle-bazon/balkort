@@ -11,7 +11,14 @@
                                  (max-message-size (* 16 1024 1024))
                                  (version nil))
   "Open a WebSocket connection. Tries H3 by default for compatibility."
-  (multiple-value-bind (scheme host port path) (%parse-url url)
+  (let ((parts nil))
+    (handler-case
+        (setf parts (multiple-value-list (balkort.url:parse-url url)))
+      (error (e)
+        (when on-error (funcall on-error nil e))
+        (return-from websocket-connect nil)))
+    (destructuring-bind (scheme host port path &optional userinfo) parts
+    (declare (ignore userinfo))
     (let ((orig-scheme scheme)
           (is-tls (or (string-equal scheme "https") (string-equal scheme "wss"))))
       (when (or (string-equal scheme "ws") (string-equal scheme "wss"))
@@ -92,7 +99,7 @@
                              :server-name server-name
                              :ca-certificates ca-certificates
                              :connect-address connect-address
-                             :max-message-size max-message-size)))))))
+                             :max-message-size max-message-size))))))))
 
 ;;; HTTP/3 transport (Extended CONNECT, RFC 9220)
 (defun %ws-connect-h3 (scheme host port path url orig-scheme is-tls

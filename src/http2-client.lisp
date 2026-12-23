@@ -24,10 +24,10 @@
   "GOAWAY's debug data from START as text, or NIL when there is none."
   (when (and payload (< start (length payload)))
     (ignore-errors
-     (let ((text (sb-ext:octets-to-string (coerce (subseq payload start (min (length payload) (+ start 200)))
-                                                  '(vector (unsigned-byte 8)))
-                                          :external-format :utf-8)))
-       (and (plusp (length text)) text)))))
+      (let ((text (flexi-streams:octets-to-string
+                   (subseq payload start (min (length payload) (+ start 200)))
+                   :external-format :utf-8)))
+        (and (plusp (length text)) text)))))
 
 (defstruct h2-stream
   (stream-id 0)
@@ -48,6 +48,7 @@
   (method "GET")
   (path "/")
   (host nil)
+  (port 80 :type integer)
   (use-tls nil)
   (cookie-str nil)
   (body nil)
@@ -64,6 +65,9 @@
   (cookie-jar nil)
   (ca-certificates nil)
   (server-name nil)
+  (resolver nil)
+  ;; Shared deadline state of the whole request (redirects and retries).
+  (request-state nil)
   ;; Send-side flow control: the peer's window for this stream, and the
   ;; request body not yet written because that window (or the connection
   ;; window, or the max frame size) had no room.
@@ -85,6 +89,9 @@
   (port nil)
   (tcp-conn nil)
   (conn-state nil)
+  ;; A plain HTTP/2 proxy connection: Proxy-Authorization belongs on the
+  ;; forwarded request, not on the tunnel CONNECT of an HTTPS proxy.
+  (forward-proxy-url nil)
   (buf (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
   (streams (make-hash-table))
   ;; Octets received on all streams but not yet credited back on stream 0.
@@ -121,20 +128,25 @@ A connection belongs to its event loop, so pooling across worker loops would
 reuse a connection on the wrong loop.")
 
 (defun %current-thread ()
-  (bt:current-thread))
+  (or balkort.http1::*pool-owner* (bt:current-thread)))
 
 (defun %h2-pool-for (owner)
   (or (cl-cht:cht-gethash owner *h2-pools*)
       (setf (cl-cht:cht-gethash owner *h2-pools*)
             (make-hash-table :test 'equal))))
 
-(defun %h2-pool-key (host port use-tls verify server-name ca-certificates)
-  (format nil "~A:~A|~A|~A|~A|~S"
-          host port
+(defun %h2-pool-key (conn-host conn-port target-host target-port use-tls
+                     verify server-name ca-certificates &optional proxy-url)
+  "Key for an HTTP/2 connection: the endpoint actually connected to
+(CONN-HOST:CONN-PORT, a proxy when one is used), the origin the connection
+speaks for (TARGET-HOST:TARGET-PORT), and the TLS/trust settings."
+  (format nil "~A:~A|~A:~A|~A|~A|~A|~S|~A"
+          conn-host conn-port target-host target-port
           (if use-tls "tls" "h2c")
           (if verify "verify" "insecure")
           (or server-name "")
-          ca-certificates))
+          ca-certificates
+          (or proxy-url "")))
 
 (defun %h2-pool-get (key owner)
   (let* ((pool (%h2-pool-for owner))
@@ -159,23 +171,6 @@ reuse a connection on the wrong loop.")
       (let ((pool (%h2-pool-for owner)))
         (setf (gethash key pool)
               (remove conn (gethash key pool) :test #'eq))))))
-
-;;; ---- URL parsing ----
-
-(defun %parse-url (url)
-  (let* ((scheme "http")
-         (rest url))
-    (when (search "://" url)
-      (setf scheme (subseq url 0 (search "://" url))
-            rest (subseq url (+ (search "://" url) 3))))
-    (let* ((slash (position #\/ rest))
-           (hostport (if slash (subseq rest 0 slash) rest))
-           (path (if slash (subseq rest slash) "/"))
-           (colon (position #\: hostport))
-           (host (if colon (subseq hostport 0 colon) hostport))
-           (port (if colon (parse-integer (subseq hostport (1+ colon)))
-                     (if (string= scheme "https") 443 80))))
-      (values scheme host port (if (string= path "") "/" path)))))
 
 (defun %alloc-stream-id (conn)
   (let ((id (h2-conn-next-stream-id conn)))
@@ -368,17 +363,25 @@ at half the window is what nghttp2 and other clients do."
   "Append BODY to STREAM's response, growing the buffer by doubling.
 
 VECTOR-PUSH-EXTEND per octet is a function call and a bounds check for
-every byte of every download; REPLACE moves the piece in one go."
+every byte of every download; REPLACE moves the piece in one go.  REPLACE
+is bounded by the fill pointer, so the fill pointer must cover the new
+bytes before the copy; when growing, the old bytes are copied explicitly
+because ADJUST-ARRAY does not preserve slots beyond the old fill pointer."
   (let* ((buffer (h2-stream-response-body stream))
          (old (fill-pointer buffer))
          (new (+ old (length body)))
          (capacity (array-total-size buffer)))
     (when (> new capacity)
-      (setf buffer (adjust-array buffer
-                                 (max new (* 2 capacity))
-                                 :fill-pointer new)
-            (h2-stream-response-body stream) buffer))
-    (replace buffer body :start1 old)
+      (let ((grown (make-array (max new (* 2 capacity))
+                               :element-type '(unsigned-byte 8)
+                               :adjustable t
+                               :fill-pointer old)))
+        (replace grown buffer :end2 old)
+        (setf buffer grown
+              (h2-stream-response-body stream) grown)))
+    (setf (fill-pointer buffer) new)
+    (replace buffer body :start1 old :end1 new
+             :start2 0 :end2 (length body))
     (setf (fill-pointer buffer) new)))
 
 (defun %h2-store-cookies (stream)
@@ -399,28 +402,94 @@ every byte of every download; REPLACE moves the piece in one go."
                               (remove name existing :key #'first :test #'string=))))))))))))
 
 (defun %h2-absolute-url (stream)
-  (format nil "~A://~A:~A~A"
-          (if (h2-stream-use-tls stream) "https" "http")
-          (h2-stream-host stream) (h2-conn-port (h2-stream-conn stream))
-          (h2-stream-path stream)))
+  (balkort.url:url-absolute
+   (if (h2-stream-use-tls stream) "https" "http")
+   (h2-stream-host stream)
+   (h2-stream-port stream)
+   (h2-stream-path stream)))
 
-(defun %resolve-location (base location)
-  "LOCATION from a redirect, absolute, or resolved against BASE."
-  (cond
-    ((search "://" location) location)
-    (t
-     (multiple-value-bind (scheme host port path) (%parse-url base)
-       (cond
-         ((and (>= (length location) 2)
-               (char= (aref location 0) #\/)
-               (char= (aref location 1) #\/))
-          (format nil "~A:~A" scheme location))
-         ((and (plusp (length location)) (char= (aref location 0) #\/))
-          (format nil "~A://~A:~A~A" scheme host port location))
-         (t
-          (let* ((slash (position #\/ path :from-end t))
-                 (dir (if slash (subseq path 0 (1+ slash)) "/")))
-            (format nil "~A://~A:~A~A~A" scheme host port dir location))))))))
+;;; A whole HTTP/2 request, including redirects and retries, shares one
+;;; deadline.  The state also carries the caller's callbacks so a recursive
+;;; request started later from a response callback keeps the original one.
+(defstruct h2-request-state
+  deadline
+  timer
+  owner
+  (settled nil)
+  on-response
+  on-error
+  (abort nil)
+  (abandon nil)
+  handle)
+
+(defun %h2-state-stop-timer (state)
+  (let ((timer (h2-request-state-timer state)))
+    (when timer
+      (setf (h2-request-state-timer state) nil)
+      (ignore-errors (cl-pnet:timer-stop timer)))))
+
+(defun %h2-state-cancelled-p (state)
+  (and (h2-request-state-handle state)
+       (balkort.http1:request-handle-cancelled
+        (h2-request-state-handle state))))
+
+(defun %h2-state-clear-handle-abort (state)
+  (let ((handle (h2-request-state-handle state)))
+    (when handle
+      (setf (balkort.http1::request-handle-abort handle) nil))))
+
+(defun %h2-state-settle (state)
+  "The request is over (response, error or cancel): stop its timer once."
+  (unless (h2-request-state-settled state)
+    (setf (h2-request-state-settled state) t)
+    (%h2-state-stop-timer state)
+    (%h2-state-clear-handle-abort state)
+    (setf (h2-request-state-abort state) nil
+          (h2-request-state-abandon state) nil)
+    t))
+
+(defun %h2-state-fail (state reason)
+  (unless (or (h2-request-state-settled state)
+              (%h2-state-cancelled-p state))
+    (let ((on-error (h2-request-state-on-error state)))
+      (setf (h2-request-state-settled state) t)
+      (%h2-state-stop-timer state)
+      (%h2-state-clear-handle-abort state)
+      (setf (h2-request-state-abort state) nil
+            (h2-request-state-abandon state) nil)
+      (when on-error
+        (funcall on-error reason)))))
+
+(defun %h2-state-respond (state status headers body trailers)
+  (unless (or (h2-request-state-settled state)
+              (%h2-state-cancelled-p state))
+    (let ((on-response (h2-request-state-on-response state)))
+      (setf (h2-request-state-settled state) t)
+      (%h2-state-stop-timer state)
+      (%h2-state-clear-handle-abort state)
+      (setf (h2-request-state-abort state) nil
+            (h2-request-state-abandon state) nil)
+      (when on-response
+        (funcall on-response status headers body trailers)))))
+
+(defun %h2-state-timeout (state)
+  (unless (or (h2-request-state-settled state)
+              (%h2-state-cancelled-p state))
+    (let ((abandon (h2-request-state-abandon state)))
+      (%h2-state-fail
+       state
+       (make-condition 'simple-error :format-control "request timeout"))
+      (when abandon
+        (ignore-errors (funcall abandon))))))
+
+(defun %h2-state-remaining (state timeout)
+  (if (h2-request-state-deadline state)
+      (let ((remaining
+              (/ (- (h2-request-state-deadline state)
+                    (get-internal-real-time))
+                 internal-time-units-per-second)))
+        (max 0.001 remaining))
+      timeout))
 
 (defun %retryable-method-p (method)
   (member (string-upcase method) '("GET" "HEAD" "OPTIONS" "TRACE")
@@ -450,42 +519,60 @@ than open a second one."
                         (cdr (assoc "location" (h2-stream-response-headers stream)
                                     :test #'string-equal)))))
     (%h2-retire-stream stream conn)
+    (%h2-store-cookies stream)
     (if location
         ;; Follow it without handing the intermediate response to the caller.
-        (let ((next-url (%resolve-location (%h2-absolute-url stream) location))
-              (balkort.http1:*request-handle* (h2-stream-handle stream)))
-          (http2-request (if (= status 303) "GET" (h2-stream-method stream))
-                         next-url
-                         :headers (if (= status 303) nil (h2-stream-headers stream))
-                         :body (if (= status 303) nil (h2-stream-body stream))
-                         :on-response (h2-stream-on-response stream)
-                         :on-error (h2-stream-on-error stream)
-                         :timeout (h2-stream-timeout stream)
-                         :cookie-jar (h2-stream-cookie-jar stream)
-                         :verify (h2-stream-verify stream)
-                         :on-data (h2-stream-on-data stream)
-                         :proxy (h2-stream-proxy stream)
-                         :ca-certificates (h2-stream-ca-certificates stream)
-                         :server-name (h2-stream-server-name stream)
-                         :follow-redirects (h2-stream-follow-redirects stream)
-                         :max-redirects (1- (h2-stream-max-redirects stream))
-                         :retries (h2-stream-retries stream)
-                         :raw-response-body (h2-stream-raw-response-body stream)))
-        (progn
-          (%h2-store-cookies stream)
-          (let ((on-resp (h2-stream-on-response stream))
-                (body (if (h2-stream-raw-response-body stream)
-                          (%copy-response-octets
-                           (h2-stream-response-body stream))
-                          (flexi-streams:octets-to-string
-                           (h2-stream-response-body stream)
-                           :external-format :latin-1))))
-            (when on-resp
-              (funcall on-resp
-                       status
-                       (nreverse (copy-list (h2-stream-response-headers stream)))
-                       body
-                       (nreverse (copy-list (h2-stream-response-trailers stream))))))))))
+        ;; The redirect policy (method switch, dropped body headers and
+        ;; origin-scoped credentials) is shared with HTTP/1.1.
+        (let ((state (h2-stream-request-state stream)))
+          (handler-case
+              (multiple-value-bind (next-method next-url next-headers next-body)
+                  (balkort.url:next-redirect-request
+                   status (h2-stream-method stream)
+                   (%h2-absolute-url stream) (h2-stream-headers stream)
+                   (h2-stream-body stream) location)
+                (let ((balkort.http1:*request-handle* (h2-stream-handle stream)))
+                  (http2-request next-method next-url
+                                 :headers next-headers :body next-body
+                                 :on-response (h2-stream-on-response stream)
+                                 :on-error (h2-stream-on-error stream)
+                                 :timeout (h2-stream-timeout stream)
+                                 :cookie-jar (h2-stream-cookie-jar stream)
+                                 :verify (h2-stream-verify stream)
+                                 :on-data (h2-stream-on-data stream)
+                                 :proxy (h2-stream-proxy stream)
+                                 :tls (h2-stream-tls stream)
+                                 :ca-certificates
+                                 (h2-stream-ca-certificates stream)
+                                 :server-name (h2-stream-server-name stream)
+                                 :resolver (h2-stream-resolver stream)
+                                 :handle (h2-stream-handle stream)
+                                 :request-state state
+                                 :follow-redirects
+                                 (h2-stream-follow-redirects stream)
+                                 :max-redirects
+                                 (1- (h2-stream-max-redirects stream))
+                                 :retries (h2-stream-retries stream)
+                                 :raw-response-body
+                                 (h2-stream-raw-response-body stream))))
+            (error (e)
+              (if state
+                  (%h2-state-fail state e)
+                  (when (h2-stream-on-error stream)
+                    (funcall (h2-stream-on-error stream) e))))))
+        (let ((on-resp (h2-stream-on-response stream))
+              (body (if (h2-stream-raw-response-body stream)
+                        (%copy-response-octets
+                         (h2-stream-response-body stream))
+                        (flexi-streams:octets-to-string
+                         (h2-stream-response-body stream)
+                         :external-format :latin-1))))
+          (when on-resp
+            (funcall on-resp
+                     status
+                     (nreverse (copy-list (h2-stream-response-headers stream)))
+                     body
+                     (nreverse (copy-list (h2-stream-response-trailers stream)))))))))
 
 (defun %process-header-block (conn stream end-stream-p)
   (let* ((conn-state (h2-conn-conn-state conn))
@@ -531,9 +618,17 @@ than open a second one."
         (%stream-complete stream conn)))))
 
 (defun %reset-header-block (conn payload)
-  (let ((block (h2-conn-header-block conn)))
-    (setf (fill-pointer block) 0)
-    (loop for b across payload do (vector-push-extend b block))
+  (let* ((block (h2-conn-header-block conn))
+         (capacity (array-total-size block))
+         (count (length payload)))
+    (when (> count capacity)
+      (let ((grown (make-array (max count (* 2 (max capacity 256)))
+                               :element-type '(unsigned-byte 8)
+                               :adjustable t :fill-pointer 0)))
+        (setf block grown
+              (h2-conn-header-block conn) grown)))
+    (setf (fill-pointer block) count)
+    (replace block payload)
     block))
 
 ;;; ---- request body and frame payload helpers ----
@@ -549,10 +644,8 @@ than open a second one."
 
 (defun %authority-string (host port use-tls)
   "The :authority value: the host, with the port only when it is not the
-scheme's default (RFC 9113 8.3.1)."
-  (if (or (and use-tls (= port 443)) (and (not use-tls) (= port 80)))
-      host
-      (format nil "~A:~A" host port)))
+scheme's default and IPv6 literals bracketed (RFC 9113 8.3.1)."
+  (balkort.url:host-header-value host port (if use-tls "https" "http")))
 
 (defun %window-add (window increment)
   "WINDOW takes INCREMENT, kept inside the 31-bit range."
@@ -771,9 +864,21 @@ window and the stream send window."
                             (setf (fill-pointer (h2-conn-header-block conn)) 0))))
                        ((= ftype 9)
                         (when (eql (h2-conn-header-stream-id conn) stream-id)
-                          (let ((block (h2-conn-header-block conn)))
-                            (loop for b across payload
-                                  do (vector-push-extend b block))
+                          (let* ((block (h2-conn-header-block conn))
+                                 (old (fill-pointer block))
+                                 (count (length payload))
+                                 (new (+ old count))
+                                 (capacity (array-total-size block)))
+                            (when (> new capacity)
+                              (let ((grown (make-array
+                                            (max new (* 2 (max capacity 256)))
+                                            :element-type '(unsigned-byte 8)
+                                            :adjustable t :fill-pointer old)))
+                                (replace grown block :end2 old)
+                                (setf block grown
+                                      (h2-conn-header-block conn) grown)))
+                            (setf (fill-pointer block) new)
+                            (replace block payload :start1 old :end1 new)
                             (when (logtest flags balkort.h2:+flag-end-headers+)
                               (let ((stream (gethash stream-id
                                                      (h2-conn-streams conn))))
@@ -817,16 +922,28 @@ window and the stream send window."
       (let ((remaining (- (length buf) pos)))
         (if (zerop remaining)
             (setf (fill-pointer buf) 0)
-            (let ((tail (subseq buf pos)))
-              (setf (fill-pointer buf) 0)
-              (loop for b across tail do (vector-push-extend b buf))))))))
+            (progn
+              (replace buf buf :start1 0 :start2 pos :end2 (length buf))
+              (setf (fill-pointer buf) remaining)))))))
 
 (defun %conn-read-data (conn data)
   (if (null data)
       (%h2-fail-connection
        conn (make-condition 'simple-error :format-control "connection closed"))
-      (progn
-        (loop for b across data do (vector-push-extend b (h2-conn-buf conn)))
+      (let* ((buf (h2-conn-buf conn))
+             (old (fill-pointer buf))
+             (count (length data))
+             (new (+ old count))
+             (capacity (array-total-size buf)))
+        (when (> new capacity)
+          (let ((grown (make-array (max new (* 2 (max capacity 256)))
+                                   :element-type '(unsigned-byte 8)
+                                   :adjustable t :fill-pointer old)))
+            (replace grown buf :end2 old)
+            (setf buf grown
+                  (h2-conn-buf conn) grown)))
+        (setf (fill-pointer buf) new)
+        (replace buf data :start1 old :end1 new)
         (%process-frames conn))))
 
 (defparameter +connection-specific-fields+
@@ -854,6 +971,7 @@ sent \"Content-Type\" failed against Cloudflare-fronted providers."
          (method (h2-stream-method stream))
          (path (h2-stream-path stream))
          (host (h2-stream-host stream))
+         (port (h2-stream-port stream))
          (use-tls (h2-stream-use-tls stream))
          (cookie-str (h2-stream-cookie-str stream))
          (body-octets (%request-body-octets stream))
@@ -864,8 +982,11 @@ sent \"Content-Type\" failed against Cloudflare-fronted providers."
                            (list ":path" path)
                            (list ":scheme" (if use-tls "https" "http"))
                            (list ":authority"
-                                 (%authority-string host (h2-conn-port conn) use-tls)))
+                                 (%authority-string host port use-tls)))
                      (request-fields (h2-stream-headers stream))
+                     (when (h2-conn-forward-proxy-url conn)
+                       (balkort.http1:proxy-header-list
+                        (h2-conn-forward-proxy-url conn)))
                      (when cookie-str (list (list "cookie" cookie-str)))))
            (hpack-ctx (balkort.h2stream:http2-connection-hpack-encode-context conn-state))
            (header-block (balkort.hpack:encode-headers hpack-ctx req-headers)))
@@ -935,13 +1056,17 @@ latency path."
                                      timeout cookie-jar verify
                                      ca-certificates server-name
                                      (follow-redirects nil) (max-redirects 0)
-                                     (retries 0) raw-response-body)
+                                     (retries 0) raw-response-body
+                                     proxy-url conn-host conn-port)
   "Send METHOD PATH to HOST:PORT over the already-open TLS CLIENT whose ALPN
 negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
 :CLOSE. The connection is fresh; the caller owns redirects and pooling."
   (let* ((conn-state (balkort.h2stream:make-http2-connection))
-         (pool-key (%h2-pool-key host port t verify server-name ca-certificates))
-         (conn (make-h2-conn :host host :port port :use-tls t
+         (conn-host (or conn-host host))
+         (conn-port (or conn-port port))
+         (pool-key (%h2-pool-key conn-host conn-port host port t verify
+                                 server-name ca-certificates proxy-url))
+         (conn (make-h2-conn :host conn-host :port conn-port :use-tls t
                              :tcp-conn client
                              :pool-key pool-key
                              :pool-owner (%current-thread)
@@ -963,10 +1088,11 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                   :method method
                   :path path
                   :host host
+                  :port port
                   :use-tls t
                   :cookie-str (%cookie-str cookie-jar host)
                   :cookie-jar cookie-jar
-                  :url (format nil "https://~A:~A~A" host port path)
+                  :url (balkort.url:url-absolute "https" host port path)
                   :body body
                   :conn conn
                   :follow-redirects follow-redirects
@@ -974,8 +1100,8 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                   :retries retries
                   :headers headers
                   :timeout timeout
-                  :verify t)))
-    (setf (gethash 1 (h2-conn-streams conn)) stream)
+                  :verify (if verify t nil))))
+    (setf (gethash (h2-stream-stream-id stream) (h2-conn-streams conn)) stream)
     (when timeout
       (setf (h2-stream-timer stream)
             (cl-pnet:timer-start
@@ -987,8 +1113,13 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                    (funcall on-error
                             (make-condition 'simple-error
                                             :format-control "request timeout"))))))))
-    (%h2-send-preface conn)
-    (%send-request conn stream)
+    (handler-case
+        (progn
+          (%h2-send-preface conn)
+          (%send-request conn stream))
+      (error (e)
+        (%h2-abandon-connection conn)
+        (when on-error (funcall on-error e))))
     (lambda (event argument)
       (case event
         (:data (%conn-read-data conn argument))
@@ -1005,222 +1136,429 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
                                    (retries 0) ca-certificates server-name
                                    connect-address connect-addresses resolver
                                    (handle balkort.http1:*request-handle*)
-                                   raw-response-body)
+                                   raw-response-body request-state)
   "Send METHOD URL over HTTP/2, on a pooled connection when one is idle.
 HANDLE (the request handle being started, by default) is what a cancel
-stops: the stream is reset, the callbacks do not run."
-  (multiple-value-bind (scheme host port path) (%parse-url url)
-    (when (and (null connect-address)
-               (not (burzay:numeric-address-p host)))
-      (return-from http2-request
-        (burzay:resolve-host-addresses
-         host
-         (lambda (addresses)
-           (http2-request method url :handle handle
-                          :headers headers :body body
-                          :on-response on-response :on-error on-error
-                          :timeout timeout :cookie-jar cookie-jar
-                          :verify verify :on-data on-data :proxy proxy
-                          :keep-alive keep-alive :tls tls
+stops: the stream is reset, the callbacks do not run.
+
+One timeout bounds the whole request: name resolution, connect, TLS
+handshake, redirects, retries and the response."
+  (let* ((existing request-state)
+         (handle (or handle
+                     (and existing (h2-request-state-handle existing))))
+         (state (or existing
+                    (make-h2-request-state
+                     :on-response on-response
+                     :on-error on-error
+                     :handle handle
+                     :owner (%current-thread))))
+         (owner (or (h2-request-state-owner state) (%current-thread))))
+    (unless existing
+      (when (and timeout (plusp timeout))
+        (setf (h2-request-state-deadline state)
+              (+ (get-internal-real-time)
+                 (round (* timeout internal-time-units-per-second)))
+              (h2-request-state-timer state)
+              (cl-pnet:timer-start timeout 0
+                                   (lambda () (%h2-state-timeout state))))))
+    (labels ((cancelled ()
+               (or (h2-request-state-settled state)
+                   (%h2-state-cancelled-p state)
+                   (and handle
+                        (balkort.http1:request-handle-cancelled handle))))
+             (recall (&key connect-address connect-addresses retries)
+               (http2-request method url
+                              :headers headers :body body
+                              :on-response on-response :on-error on-error
+                              :timeout timeout :cookie-jar cookie-jar
+                              :verify verify :on-data on-data :proxy proxy
+                              :keep-alive keep-alive :tls tls
+                              :follow-redirects follow-redirects
+                              :max-redirects max-redirects
+                              :retries retries
+                              :ca-certificates ca-certificates
+                              :server-name server-name
+                              :connect-address connect-address
+                              :connect-addresses connect-addresses
+                              :resolver resolver :handle handle
+                              :raw-response-body raw-response-body
+                              :request-state state)))
+      (handler-case
+          (multiple-value-bind (scheme host port path)
+              (balkort.url:parse-url url)
+            (let* ((use-tls (or tls (string= scheme "https")))
+                   (proxy-url (balkort.url:proxy-for-url url proxy))
+                   (proxy-parts (when proxy-url
+                                  (multiple-value-list
+                                   (balkort.url:parse-url proxy-url))))
+                   (conn-host (if proxy-url (nth 1 proxy-parts) host))
+                   (conn-port (if proxy-url (nth 2 proxy-parts) port)))
+              (cond
+                ((cancelled) nil)
+                ((and (null connect-address)
+                      (not (burzay:numeric-address-p conn-host)))
+                 (burzay:resolve-host-addresses
+                  conn-host
+                  (lambda (addresses)
+                    (unless (cancelled)
+                      (recall :connect-address (first addresses)
+                              :connect-addresses (rest addresses)
+                              :retries retries)))
+                  (lambda (e) (%h2-state-fail state e))
+                  :resolver resolver))
+                (t
+                 (let* ((pool-key (%h2-pool-key conn-host conn-port host port
+                                                 use-tls verify server-name
+                                                 ca-certificates proxy-url))
+                        (conn (or (%h2-pool-get pool-key owner)
+                                  (make-h2-conn
+                                   :host conn-host :port conn-port
+                                   :use-tls use-tls
+                                   :pool-key pool-key
+                                   :pool-owner owner
+                                   :forward-proxy-url
+                                   (and proxy-url (not use-tls) proxy-url)
+                                   :conn-state
+                                   (balkort.h2stream:make-http2-connection))))
+                        (new-connection (null (h2-conn-tcp-conn conn)))
+                        (stream nil)
+                        (active-transport nil)
+                        (active-tls-p nil)
+                        (connected-p nil))
+                   (setf stream
+                         (make-h2-stream
+                          :stream-id (%alloc-stream-id conn)
+                          :status (list nil)
+                          :response-body
+                          (make-array 0 :element-type '(unsigned-byte 8)
+                                        :adjustable t :fill-pointer 0)
+                          :raw-response-body raw-response-body
+                          :delivered (list nil)
+                          :on-response
+                          (lambda (&rest arguments)
+                            (apply #'%h2-state-respond state arguments))
+                          :on-error
+                          (lambda (reason)
+                            (let ((response-started
+                                    (or (car (h2-stream-status stream))
+                                        (h2-stream-response-headers stream))))
+                              (cond
+                                ((or (cancelled)
+                                     response-started
+                                     (not (%retryable-method-p method)))
+                                 (%h2-state-fail state reason))
+                                ;; A connection taken from the pool that died
+                                ;; before any response byte arrived is stale:
+                                ;; resend once on a fresh connection, as
+                                ;; HTTP/1.1 does.
+                                ((and (not new-connection)
+                                      (h2-conn-closed conn))
+                                 (cl-pnet:timer-start
+                                  0 0
+                                  (lambda ()
+                                    (unless (cancelled)
+                                      (%h2-abandon-connection conn)
+                                      (recall :retries retries)))))
+                                ((plusp retries)
+                                 (cl-pnet:timer-start
+                                  1 0
+                                  (lambda ()
+                                    (unless (cancelled)
+                                      (%h2-abandon-connection conn)
+                                      (recall :retries (1- retries))))))
+                                (t
+                                 (%h2-state-fail state reason)))))
+                          :on-data on-data
+                          :method method
+                          :path path
+                          :host host
+                          :port port
+                          :use-tls use-tls
+                          :cookie-str (%cookie-str cookie-jar host)
+                          :cookie-jar cookie-jar
+                          :url url
+                          :body body
+                          :conn conn
                           :follow-redirects follow-redirects
-                          :max-redirects max-redirects :retries retries
+                          :max-redirects max-redirects
+                          :retries retries
+                          :headers headers
+                          :timeout timeout
+                          :verify (if verify t nil)
+                          :proxy proxy
+                          :tls tls
+                          :resolver resolver
+                          :request-state state
                           :ca-certificates ca-certificates
                           :server-name server-name
-                          :connect-address (first addresses)
-                          :connect-addresses (rest addresses)
-                          :resolver resolver
-                          :raw-response-body raw-response-body))
-         (lambda (e) (when on-error (funcall on-error e)))
-         :resolver resolver)))
-    (let* ((use-tls (or tls (string= scheme "https")))
-           (pool-key (%h2-pool-key host port use-tls verify server-name
-                                    ca-certificates))
-           (owner (%current-thread))
-           (conn (or (%h2-pool-get pool-key owner)
-                     (make-h2-conn
-                      :host host :port port :use-tls use-tls
-                      :pool-key pool-key
-                      :pool-owner owner
-                      :conn-state (balkort.h2stream:make-http2-connection))))
-           (new-connection (null (h2-conn-tcp-conn conn)))
-           (stream (make-h2-stream
-                    :stream-id (%alloc-stream-id conn)
-                    :status (list nil)
-                    :response-body (make-array 0 :element-type '(unsigned-byte 8)
-                                                 :adjustable t :fill-pointer 0)
-                    :raw-response-body raw-response-body
-                    :delivered (list nil)
-                    :on-response on-response
-                    :on-data on-data
-                    :on-error on-error
-                    :method method
-                    :path path
-                    :host host
-                    :use-tls use-tls
-                    :cookie-str (%cookie-str cookie-jar host)
-                    :cookie-jar cookie-jar
-                    :url url
-                    :body body
-                    :conn conn
-                    :follow-redirects follow-redirects
-                    :max-redirects max-redirects
-                    :retries retries
-                    :headers headers
-                    :timeout timeout
-                    :verify (if verify t nil)
-                    :proxy proxy
-                    :tls tls
-                    :ca-certificates ca-certificates
-                    :server-name server-name
-                    :handle handle)))
-      (setf (h2-conn-pool-key conn) pool-key
-            (h2-conn-pool-owner conn) owner)
-      (setf (gethash (h2-stream-stream-id stream) (h2-conn-streams conn)) stream)
-      (setf (h2-conn-use-tls conn) use-tls)
-      (labels ((retry-next-address ()
-                 ;; The first address was refused before the connection
-                 ;; opened: nothing reached a server, so the next address
-                 ;; the resolver returned is safe to try.
-                 (%h2-abandon-connection conn)
-                 (cl-pnet:timer-start
-                  0 0
-                  (lambda ()
-                    (http2-request
-                     method url :handle handle
-                     :headers headers :body body
-                     :on-response on-response :on-error on-error
-                     :timeout timeout :cookie-jar cookie-jar
-                     :verify verify :on-data on-data :proxy proxy
-                     :tls tls :follow-redirects follow-redirects
-                     :max-redirects max-redirects
-                     :retries retries
-                     :ca-certificates ca-certificates
-                     :server-name server-name
-                     :connect-address (first connect-addresses)
-                     :connect-addresses (rest connect-addresses)
-                     :raw-response-body raw-response-body))))
-               (retry-or-fail (reason)
-                 (cond
-                   ((and connect-addresses
-                         (null (h2-conn-tcp-conn conn))
-                         (not (and handle
-                                   (balkort.http1:request-handle-cancelled handle))))
-                    (retry-next-address))
-                   ((and (plusp retries)
-                         (%retryable-method-p method)
-                         (<= (hash-table-count (h2-conn-streams conn)) 1))
-                    (%h2-abandon-connection conn)
-                    (cl-pnet:timer-start
-                     1 0
-                     (lambda ()
-                       (http2-request
-                        method url :handle handle
-                        :headers headers :body body
-                        :on-response on-response :on-error on-error
-                        :timeout timeout :cookie-jar cookie-jar
-                        :verify verify :on-data on-data :proxy proxy
-                        :tls tls :follow-redirects follow-redirects
-                        :max-redirects max-redirects
-                        :retries (1- retries)
-                        :ca-certificates ca-certificates
-                        :server-name server-name
-                        :raw-response-body raw-response-body)))
-                   (t (%h2-fail-connection conn reason))))))
-        (setf (h2-stream-timer stream)
-              (when timeout
-                (cl-pnet:timer-start
-                 timeout 0
-                 (lambda ()
-                   (unless (car (h2-stream-delivered stream))
-                     (let ((reason (make-condition 'simple-error
-                                                   :format-control "request timeout")))
-                       (if (and (plusp retries)
-                                (%retryable-method-p method)
-                                (<= (hash-table-count (h2-conn-streams conn)) 1))
-                           (progn
+                          :handle handle))
+                   (setf (h2-conn-pool-key conn) pool-key
+                         (h2-conn-pool-owner conn) owner
+                         (h2-conn-use-tls conn) use-tls)
+                   (setf (gethash (h2-stream-stream-id stream)
+                                  (h2-conn-streams conn))
+                         stream)
+                   (labels
+                       ((close-active ()
+                          (when active-transport
+                            (let ((transport active-transport)
+                                  (tls-p active-tls-p))
+                              (setf active-transport nil active-tls-p nil)
+                              (if tls-p
+                                  (ignore-errors
+                                    (cl-pnet-tls-client:tls-client-close
+                                     transport))
+                                  (ignore-errors
+                                    (cl-pnet:close-connection transport))))))
+                        (send-request ()
+                          (unless (cancelled)
+                            (handler-case
+                                (progn
+                                  (%h2-send-preface conn)
+                                  (%send-request conn stream))
+                              (error (e)
+                                (%h2-state-fail state e)
+                                (ignore-errors
+                                  (%h2-abandon-connection conn))))))
+                        (send-on-pooled ()
+                          (unless (cancelled)
+                            (handler-case (%send-request conn stream)
+                              (error (e)
+                                (%h2-state-fail state e)
+                                (ignore-errors
+                                  (%h2-abandon-connection conn))))))
+                        (retry-next-address ()
+                          (when (and connect-addresses (not (cancelled)))
+                            (%h2-abandon-connection conn)
+                            (cl-pnet:timer-start
+                             0 0
+                             (lambda ()
+                               (unless (cancelled)
+                                 (recall
+                                  :connect-address (first connect-addresses)
+                                  :connect-addresses (rest connect-addresses)
+                                  :retries retries))))))
+                        (retry-or-fail (reason)
+                          (setf active-transport nil active-tls-p nil)
+                          (cond
+                            ((and connect-addresses
+                                  (not connected-p)
+                                  (not (cancelled)))
+                             (retry-next-address))
+                            ((and (plusp retries)
+                                  (%retryable-method-p method)
+                                  (not (cancelled))
+                                  (<= (hash-table-count
+                                       (h2-conn-streams conn))
+                                      1))
                              (%h2-abandon-connection conn)
                              (cl-pnet:timer-start
                               1 0
                               (lambda ()
-                                (http2-request
-                                 method url :handle handle
-                                 :headers headers :body body
-                                 :on-response on-response :on-error on-error
-                                 :timeout timeout :cookie-jar cookie-jar
-                                 :verify verify :on-data on-data :proxy proxy
-                                 :tls tls :follow-redirects follow-redirects
-                                 :max-redirects max-redirects
-                                 :retries (1- retries)
-                                 :ca-certificates ca-certificates
-                                 :server-name server-name
-                                 :raw-response-body raw-response-body))))
-                           (%h2-fail-connection conn reason))))))))
-        (when handle
-          (let ((balkort.http1:*request-handle* handle))
-            (balkort.http1:note-request-abort
-             (lambda () (%h2-cancel-stream conn stream)))))
-        (cond
-          ((car (h2-stream-delivered stream)) nil) ; cancelled already
-          ((not new-connection)
-           (%send-request conn stream))
-          (use-tls
-           (cl-pnet-tls-client:make-tls-client
-            (or connect-address host) port
-            :verify-mode (if verify :peer :none)
-            :ca-certificates
-            (when verify
-              (or ca-certificates
-                  (probe-file "/etc/ssl/certs/ca-certificates.crt")
-                  (probe-file "/etc/pki/tls/certs/ca-bundle.crt")))
-            :hostname (or server-name host)
-            :alpn (list "h2")
-            :on-open (lambda (c alpn)
-                       (setf (h2-conn-tcp-conn conn) c)
-                       (cond
-                         ;; every stream was cancelled while connecting
-                         ((h2-conn-closed conn)
-                          (ignore-errors (cl-pnet-tls-client:tls-client-close c)))
-                         ((equal alpn "h2")
-                          (%h2-send-preface conn)
-                          (%send-request conn stream))
-                         ;; the server did not agree to HTTP/2: the
-                         ;; preface would be read as a bad HTTP/1.1
-                         ;; request, and its 400 answer as frames
-                         (t
-                          (%h2-fail-connection
-                           conn (make-condition
-                                 'simple-error
-                                 :format-control "the server did not negotiate HTTP/2 (ALPN ~:[none~;~:*~S~]); use :version :auto or :1.1"
-                                 :format-arguments (list alpn)))
-                          (ignore-errors (cl-pnet-tls-client:tls-client-close c)))))
-            :on-data (lambda (c data)
-                       (declare (ignore c))
-                       (%conn-read-data conn data)
-                       nil)
-            :on-error (lambda (c e)
-                        (declare (ignore c))
-                        (retry-or-fail e))
-            :on-close (lambda (c r)
-                        (declare (ignore c r))
-                        (unless (h2-conn-closed conn)
-                          (%h2-fail-connection
-                           conn (make-condition
+                                (unless (cancelled)
+                                  (recall :retries (1- retries))))))
+                            (t (%h2-fail-connection conn reason))))
+                        (on-tls-open (c alpn)
+                          (setf (h2-conn-tcp-conn conn) c
+                                active-transport nil
+                                active-tls-p nil)
+                          (cond
+                            ((h2-conn-closed conn)
+                             (ignore-errors
+                               (cl-pnet-tls-client:tls-client-close c)))
+                            ((equal alpn "h2")
+                             (setf connected-p t)
+                             (unless (cancelled)
+                               (handler-case
+                                   (progn
+                                     (%h2-send-preface conn)
+                                     (%send-request conn stream))
+                                 (error (e)
+                                   (%h2-state-fail state e)
+                                   (ignore-errors
+                                     (%h2-abandon-connection conn))))))
+                            (t
+                             (%h2-fail-connection
+                              conn
+                              (make-condition
+                               'simple-error
+                               :format-control
+                               "the server did not negotiate HTTP/2 (ALPN ~:[none~;~:*~S~]); use :version :auto or :1.1"
+                               :format-arguments (list alpn)))
+                             (ignore-errors
+                               (cl-pnet-tls-client:tls-client-close c)))))
+                        (tls-callbacks ()
+                          (list
+                           :verify-mode (if verify :peer :none)
+                           :ca-certificates
+                           (when verify
+                             (or ca-certificates
+                                 (probe-file
+                                  "/etc/ssl/certs/ca-certificates.crt")
+                                 (probe-file
+                                  "/etc/pki/tls/certs/ca-bundle.crt")))
+                           :hostname (or server-name host)
+                           :alpn (list "h2")
+                           :timeout (%h2-state-remaining state timeout)
+                           :on-open #'on-tls-open
+                           :on-data
+                           (lambda (c data)
+                             (declare (ignore c))
+                             (%conn-read-data conn data)
+                             nil)
+                           :on-error
+                           (lambda (c e)
+                             (declare (ignore c))
+                             (setf (h2-conn-tcp-conn conn) nil)
+                             (retry-or-fail e))
+                           :on-close
+                           (lambda (c r)
+                             (declare (ignore c r))
+                             (unless (h2-conn-closed conn)
+                               (%h2-fail-connection
+                                conn
+                                (make-condition
                                  'simple-error
                                  :format-control "connection closed"))))))
-          (t
-           (cl-pnet:tcp-connect
-            (or connect-address host) port
-            :on-connect (lambda (c)
-                          (setf (h2-conn-tcp-conn conn) c)
-                          (if (h2-conn-closed conn)
-                              ;; every stream was cancelled while connecting
-                              (ignore-errors (cl-pnet:close-connection c))
-                              (progn
-                                (%h2-send-preface conn)
-                                (%send-request conn stream)
-                                (cl-pnet:tcp-read
-                                 c (lambda (data) (%conn-read-data conn data))))))
-            :on-error (lambda (e) (retry-or-fail e)))))))))
+                        (connect-tls-over (tcp)
+                          (let ((tls nil))
+                            (setf tls
+                                  (apply
+                                   #'cl-pnet-tls-client:make-tls-client-on-connection
+                                   tcp (tls-callbacks)))
+                            (setf active-transport tls active-tls-p t)
+                            tls))
+                        (connect-direct-tls ()
+                          (let ((tls nil))
+                            (setf tls
+                                  (apply
+                                   #'cl-pnet-tls-client:make-tls-client
+                                   (or connect-address host) port
+                                   (tls-callbacks)))
+                            (setf active-transport tls active-tls-p t)
+                            tls))
+                        (connect-tcp (host-to-connect port-to-connect
+                                                       on-connect on-error)
+                          (let ((connecting t)
+                                (pending nil))
+                            (setf pending
+                                  (cl-pnet:tcp-connect
+                                   host-to-connect port-to-connect
+                                   :on-connect
+                                   (lambda (c)
+                                     (setf connecting nil)
+                                     (when (eql active-transport c)
+                                       (setf active-transport nil
+                                             active-tls-p nil))
+                                     (funcall on-connect c))
+                                   :on-error
+                                   (lambda (e)
+                                     (setf connecting nil)
+                                     (when (eql active-transport pending)
+                                       (setf active-transport nil
+                                             active-tls-p nil))
+                                     (funcall on-error e))))
+                            (when connecting
+                              (cond
+                                ((cancelled)
+                                 (setf active-transport nil
+                                       active-tls-p nil)
+                                 (when pending
+                                   (ignore-errors
+                                     (cl-pnet:close-connection pending))))
+                                (t
+                                 (setf active-transport pending
+                                       active-tls-p nil))))))
+                        (connect-plain (host-to-connect port-to-connect)
+                          (connect-tcp
+                           host-to-connect port-to-connect
+                           (lambda (c)
+                             (if (or (h2-conn-closed conn) (cancelled))
+                                 (ignore-errors
+                                   (cl-pnet:close-connection c))
+                                 (progn
+                                   (setf (h2-conn-tcp-conn conn) c
+                                         active-transport nil
+                                         active-tls-p nil
+                                         connected-p t)
+                                   (unless (cancelled)
+                                     (handler-case
+                                         (progn
+                                           (%h2-send-preface conn)
+                                           (%send-request conn stream))
+                                       (error (e)
+                                         (%h2-state-fail state e)
+                                         (ignore-errors
+                                           (%h2-abandon-connection conn)))))
+                                   (cl-pnet:tcp-read
+                                    c
+                                    (lambda (data)
+                                      (%conn-read-data conn data))))))
+                           (lambda (e) (retry-or-fail e))))
+                        (connect-proxy-tls ()
+                          (connect-tcp
+                           (or connect-address conn-host) conn-port
+                           (lambda (c)
+                             (if (or (h2-conn-closed conn) (cancelled))
+                                 (ignore-errors
+                                   (cl-pnet:close-connection c))
+                                 (progn
+                                   (setf active-transport c
+                                         active-tls-p nil)
+                                   (balkort.http1::proxy-connect-on-connection
+                                    c proxy-url host port
+                                    (lambda (connection)
+                                      (declare (ignore connection))
+                                      (if (or (h2-conn-closed conn)
+                                              (cancelled))
+                                          (close-active)
+                                          (handler-case
+                                              (connect-tls-over c)
+                                            (error (e)
+                                              (setf active-transport nil
+                                                    active-tls-p nil)
+                                              (ignore-errors
+                                                (cl-pnet:close-connection c))
+                                              (retry-or-fail e)))))
+                                    (lambda (reason)
+                                      (setf active-transport nil
+                                            active-tls-p nil)
+                                      (retry-or-fail reason))))))
+                           (lambda (e) (retry-or-fail e)))))
+                     (setf (h2-request-state-abort state)
+                           (lambda ()
+                             (setf (h2-request-state-settled state) t)
+                             (%h2-state-stop-timer state)
+                             (%h2-cancel-stream conn stream)
+                             (close-active))
+                           (h2-request-state-abandon state)
+                           (lambda ()
+                             (close-active)
+                             (%h2-abandon-connection conn)))
+                     (when handle
+                       (let ((balkort.http1:*request-handle* handle))
+                         (balkort.http1:note-request-abort
+                          (lambda ()
+                            (setf (h2-request-state-settled state) t)
+                            (%h2-state-stop-timer state)
+                            (%h2-cancel-stream conn stream)
+                            (close-active)))))
+                     (cond
+                       ((car (h2-stream-delivered stream)) nil)
+                       ((not new-connection) (send-on-pooled))
+                       ((and proxy-url use-tls)
+                        (connect-proxy-tls))
+                       (proxy-url
+                        ;; Plain HTTP through a proxy: connect to the proxy
+                        ;; and send the origin authority in HTTP/2 fields.
+                        (connect-plain (or connect-address conn-host)
+                                       conn-port))
+                       (use-tls (connect-direct-tls))
+                       (t (connect-plain (or connect-address host)
+                                         port)))))))))
+        (error (e)
+          (%h2-state-fail state e))))))
+
 (defun http2-get (url &key headers on-response on-error timeout cookie-jar (verify t) on-data proxy (follow-redirects t) (max-redirects 5) (retries 0))
   (http2-request "GET" url :headers headers :on-response on-response :on-error on-error :timeout timeout :cookie-jar cookie-jar :verify verify :on-data on-data :proxy proxy :follow-redirects follow-redirects :max-redirects max-redirects :retries retries))
 

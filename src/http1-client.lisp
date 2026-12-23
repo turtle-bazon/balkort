@@ -37,8 +37,13 @@ A request cancelled already is aborted at once."
 (defun %request-cancelled-p (h)
   (and h (request-handle-cancelled h)))
 
+(defvar *pool-owner* nil
+  "The connection-pool owner of the request being started, captured so a
+redirect, retry or callback that runs later on another thread keeps using
+the pool it started in.")
+
 (defun %current-thread ()
-  (bt:current-thread))
+  (or *pool-owner* (bt:current-thread)))
 
 (defun %pool-for (owner)
   (or (cl-cht:cht-gethash owner *http1-pools*)
@@ -48,24 +53,32 @@ A request cancelled already is aborted at once."
 (defun %pool-key (host port)
   (format nil "~A:~A" host port))
 
-(defun %pool-get (host port owner)
-  "Get an idle connection from OWNER's pool, or NIL."
-  (let* ((key (%pool-key host port))
-         (pool (%pool-for owner))
+(defun %pool-get-key (key owner)
+  "Get an idle connection for KEY from OWNER's pool, or NIL."
+  (let* ((pool (%pool-for owner))
          (conn (pop (gethash key pool))))
     (when conn
       ;; A closed head is dropped; the rest of the list stays usable.
       (unless (cl-pnet:connection-closed conn)
         conn))))
 
-(defun %pool-put (host port conn owner)
+(defun %pool-put-key (key conn owner)
   (let ((pool (%pool-for owner)))
-    (push conn (gethash (%pool-key host port) pool))))
+    (push conn (gethash key pool))))
+
+(defun %pool-remove-key (key conn owner)
+  (let ((pool (%pool-for owner)))
+    (setf (gethash key pool)
+          (remove conn (gethash key pool) :test #'eq))))
+
+(defun %pool-get (host port owner)
+  (%pool-get-key (%pool-key host port) owner))
+
+(defun %pool-put (host port conn owner)
+  (%pool-put-key (%pool-key host port) conn owner))
 
 (defun %pool-remove (host port conn owner)
-  (let ((pool (%pool-for owner)))
-    (setf (gethash (%pool-key host port) pool)
-          (remove conn (gethash (%pool-key host port) pool) :test #'eq))))
+  (%pool-remove-key (%pool-key host port) conn owner))
 
 (defun %connection-token-p (value token)
   "True when the comma-separated Connection header VALUE lists TOKEN."
@@ -99,40 +112,6 @@ version) closes unless it says Connection: keep-alive (RFC 9112 9.3)."
                       (cons (list name (string-trim " " value))
                             (remove name existing :key #'first :test #'string=)))))))))))
 
-(defun %parse-url (url)
-  (let ((scheme "http")
-        (rest url))
-    (when (search "://" url)
-      (setf scheme (string-downcase (subseq url 0 (search "://" url)))
-            rest (subseq url (+ (search "://" url) 3))))
-    (let* ((slash (position #\/ rest))
-           (hostport (if slash (subseq rest 0 slash) rest))
-           (path (if slash (subseq rest slash) "/"))
-           (colon (position #\: hostport))
-           (host (if colon (subseq hostport 0 colon) hostport))
-           (port (if colon (parse-integer (subseq hostport (1+ colon)))
-                     (if (string= scheme "https") 443 80))))
-      (values scheme host port (if (string= path "") "/" path)))))
-
-(defun %resolve-location (base location)
-  "LOCATION from a redirect, as an absolute URL, using BASE for the origin
-and for the directory of a path-relative target."
-  (cond
-    ((search "://" location) location)
-    (t
-     (multiple-value-bind (scheme host port path) (%parse-url base)
-       (cond
-         ((and (>= (length location) 2)
-               (char= (aref location 0) #\/)
-               (char= (aref location 1) #\/))
-          (format nil "~A:~A" scheme location))
-         ((and (plusp (length location)) (char= (aref location 0) #\/))
-          (format nil "~A://~A:~A~A" scheme host port location))
-         (t
-          (let* ((slash (position #\/ path :from-end t))
-                 (dir (if slash (subseq path 0 (1+ slash)) "/")))
-            (format nil "~A://~A:~A~A~A" scheme host port dir location))))))))
-
 (defun %split (delim seq)
   (let ((result nil) (start 0))
     (loop for i from 0 to (length seq)
@@ -162,9 +141,6 @@ and for the directory of a path-relative target."
 
 ;;; ---- response framing ----
 
-(defparameter +crlf+ (vector 13 10))
-(defparameter +crlfcrlf+ (vector 13 10 13 10))
-
 (defun %octets-string (octets)
   (map 'string #'code-char octets))
 
@@ -174,8 +150,29 @@ and for the directory of a path-relative target."
     (replace out body)
     out))
 
+(defun %octets-append (buffer octets &key (start 0) (end (length octets)))
+  "Append OCTETS[START:END] to adjustable BODY BUFFER without per-byte calls."
+  (let* ((old (fill-pointer buffer))
+         (count (- end start))
+         (new (+ old count))
+         (capacity (array-total-size buffer)))
+    (when (> new capacity)
+      (let ((grown (make-array (max new (* 2 (max capacity 256)))
+                               :element-type '(unsigned-byte 8)
+                               :adjustable t
+                               :fill-pointer old)))
+        (replace grown buffer :end2 old)
+        (setf buffer grown)))
+    (setf (fill-pointer buffer) new)
+    (replace buffer octets :start1 old :end1 new :start2 start :end2 end)
+    buffer))
+
 (defun make-http1-response-parser (method &key on-head on-body on-complete on-error
-                                            raw-body)
+                                            raw-body
+                                            (line-limit 8192)
+                                            (header-limit 65536)
+                                            (header-count-limit 128)
+                                            (body-limit cl-http1-codec:+default-body-limit+))
   "Return (lambda (octets eof-p)) that parses one HTTP/1.1 response.
 
 ON-BODY gets decoded entity octets as they arrive. ON-COMPLETE gets (status
@@ -185,160 +182,99 @@ waiting for the peer to close; VERSION is the status line's protocol, e.g.
 case it is the exact wire octets as an octet vector. ON-ERROR gets a reason
 for a malformed message or for a peer that closed before the message was
 whole. HEAD, 1xx, 204 and 304 carry no body regardless of Content-Length;
-chunked and close-delimited bodies are handled."
-  (let ((state :head)
-        (buf (make-array 0 :element-type '(unsigned-byte 8)
-                           :adjustable t :fill-pointer 0))
-        (status nil)
+chunked and close-delimited bodies are handled.
+
+The incremental parser is CL-HTTP1-CODEC:HTTP1-PARSER: it bounds the head,
+line and trailer sizes and does not rescan buffered bytes after every read."
+  (let ((done nil)
         (version nil)
+        (status nil)
         (headers nil)
-        (remaining 0)
+        (skip-response nil)
         (body (make-array 0 :element-type '(unsigned-byte 8)
-                            :adjustable t :fill-pointer 0))
-        (done nil))
+                            :adjustable t :fill-pointer 0)))
     (labels ((fail (reason)
                (unless done
                  (setf done t)
                  (when on-error (funcall on-error reason))))
-             (append-body (octets)
-               (loop for b across octets do (vector-push-extend b body))
-               (when (and on-body (plusp (length octets)))
-                 (funcall on-body octets)))
-             (complete ()
+             (reset-response ()
+               (setf version nil status nil headers nil skip-response nil
+                     body (make-array 0 :element-type '(unsigned-byte 8)
+                                        :adjustable t :fill-pointer 0)))
+             (complete (trailers)
+               (declare (ignore trailers))
                (unless done
                  (setf done t)
                  (when on-complete
-                   (funcall on-complete status headers
+                   (funcall on-complete
+                            status headers
                             (if raw-body
                                 (%copy-body-octets body)
                                 (%octets-string body))
-                            version))))
-             (consume (n)
-               (let ((rest (subseq buf n)))
-                 (setf (fill-pointer buf) 0)
-                 (loop for b across rest do (vector-push-extend b buf))))
-             (feed-length ()
-               (when (and (not done) (plusp remaining) (plusp (length buf)))
-                 (let ((n (min remaining (length buf))))
-                   (append-body (subseq buf 0 n))
-                   (consume n)
-                   (decf remaining n)
-                   (when (zerop remaining) (complete)))))
-             (feed-close ()
-               (when (and (not done) (plusp (length buf)))
-                 (let ((n (length buf)))
-                   (append-body (subseq buf 0 n))
-                   (consume n))))
-             (feed-chunks ()
-               (loop while (not done)
-                     do (case state
-                          (:chunk-size
-                           (let ((line-end (search +crlf+ buf)))
-                             (unless line-end (return))
-                             (let* ((line (%octets-string (subseq buf 0 line-end)))
-                                    (semi (position #\; line))
-                                    (size (parse-integer line :end semi :radix 16
-                                                              :junk-allowed t)))
-                               (unless size (fail "bad chunk size") (return))
-                               (consume (+ line-end 2))
-                               (if (zerop size)
-                                   (setf state :trailer)
-                                   (setf state :chunk-data remaining size)))))
-                          (:chunk-data
-                           (unless (plusp (length buf)) (return))
-                           (let ((n (min remaining (length buf))))
-                             (append-body (subseq buf 0 n))
-                             (consume n)
-                             (decf remaining n)
-                             (when (zerop remaining) (setf state :chunk-crlf))))
-                          (:chunk-crlf
-                           (when (< (length buf) 2) (return))
-                           (consume 2)
-                           (setf state :chunk-size))
-                          (:trailer
-                           (cond
-                             ((and (>= (length buf) 2)
-                                   (= (aref buf 0) 13) (= (aref buf 1) 10))
-                              (consume 2) (complete))
-                             (t
-                              (let ((end (search +crlfcrlf+ buf)))
-                                (if end
-                                    (progn (consume (+ end 4)) (complete))
-                                    (return))))))
-                          (t (return)))))
-             (feed-head ()
-               (let ((sep (search +crlfcrlf+ buf)))
-                 (when sep
-                   (let* ((head (%octets-string (subseq buf 0 sep)))
-                          (lines (mapcar (lambda (line)
-                                           (string-right-trim '(#\Return) line))
-                                         (%split #\Newline head)))
-                          (parts (%split #\Space (first lines)))
-                          (code (handler-case (parse-integer (second parts))
-                                  (error () nil))))
-                     (unless code
-                       (fail "bad status line")
-                       (return-from feed-head))
-                     ;; 1xx is an interim response: it has no body and the
-                     ;; final response follows. Discard it and read the next
-                     ;; head, which may already be in the buffer. 101 is a
-                     ;; protocol switch, not an interim response.
-                     (when (and (>= code 100) (< code 200) (/= code 101))
-                       (consume (+ sep 4))
-                       (feed-head)
-                       (return-from feed-head))
+                            version)))))
+      (let ((parser
+              (cl-http1-codec:make-http1-parser
+               :kind :response
+               :request-method method
+               :line-limit line-limit
+               :header-limit header-limit
+               :header-count-limit header-count-limit
+               :body-limit body-limit
+               :on-status-line
+               (lambda (major minor code reason)
+                 (declare (ignore reason))
+                 (reset-response)
+                 ;; 1xx other than 101 is interim; discard it and read the
+                 ;; final response. 101 is a protocol switch and is final
+                 ;; for this parser.
+                 (if (and (>= code 100) (< code 200) (/= code 101))
+                     (setf skip-response t)
                      (setf status code
-                           version (first parts)
-                           headers (loop for line in (rest lines)
-                                         for colon = (position #\: line)
-                                         when colon
-                                           collect (cons (string-trim " " (subseq line 0 colon))
-                                                         (string-trim " " (subseq line (1+ colon))))))
-                     (consume (+ sep 4))
-                     (let* ((content-length (cdr (assoc "content-length" headers
-                                                        :test #'string-equal)))
-                            (transfer-encoding (cdr (assoc "transfer-encoding" headers
-                                                           :test #'string-equal)))
-                            (no-body (or (string-equal method "HEAD")
-                                         (and (>= code 100) (< code 200))
-                                         (= code 204)
-                                         (= code 304))))
-                       (cond
-                         (no-body (setf state :none))
-                         ((and transfer-encoding
-                               (search "chunked" transfer-encoding :test #'char-equal))
-                          (setf state :chunk-size))
-                         (content-length
-                          (setf state :length
-                                remaining (or (parse-integer content-length
-                                                             :junk-allowed t)
-                                              0)))
-                         (t (setf state :close)))
-                       (when on-head (funcall on-head status headers))
-                       (case state
-                         (:none (complete))
-                         (:length (when (zerop remaining) (complete))
-                                  (feed-length))
-                         (:chunk-size (feed-chunks))
-                         (:close (feed-close))))))))
-             (feed (octets eof)
-               (unless done
-                 (when octets
-                   (loop for b across octets do (vector-push-extend b buf)))
-                 (case state
-                   (:head (feed-head)
-                          (when (and eof (not done))
-                            (fail "connection closed before the response head")))
-                   (:length (feed-length)
-                            (when (and eof (not done))
-                              (fail "connection closed before the response body was complete")))
-                   (:none nil)
-                   (:close (feed-close)
-                           (when (and eof (not done)) (complete)))
-                   ((:chunk-size :chunk-data :chunk-crlf :trailer)
-                    (feed-chunks)
-                    (when (and eof (not done)) (fail "truncated chunked body")))))))
-      #'feed)))
+                           version (format nil "HTTP/~D.~D" major minor))))
+               :on-header
+               (lambda (name value)
+                 (unless skip-response
+                   (push (cons name value) headers)))
+               :on-headers-complete
+               (lambda (content-length chunked)
+                 (declare (ignore content-length chunked))
+                 (unless skip-response
+                   (setf headers (nreverse headers))
+                   (when on-head (funcall on-head status headers))))
+               :on-body
+               (lambda (buffer start end)
+                 (unless skip-response
+                   (when (plusp (- end start))
+                     (let* ((chunk (make-array (- end start)
+                                               :element-type '(unsigned-byte 8))))
+                       (replace chunk buffer :start2 start :end2 end)
+                       (setf body (%octets-append body chunk))
+                       (when on-body (funcall on-body chunk))))))
+               :on-message-end
+               (lambda (trailers)
+                 (if skip-response
+                     (setf skip-response nil)
+                     (complete trailers)))
+               :on-error
+               (lambda (condition)
+                 (fail condition)))))
+        (lambda (octets eof)
+          (unless done
+            (if eof
+                (progn
+                  ;; Feed any final octets first, then signal EOF.
+                  (when (and octets (plusp (length octets)))
+                    (cl-http1-codec:http1-parser-feed parser octets))
+                  (unless done
+                    (cl-http1-codec:http1-parser-eof parser)
+                    ;; A close-delimited body completes on EOF through
+                    ;; ON-MESSAGE-END; anything still open was closed
+                    ;; before the response was whole (or before any
+                    ;; response head arrived at all).
+                    (unless done
+                      (fail "connection closed before the response was complete"))))
+                (when octets
+                  (cl-http1-codec:http1-parser-feed parser octets)))))))))
 
 ;;; ---- request paths ----
 
@@ -349,19 +285,31 @@ chunked and close-delimited bodies are handled."
                              (loop for (n v) in jar-cookies
                                    collect (list n v)))))))
 
-(defun %http1-do-request (conn host port method path headers body
-                          on-response on-error timeout cookie-jar verify
-                          on-data keep-alive owner &key on-stale raw-response-body)
+(defun %http1-do-request (conn pool-key host-header target-host method path headers
+                          body on-response on-error timeout cookie-jar verify
+                          on-data keep-alive owner
+                          &key on-stale raw-response-body (body-limit cl-http1-codec:+default-body-limit+))
   "Send a request on CONN and feed the response through the framing parser.
 
+POOL-KEY identifies the connection in OWNER's pool (the connection host and
+port, not the request's target authority). HOST-HEADER is the target Host
+field value. TARGET-HOST keys the cookie jar.
+
 ON-STALE, given for a connection taken from the pool, is called instead of
-ON-ERROR when the connection fails before any response byte arrives: the
-peer closed it while it sat idle, so the request never reached a live
-server and is resent on a fresh connection."
+ON-ERROR when the connection fails before any response byte arrives and the
+method is safe to resend; the peer closed it while it sat idle, so the
+request never reached a live server and is resent on a fresh connection."
   (declare (ignore verify))
-  (let* ((cookie-header (%request-cookie-header cookie-jar host))
+  (let* ((cookie-header (%request-cookie-header cookie-jar target-host))
          (all-headers (if cookie-header (append headers (list cookie-header)) headers))
-         (req (%build-request method path all-headers host body :keep-alive keep-alive))
+         (req (handler-case
+                  (%build-request method path all-headers host-header body
+                                  :keep-alive keep-alive)
+                (error (e)
+                  (%pool-remove-key pool-key conn owner)
+                  (ignore-errors (cl-pnet:close-connection conn))
+                  (when on-error (funcall on-error e))
+                  (return-from %http1-do-request nil))))
          (delivered nil)
          (received nil)
          (timer nil)
@@ -370,163 +318,224 @@ server and is resent on a fresh connection."
                (unless delivered
                  (setf delivered t)
                  (when timer (ignore-errors (cl-pnet:timer-stop timer)))
-                 (%pool-remove host port conn owner)
-                 (cl-pnet:close-connection conn)
-                 (if (and on-stale (not received))
+                 (%pool-remove-key pool-key conn owner)
+                 (ignore-errors (cl-pnet:close-connection conn))
+                 (if (and on-stale (not received)
+                          (%retryable-method-p method))
                      (funcall on-stale)
                      (when on-error (funcall on-error reason))))))
-    (setf parser
-          (make-http1-response-parser
-                  method
-                  :raw-body raw-response-body
-                  :on-body (lambda (octets)
-                             (when on-data (funcall on-data octets)))
-                  :on-complete
-                  (lambda (status resp-headers body-str &optional version)
-                    (unless delivered
-                      (setf delivered t)
-                      (when timer (ignore-errors (cl-pnet:timer-stop timer)))
-                      (%process-response-headers resp-headers cookie-jar host)
-                      (if (%keep-alive-p resp-headers keep-alive version)
-                          (%pool-put host port conn owner)
-                          (cl-pnet:close-connection conn))
-                      (when on-response
-                        (funcall on-response status resp-headers body-str))))
-                  :on-error
-                  (lambda (reason)
-                    (fail-request reason))))
-    (setf timer
-          (when timeout
-            (cl-pnet:timer-start
-             timeout 0
-             (lambda ()
+      (setf parser
+            (make-http1-response-parser
+             method
+             :raw-body raw-response-body
+             :body-limit body-limit
+             :on-body (lambda (octets)
+                        (when (and on-data (not delivered))
+                          (funcall on-data octets)))
+             :on-complete
+             (lambda (status resp-headers body-str &optional version)
                (unless delivered
                  (setf delivered t)
-                 (%pool-remove host port conn owner)
-                 (cl-pnet:close-connection conn)
-                 (when on-error
-                   (funcall on-error
-                            (make-condition 'simple-error
-                                            :format-control "request timeout"))))))))
-    (note-request-abort (lambda ()
-                          (unless delivered
-                            (setf delivered t)
-                            (when timer (ignore-errors (cl-pnet:timer-stop timer)))
-                            (%pool-remove host port conn owner)
-                            (cl-pnet:close-connection conn))))
-    ;; Install the reader before sending. On a kept-alive connection the
-    ;; previous request's reader is still attached until this replaces it, and
-    ;; a response that arrives first would be consumed by the finished parser
-    ;; and lost.
-    (cl-pnet:tcp-read conn
-                      (lambda (data)
-                        (if (null data)
-                            (progn (funcall parser nil t)
-                                   (cl-pnet:close-connection conn))
-                            (progn (setf received t)
-                                   (funcall parser data nil)))))
-    (cl-pnet:send-data conn req
-                       :on-error (lambda (e) (fail-request e))))))
+                 (when timer (ignore-errors (cl-pnet:timer-stop timer)))
+                 (%process-response-headers resp-headers cookie-jar target-host)
+                 (if (%keep-alive-p resp-headers keep-alive version)
+                     (%pool-put-key pool-key conn owner)
+                     (ignore-errors (cl-pnet:close-connection conn)))
+                 (when on-response
+                   (funcall on-response status resp-headers body-str))))
+             :on-error
+             (lambda (reason)
+               (fail-request reason))))
+      (setf timer
+            (when (and timeout (plusp timeout))
+              (cl-pnet:timer-start
+               timeout 0
+               (lambda ()
+                 (unless delivered
+                   (setf delivered t)
+                   (%pool-remove-key pool-key conn owner)
+                   (ignore-errors (cl-pnet:close-connection conn))
+                   (when on-error
+                     (funcall on-error
+                              (make-condition 'simple-error
+                                              :format-control "request timeout"))))))))
+      (note-request-abort (lambda ()
+                            (unless delivered
+                              (setf delivered t)
+                              (when timer (ignore-errors (cl-pnet:timer-stop timer)))
+                              (%pool-remove-key pool-key conn owner)
+                              (ignore-errors (cl-pnet:close-connection conn)))))
+      ;; Install the reader before sending. On a kept-alive connection the
+      ;; previous request's reader is still attached until this replaces it,
+      ;; and a response that arrives first would be consumed by the finished
+      ;; parser and lost.
+      (cl-pnet:tcp-read conn
+                        (lambda (data)
+                          (if (null data)
+                              (progn (funcall parser nil t)
+                                     (ignore-errors (cl-pnet:close-connection conn)))
+                              (progn (when (plusp (length data))
+                                       (setf received t))
+                                     (funcall parser data nil)))))
+      (cl-pnet:send-data conn req
+                         :on-error (lambda (e) (fail-request e))))))
+
+(defun %absolute-request-target (scheme host port path)
+  "ABSOLUTE-FORM request target for an HTTP proxy, without userinfo."
+  (format nil "~A://~A~A"
+          (string-downcase scheme)
+          (balkort.url:host-header-value host port scheme)
+          (if (or (null path) (zerop (length path))) "/" path)))
 
 (defun %http1-request-raw (method url &key headers body on-response on-error
                                       timeout cookie-jar verify on-data proxy
                                       (keep-alive t) ca-certificates server-name
                                       connect-address connect-addresses resolver
-                                      raw-response-body)
-  (multiple-value-bind (scheme host0 port0 path0) (%parse-url url)
-    (let* ((px (or proxy (uiop:getenv "HTTP_PROXY") (uiop:getenv "http_proxy")))
-           (use-px (and px (string= scheme "http")))
-           (phost (if use-px (nth-value 1 (%parse-url px)) host0))
-           (pport (if use-px (nth-value 2 (%parse-url px)) port0))
-           (host (if use-px phost host0))
-           (port (if use-px pport port0))
-           (path (if use-px url path0)))
-      ;; A name goes to the resolver; the answer comes back on the loop and
-      ;; this function re-enters with CONNECT-ADDRESS set.  The resolver
-      ;; hands over every address it found: a name that has both an IPv6
-      ;; and an IPv4 record may point at a peer listening on only one, so
-      ;; CONNECT-ADDRESSES keeps the rest for the connection to try when
-      ;; the first is refused.
-      (when (and (null connect-address)
-                 (not (burzay:numeric-address-p host)))
-        (return-from %http1-request-raw
-          (burzay:resolve-host-addresses
-           host
-           (let ((h *request-handle*))
-             (lambda (addresses)
-               (unless (%request-cancelled-p h)
-                 (let ((*request-handle* h))
-                   (%http1-request-raw method url
-                                       :headers headers :body body
-                                       :on-response on-response :on-error on-error
-                                       :timeout timeout :cookie-jar cookie-jar
-                                       :verify verify :on-data on-data :proxy proxy
-                                       :keep-alive keep-alive
-                                       :ca-certificates ca-certificates
-                                       :server-name server-name
-                                       :connect-address (first addresses)
-                                       :connect-addresses (rest addresses)
-                                       :resolver resolver
-                                       :raw-response-body raw-response-body)))))
-           (lambda (e) (when on-error (funcall on-error e)))
-           :resolver resolver)))
-      (let ((connect-host (or connect-address host))
-            (owner (%current-thread)))
-        (when (string= scheme "https")
-          (return-from %http1-request-raw
-            (%http1-request-https method url
-                                  :headers headers :body body
-                                  :on-response on-response :on-error on-error
-                                  :timeout timeout :cookie-jar cookie-jar
-                                  :verify verify :proxy proxy :on-data on-data
-                                  :ca-certificates ca-certificates
-                                  :server-name server-name
-                                  :connect-address connect-address
-                                  :connect-addresses connect-addresses
-                                  :resolver resolver
-                                  :raw-response-body raw-response-body)))
-        (let ((pooled (when keep-alive (%pool-get host port owner)))
-              (h *request-handle*))
-          (labels ((try-next-address ()
-                     (when (and connect-addresses
-                                (not (%request-cancelled-p h)))
-                       (let ((*request-handle* h))
-                         (%http1-request-raw method url
-                                             :headers headers :body body
-                                             :on-response on-response :on-error on-error
-                                             :timeout timeout :cookie-jar cookie-jar
-                                             :verify verify :on-data on-data :proxy proxy
-                                             :keep-alive keep-alive
-                                             :ca-certificates ca-certificates
-                                             :server-name server-name
-                                             :connect-address (first connect-addresses)
-                                             :connect-addresses (rest connect-addresses)
-                                             :resolver resolver
-                                             :raw-response-body raw-response-body))))
-                   (connect-fresh ()
-                   (cl-pnet:tcp-connect connect-host port
-                    :on-connect (lambda (conn)
-                                  (if (%request-cancelled-p h)
-                                      (cl-pnet:close-connection conn)
-                                      (let ((*request-handle* h))
-                                        (%http1-do-request conn host port method path headers body
-                                                           on-response on-error timeout cookie-jar
-                                                           verify on-data keep-alive owner
-                                                           :raw-response-body raw-response-body))))
-                    :on-error (lambda (e)
-                                (if connect-addresses
-                                    (try-next-address)
-                                    (when on-error (funcall on-error e)))))))
-            (if pooled
-                (%http1-do-request pooled host port method path headers body
-                                   on-response on-error timeout cookie-jar verify
-                                   on-data keep-alive owner
-                                   :raw-response-body raw-response-body
-                                   :on-stale (lambda ()
-                                               (unless (%request-cancelled-p h)
-                                                 (let ((*request-handle* h))
-                                                   (connect-fresh)))))
-                (connect-fresh))))))))
+                                      raw-response-body (body-limit cl-http1-codec:+default-body-limit+))
+  (let ((owner (%current-thread))
+        (h *request-handle*))
+    (handler-case
+      (multiple-value-bind (scheme host0 port0 path0) (balkort.url:parse-url url)
+        (let* ((proxy-url (balkort.url:proxy-for-url url proxy))
+               (proxy-parts (when proxy-url
+                              (multiple-value-list
+                               (balkort.url:parse-url proxy-url))))
+               (conn-host (if proxy-parts (nth 1 proxy-parts) host0))
+               (conn-port (if proxy-parts (nth 2 proxy-parts) port0))
+               (use-tls (string-equal scheme "https")))
+          ;; A name goes to the resolver; the answer comes back on the loop
+          ;; and this function re-enters with CONNECT-ADDRESS set.  Resolve
+          ;; the CONNECTION endpoint (the proxy when one is used), never the
+          ;; target of an HTTPS tunnel or of an HTTP proxy request.
+          (when (and (null connect-address)
+                     (not (burzay:numeric-address-p conn-host)))
+            (return-from %http1-request-raw
+              (burzay:resolve-host-addresses
+               conn-host
+               (lambda (addresses)
+                 (unless (%request-cancelled-p h)
+                   (let ((*request-handle* h)
+                         (*pool-owner* owner))
+                     (%http1-request-raw method url
+                                         :headers headers :body body
+                                         :on-response on-response :on-error on-error
+                                         :timeout timeout :cookie-jar cookie-jar
+                                         :verify verify :on-data on-data :proxy proxy
+                                         :keep-alive keep-alive
+                                         :ca-certificates ca-certificates
+                                         :server-name server-name
+                                         :connect-address (first addresses)
+                                         :connect-addresses (rest addresses)
+                                         :resolver resolver
+                                         :raw-response-body raw-response-body
+                                         :body-limit body-limit))))
+               (lambda (e)
+                 (unless (%request-cancelled-p h)
+                   (when on-error (funcall on-error e))))
+               :resolver resolver)))
+          (if use-tls
+              ;; TLS connections (including CONNECT tunnels) carry their own
+              ;; pool and TLS lifecycle.
+              (let ((*pool-owner* owner))
+                (funcall #'%http1-request-https method url
+                         :headers headers :body body
+                         :on-response on-response :on-error on-error
+                         :timeout timeout :cookie-jar cookie-jar
+                         :verify verify :proxy proxy :proxy-url proxy-url
+                         :on-data on-data :keep-alive keep-alive
+                         :ca-certificates ca-certificates
+                         :server-name server-name
+                         :connect-address (or connect-address conn-host)
+                         :connect-addresses connect-addresses
+                         :resolver resolver
+                         :raw-response-body raw-response-body
+                         :body-limit body-limit))
+              (let* ((connect-host (or connect-address conn-host))
+                     (pool-key (format nil "http|~A:~A|~A"
+                                       conn-host conn-port
+                                       (or proxy-url "")))
+                     (host-header (balkort.url:host-header-value
+                                   host0 port0 "http"))
+                     (request-target
+                       (if proxy-url
+                           (%absolute-request-target scheme host0 port0 path0)
+                           path0))
+                     (request-headers
+                       (if proxy-url
+                           (append headers (proxy-header-list proxy-url))
+                           headers))
+                     (pooled (when keep-alive (%pool-get-key pool-key owner))))
+                (labels ((try-next-address ()
+                           (when (and connect-addresses
+                                      (not (%request-cancelled-p h)))
+                             (let ((*request-handle* h)
+                                   (*pool-owner* owner))
+                               (%http1-request-raw method url
+                                                   :headers headers :body body
+                                                   :on-response on-response :on-error on-error
+                                                   :timeout timeout :cookie-jar cookie-jar
+                                                   :verify verify :on-data on-data :proxy proxy
+                                                   :keep-alive keep-alive
+                                                   :ca-certificates ca-certificates
+                                                   :server-name server-name
+                                                   :connect-address (first connect-addresses)
+                                                   :connect-addresses (rest connect-addresses)
+                                                   :resolver resolver
+                                                   :raw-response-body raw-response-body
+                                                   :body-limit body-limit))))
+                         (send-on (conn &optional from-pool)
+                           (%http1-do-request conn pool-key host-header host0
+                                              method request-target request-headers body
+                                              on-response on-error timeout cookie-jar
+                                              verify on-data keep-alive owner
+                                              :raw-response-body raw-response-body
+                                              :body-limit body-limit
+                                              :on-stale
+                                              (when (and from-pool pooled)
+                                                (lambda ()
+                                                  (unless (%request-cancelled-p h)
+                                                    (let ((*request-handle* h)
+                                                          (*pool-owner* owner))
+                                                      (connect-fresh)))))))
+                         (connect-fresh ()
+                           (let ((connecting t)
+                                 (conn nil))
+                             (flet ((abort-connect ()
+                                      (when connecting
+                                        (setf connecting nil)
+                                        (when conn
+                                          (ignore-errors
+                                            (cl-pnet:close-connection conn))))))
+                               (setf conn
+                                     (cl-pnet:tcp-connect connect-host conn-port
+                                      :on-connect
+                                      (lambda (c)
+                                        (setf connecting nil)
+                                        (if (%request-cancelled-p h)
+                                            (ignore-errors (cl-pnet:close-connection c))
+                                            (let ((*request-handle* h)
+                                                  (*pool-owner* owner))
+                                              (send-on c))))
+                                      :on-error
+                                      (lambda (e)
+                                        (setf connecting nil)
+                                        (unless (%request-cancelled-p h)
+                                          (if connect-addresses
+                                              (let ((*request-handle* h)
+                                                    (*pool-owner* owner))
+                                                (try-next-address))
+                                              (when on-error (funcall on-error e)))))))
+                               (when connecting
+                                 (if (%request-cancelled-p h)
+                                     (abort-connect)
+                                     (note-request-abort #'abort-connect)))))))
+                  (if pooled
+                      (send-on pooled t)
+                      (connect-fresh)))))))
+    (error (e)
+      (unless (%request-cancelled-p h)
+        (when on-error (funcall on-error e)))
+      nil))))
 
 (defun %retryable-method-p (method)
   "Requests safe to resend after a failure: methods with no side effects."
@@ -537,171 +546,520 @@ server and is resent on a fresh connection."
                                  (follow-redirects t) (max-redirects 5)
                                  timeout cookie-jar (verify t) on-data proxy
                                  (keep-alive t) (retries 0) ca-certificates
-                                 server-name resolver raw-response-body)
-  "Async HTTP/1.1 request, following redirects when FOLLOW-REDIRECTS."
-  (let ((h *request-handle*))
-  (labels ((do-req (m u hdrs bd depth attempt)
-            (unless (%request-cancelled-p h)
-             (let ((*request-handle* h))
-             (%http1-request-raw m u
-               :headers hdrs :body bd :timeout timeout :cookie-jar cookie-jar
-               :verify verify :on-data on-data :proxy proxy
-               :keep-alive keep-alive
-               :ca-certificates ca-certificates :server-name server-name
-               :resolver resolver
-               :raw-response-body raw-response-body
-               :on-response
-               (lambda (status resp-headers body)
-                 (if (and follow-redirects
-                          (member status '(301 302 303 307 308))
-                          (plusp depth))
-                     (let ((loc (cdr (assoc "location" resp-headers
-                                            :test #'string-equal))))
-                       (if loc
-                           (do-req (if (= status 303) "GET" m)
-                                   (%resolve-location u loc)
-                                   (if (= status 303) nil hdrs)
-                                   (if (= status 303) nil bd)
-                                   (1- depth)
-                                   attempt)
-                           (when on-response
-                             (funcall on-response status resp-headers body))))
-                     (when on-response
-                       (funcall on-response status resp-headers body))))
-               :on-error
-               (lambda (e)
-                 (if (and (< attempt retries) (%retryable-method-p m))
-                     (cl-pnet:timer-start 1 0 (lambda ()
-                                                (do-req m u hdrs bd depth (1+ attempt))))
-                     (when on-error (funcall on-error e)))))))))
-    (do-req method url headers body max-redirects 0))))
+                                 server-name resolver raw-response-body
+                                 (body-limit cl-http1-codec:+default-body-limit+))
+  "Async HTTP/1.1 request, following redirects when FOLLOW-REDIRECTS.
+
+One timeout bounds the whole exchange: name resolution, connect, TLS
+handshake, redirects and the final response.  URL and request-building
+errors are delivered to ON-ERROR instead of signalled synchronously."
+  (let* ((*pool-owner* (or *pool-owner* (bt:current-thread)))
+         (owner *pool-owner*)
+         (own-handle (null *request-handle*))
+         (h (or *request-handle* (make-request-handle)))
+         (finished nil)
+         (deadline nil)
+         (handled-error (lambda (e)
+                          (unless finished
+                            (setf finished t
+                                  (request-handle-abort h) nil)
+                            (when deadline
+                              (ignore-errors (cl-pnet:timer-stop deadline))
+                              (setf deadline nil))
+                            (when on-error (funcall on-error e))))))
+    (labels ((timeout-expired ()
+               (unless finished
+                 (setf finished t
+                       deadline nil)
+                 (let ((abort (request-handle-abort h)))
+                   (setf (request-handle-abort h) nil)
+                   (when abort (ignore-errors (funcall abort))))
+                 ;; Deliver the error before marking the shared handle
+                 ;; cancelled: callers such as HTTP-REQUEST wrap ON-ERROR
+                 ;; with a cancellation check.
+                 (when on-error
+                   (funcall on-error
+                            (make-condition 'simple-error
+                                            :format-control "request timeout")))
+                 (setf (request-handle-cancelled h) t)))
+             (do-req (m u hdrs bd depth attempt)
+               (unless (%request-cancelled-p h)
+                 (let ((*request-handle* h)
+                       (*pool-owner* owner))
+                   (handler-case
+                       (%http1-request-raw
+                        m u
+                        :headers hdrs :body bd :timeout timeout
+                        :cookie-jar cookie-jar :verify verify
+                        :on-data on-data :proxy proxy
+                        :keep-alive keep-alive
+                        :ca-certificates ca-certificates
+                        :server-name server-name :resolver resolver
+                        :raw-response-body raw-response-body
+                        :body-limit body-limit
+                        :on-response
+                        (lambda (status resp-headers resp-body)
+                          (unless finished
+                            (let ((loc (and follow-redirects
+                                            (member status '(301 302 303 307 308))
+                                            (plusp depth)
+                                            (cdr (assoc "location" resp-headers
+                                                        :test #'string-equal)))))
+                              (if loc
+                                  (handler-case
+                                      (multiple-value-bind
+                                            (next-method next-url next-headers next-body)
+                                          (balkort.url:next-redirect-request
+                                           status m u hdrs bd loc)
+                                        (do-req next-method next-url next-headers
+                                                next-body (1- depth) attempt))
+                                    (error (e) (funcall handled-error e)))
+                                  (progn
+                                    (setf finished t
+                                          (request-handle-abort h) nil)
+                                    (when deadline
+                                      (ignore-errors (cl-pnet:timer-stop deadline))
+                                      (setf deadline nil))
+                                    (when on-response
+                                      (funcall on-response status resp-headers
+                                               resp-body)))))))
+                        :on-error
+                        (lambda (e)
+                          (unless finished
+                            (if (and (< attempt retries) (%retryable-method-p m))
+                                (cl-pnet:timer-start
+                                 1 0
+                                 (lambda ()
+                                   (unless finished
+                                     (do-req m u hdrs bd depth (1+ attempt)))))
+                                (funcall handled-error e)))))
+                     (error (e) (funcall handled-error e)))))))
+      (handler-case
+          (progn
+            (when (and timeout (plusp timeout))
+              (setf deadline
+                    (cl-pnet:timer-start timeout 0 #'timeout-expired)))
+            (do-req method url headers body max-redirects 0)
+            (when own-handle h))
+        (error (e)
+          (funcall handled-error e)
+          nil)))))
 
 (defun http1-request-on-client (client method host port path
                                 &key headers body on-response on-error on-data
                                      timeout cookie-jar verify keep-alive
-                                     raw-response-body)
+                                     raw-response-body (body-limit cl-http1-codec:+default-body-limit+)
+                                     on-stale on-settled)
   "Send METHOD PATH over the already-open TLS CLIENT (ALPN http/1.1) and
 return a handler (EVENT ARGUMENT) for :DATA, :ERROR and :CLOSE. The caller
-owns redirects and pooling."
-  (declare (ignore verify keep-alive))
-  ;; Host carries the port when it is not the scheme default: this is the
-  ;; TLS path, so the default is 443 (RFC 9110 4.3.4, 7.2). The cookie jar
-  ;; keys on the origin host name, so it keeps HOST alone.
-  (let* ((host-hdr (if (or (null port) (eql port 443))
-                       host
-                       (format nil "~A:~A" host port)))
+owns redirects and pooling.
+
+ON-SETTLED is called once with T (connection reusable) or NIL (failed or
+not reusable) before the final response/error callback.  ON-STALE, when
+given, is called instead of ON-ERROR when a reused connection fails before
+any response octet arrives and the method is safe to retry."
+  (declare (ignore verify))
+  (let* ((host-hdr (balkort.url:host-header-value host port "https"))
          (cookie-header (%request-cookie-header cookie-jar host))
          (all-headers (if cookie-header (append headers (list cookie-header)) headers))
-         (req (%build-request method path all-headers host-hdr body))
+         (req (handler-case
+                  (%build-request method path all-headers host-hdr body
+                                  :keep-alive keep-alive)
+                (error (e)
+                  (when on-settled (funcall on-settled nil))
+                  (when on-error (funcall on-error e))
+                  nil)))
          (delivered nil)
+         (received nil)
          (timer nil)
-         (parser (make-http1-response-parser
-                  method
-                  :raw-body raw-response-body
-                  :on-body (lambda (octets)
-                             (when on-data (funcall on-data octets)))
-                  :on-complete
-                  (lambda (status resp-headers body-str &optional version)
-                    (declare (ignore version))
-                    (unless delivered
-                      (setf delivered t)
-                      (when timer (ignore-errors (cl-pnet:timer-stop timer)))
-                      (%process-response-headers resp-headers cookie-jar host)
-                      (when on-response
-                        (funcall on-response status resp-headers body-str))))
-                  :on-error
-                  (lambda (reason)
-                    (unless delivered
-                      (setf delivered t)
-                      (when timer (ignore-errors (cl-pnet:timer-stop timer)))
-                      (when on-error (funcall on-error reason)))))))
-    (setf timer
-          (when timeout
-            (cl-pnet:timer-start
-             timeout 0
-             (lambda ()
+         (parser nil))
+    (labels ((settle (reusable)
+               (when on-settled
+                 (let ((cb on-settled))
+                   (setf on-settled nil)
+                   (funcall cb reusable))))
+             (fail (reason)
                (unless delivered
                  (setf delivered t)
-                 (ignore-errors (cl-pnet-tls-client:tls-client-close client))
-                 (when on-error
-                   (funcall on-error
-                            (make-condition 'simple-error
-                                            :format-control "request timeout"))))))))
-    (cl-pnet-tls-client:tls-client-send client req)
-    (lambda (event argument)
-      (case event
-        (:data (funcall parser argument nil))
-        (:error
-         (unless delivered
-           (setf delivered t)
-           (when timer (ignore-errors (cl-pnet:timer-stop timer)))
-           (when on-error (funcall on-error argument))))
-        (:close (funcall parser nil t))))))
+                 (when timer (ignore-errors (cl-pnet:timer-stop timer)))
+                 (settle nil)
+                 (if (and on-stale (not received)
+                          (%retryable-method-p method))
+                     (funcall on-stale)
+                     (when on-error (funcall on-error reason))))))
+      (unless req
+        (return-from http1-request-on-client
+          (lambda (event argument) (declare (ignore event argument)) nil)))
+      (setf parser
+            (make-http1-response-parser
+             method
+             :raw-body raw-response-body
+             :body-limit body-limit
+             :on-body (lambda (octets)
+                        (when (and on-data (not delivered))
+                          (funcall on-data octets)))
+             :on-complete
+             (lambda (status resp-headers body-str &optional version)
+               (unless delivered
+                 (setf delivered t)
+                 (when timer (ignore-errors (cl-pnet:timer-stop timer)))
+                 (%process-response-headers resp-headers cookie-jar host)
+                 (let ((reusable (%keep-alive-p resp-headers keep-alive version)))
+                   (settle reusable)
+                   (when on-response
+                     (funcall on-response status resp-headers body-str)))))
+             :on-error (lambda (reason) (fail reason))))
+      (setf timer
+            (when (and timeout (plusp timeout))
+              (cl-pnet:timer-start
+               timeout 0
+               (lambda ()
+                 (unless delivered
+                   (fail (make-condition 'simple-error
+                                         :format-control "request timeout")))))))
+      (cl-pnet-tls-client:tls-client-send client req)
+      (lambda (event argument)
+        (unless delivered
+          (case event
+            (:data
+             (when (and argument (plusp (length argument)))
+               (setf received t))
+             (funcall parser argument nil))
+            (:error (fail argument))
+            (:close (funcall parser nil t))))))))
+
+;;; ---- HTTPS/1.1 TLS connection pool ----
+
+(defstruct (h1-tls-entry (:constructor %make-h1-tls-entry (&key key owner)))
+  key
+  owner
+  client
+  handler
+  (closed nil))
+
+(defparameter *http1-tls-pools*
+  (cl-cht:make-cht :test 'eq :size 16 :mode :auto)
+  "Caller thread -> HTTPS/1.1 idle TLS connection entries.")
+
+(defun %tls-pool-for (owner)
+  (or (cl-cht:cht-gethash owner *http1-tls-pools*)
+      (setf (cl-cht:cht-gethash owner *http1-tls-pools*)
+            (make-hash-table :test 'equal))))
+
+(defun %https-pool-key (server-name target-host target-port verify
+                        ca-certificates proxy-url)
+  "Pool key for an HTTPS/1.1 connection; the same connection target,
+trust policy and proxy share a pool."
+  (format nil "https|~A|~A:~A|~A|~A|~A"
+          (or server-name "")
+          target-host target-port
+          (if verify "verify" "insecure")
+          (or ca-certificates "")
+          (or proxy-url "")))
+
+(defun %tls-pool-get (key owner)
+  (let* ((pool (%tls-pool-for owner))
+         (entry (pop (gethash key pool))))
+    (when (and entry
+               (not (h1-tls-entry-closed entry))
+               (h1-tls-entry-client entry))
+      entry)))
+
+(defun %tls-pool-put (entry)
+  (let ((key (h1-tls-entry-key entry))
+        (owner (h1-tls-entry-owner entry)))
+    (when (and key owner (not (h1-tls-entry-closed entry)))
+      (let ((pool (%tls-pool-for owner)))
+        (setf (gethash key pool)
+              (cons entry (remove entry (gethash key pool) :test #'eq)))))))
+
+(defun %tls-pool-remove (entry)
+  (let ((key (h1-tls-entry-key entry))
+        (owner (h1-tls-entry-owner entry)))
+    (when (and key owner)
+      (let ((pool (%tls-pool-for owner)))
+        (setf (gethash key pool)
+              (remove entry (gethash key pool) :test #'eq))))))
+
+(defun %h1-tls-retire (entry &key close)
+  (%tls-pool-remove entry)
+  (let ((client (h1-tls-entry-client entry)))
+    (setf (h1-tls-entry-handler entry) nil)
+    (unless (h1-tls-entry-closed entry)
+      (setf (h1-tls-entry-closed entry) t)
+      (when (and close client)
+        (ignore-errors
+          (cl-pnet-tls-client:tls-client-close client))))))
+
+(defun %h1-tls-on-data (entry data)
+  (let ((handler (h1-tls-entry-handler entry)))
+    (if handler
+        (funcall handler :data data)
+        ;; A connection sitting idle in the pool is not receiving a new
+        ;; response; unexpected data means it is unusable.
+        (%h1-tls-retire entry :close t))))
+
+(defun %h1-tls-on-error (entry reason)
+  (let ((handler (h1-tls-entry-handler entry)))
+    (%tls-pool-remove entry)
+    (setf (h1-tls-entry-closed entry) t
+          (h1-tls-entry-handler entry) nil)
+    (when handler
+      (funcall handler :error reason))))
+
+(defun %h1-tls-on-close (entry reason)
+  (let ((handler (h1-tls-entry-handler entry)))
+    (%tls-pool-remove entry)
+    (setf (h1-tls-entry-closed entry) t
+          (h1-tls-entry-handler entry) nil)
+    (when handler
+      (funcall handler :close reason))))
 
 (defun %http1-request-https (method url &key headers body on-response on-error
-                                        timeout cookie-jar verify proxy on-data
-                                        ca-certificates server-name
-                                        connect-address connect-addresses resolver
-                                        raw-response-body)
-  "HTTPS/1.1 variant of %http1-request-raw: negotiate http/1.1 explicitly."
-  (declare (ignore proxy))
-  ;; RESOLVER is not used here: %http1-request-raw already ran the
-  ;; resolution before calling in, passing the answer as CONNECT-ADDRESS.
+                                        timeout cookie-jar verify proxy proxy-url
+                                        on-data keep-alive ca-certificates
+                                        server-name connect-address
+                                        connect-addresses resolver
+                                        raw-response-body (body-limit cl-http1-codec:+default-body-limit+))
+  "HTTPS/1.1 variant of %http1-request-raw: negotiate http/1.1 explicitly,
+optional HTTP CONNECT proxy, and pool idle TLS connections."
   (declare (ignore resolver))
-  (multiple-value-bind (scheme host port path) (%parse-url url)
-    (declare (ignore scheme))
-    (let ((handler nil)
-          (h *request-handle*))
-     (let ((client
-      (cl-pnet-tls-client:make-tls-client
-       (or connect-address host) port
-       :verify-mode (if verify :peer :none)
-       :ca-certificates
-       (when verify
-         (or ca-certificates
-             (probe-file "/etc/ssl/certs/ca-certificates.crt")
-             (probe-file "/etc/pki/tls/certs/ca-bundle.crt")))
-       :hostname (or server-name host)
-       :alpn '("http/1.1")
-       :on-open (lambda (c alpn)
-                  (declare (ignore alpn))
-                  (if (%request-cancelled-p h)
-                      (ignore-errors (cl-pnet-tls-client:tls-client-close c))
-                  (setf handler
-                        (http1-request-on-client
-                         c method host port path
-                         :headers headers :body body
-                         :on-response on-response :on-error on-error
-                         :on-data on-data :timeout timeout
-                         :cookie-jar cookie-jar :verify verify
-                         :raw-response-body raw-response-body))))
-       :on-data (lambda (c data)
-                  (declare (ignore c))
-                  (when handler (funcall handler :data data)))
-       :on-error (lambda (c e)
-                   (declare (ignore c))
-                   (cond
-                     (handler (funcall handler :error e))
-                     ((and connect-addresses
-                           (not (%request-cancelled-p h)))
-                      (let ((*request-handle* h))
-                        (%http1-request-raw method url
-                                            :headers headers :body body
-                                            :on-response on-response :on-error on-error
-                                            :timeout timeout :cookie-jar cookie-jar
-                                            :verify verify :proxy proxy :on-data on-data
-                                            :ca-certificates ca-certificates
-                                            :server-name server-name
-                                            :connect-address (first connect-addresses)
-                                            :connect-addresses (rest connect-addresses)
-                                            :resolver resolver
-                                            :raw-response-body raw-response-body)))
-                     (t (when on-error (funcall on-error e)))))
-       :on-close (lambda (c reason)
-                   (declare (ignore c reason))
-                   (when handler (funcall handler :close nil))))))
-       (when client
-         (let ((*request-handle* h))
-           (note-request-abort
-            (lambda () (ignore-errors (cl-pnet-tls-client:tls-client-close client))))))
-       client))))
+  (handler-case
+      (multiple-value-bind (scheme target-host target-port target-path) (balkort.url:parse-url url)
+        (declare (ignore scheme))
+        (let* ((proxy-url (or proxy-url
+                              (balkort.url:proxy-for-url url proxy)))
+               (proxy-parts (when proxy-url
+                              (multiple-value-list
+                               (balkort.url:parse-url proxy-url))))
+               (proxy-host (nth 1 proxy-parts))
+               (proxy-port (nth 2 proxy-parts))
+               (pool-key (%https-pool-key server-name target-host target-port
+                                          verify ca-certificates proxy-url))
+               (owner (%current-thread))
+               (h *request-handle*)
+               (active nil))
+          (labels ((start-on-entry (entry client from-pool)
+                     (let ((*request-handle* h)
+                           (*pool-owner* owner))
+                       (setf active t)
+                       (let* ((handler
+                                (http1-request-on-client
+                                 client method target-host target-port target-path
+                                 :headers headers :body body
+                                 :on-response on-response
+                                 :on-error on-error
+                                 :on-data on-data :timeout timeout
+                                 :cookie-jar cookie-jar :verify verify
+                                 :keep-alive keep-alive
+                                 :raw-response-body raw-response-body
+                                 :body-limit body-limit
+                                 :on-stale
+                                 (when from-pool
+                                   (lambda ()
+                                     (unless (%request-cancelled-p h)
+                                       (let ((*request-handle* h)
+                                             (*pool-owner* owner))
+                                         (connect-fresh)))))
+                                 :on-settled
+                                 (lambda (reusable)
+                                   (setf active nil)
+                                   (if (and keep-alive reusable
+                                            (not (h1-tls-entry-closed entry))
+                                            (not (%request-cancelled-p h)))
+                                       (progn
+                                         (setf (h1-tls-entry-handler entry) nil)
+                                         (%tls-pool-put entry))
+                                       (%h1-tls-retire entry :close t))))))
+                         (setf (h1-tls-entry-handler entry) handler)
+                         (note-request-abort
+                          (lambda ()
+                            (when active
+                              (setf active nil)
+                              (%h1-tls-retire entry :close t)))))))
+                   (try-next-address ()
+                     (when (and connect-addresses
+                                (not (%request-cancelled-p h)))
+                       (let ((*request-handle* h)
+                             (*pool-owner* owner))
+                         (%http1-request-raw
+                          method url
+                          :headers headers :body body
+                          :on-response on-response :on-error on-error
+                          :timeout timeout :cookie-jar cookie-jar
+                          :verify verify :proxy proxy :on-data on-data
+                          :keep-alive keep-alive
+                          :ca-certificates ca-certificates
+                          :server-name server-name
+                          :connect-address (first connect-addresses)
+                          :connect-addresses (rest connect-addresses)
+                          :raw-response-body raw-response-body
+                          :body-limit body-limit))))
+                   (tls-failed (entry reason)
+                     (let ((handler (h1-tls-entry-handler entry)))
+                       (%h1-tls-retire entry :close t)
+                       (unless (%request-cancelled-p h)
+                         (cond
+                           (handler
+                            ;; The request was already running; let its
+                            ;; stale/error path report it.
+                            (funcall handler :error reason))
+                           ((and connect-addresses
+                                 (not (%request-cancelled-p h)))
+                            (try-next-address))
+                           (t
+                            (when on-error (funcall on-error reason)))))))
+                   (make-tls-over (entry conn)
+                     (let ((client
+                             (cl-pnet-tls-client:make-tls-client-on-connection
+                              conn
+                              :verify-mode (if verify :peer :none)
+                              :ca-certificates
+                              (when verify
+                                (or ca-certificates
+                                    (probe-file "/etc/ssl/certs/ca-certificates.crt")
+                                    (probe-file "/etc/pki/tls/certs/ca-bundle.crt")))
+                              :hostname (or server-name target-host)
+                              :alpn '("http/1.1")
+                              :timeout timeout
+                              :on-open
+                              (lambda (c alpn)
+                                (declare (ignore alpn))
+                                (setf (h1-tls-entry-client entry) c)
+                                (cond
+                                  ((%request-cancelled-p h)
+                                   (%h1-tls-retire entry :close t))
+                                  ((h1-tls-entry-closed entry) nil)
+                                  (t (start-on-entry entry c nil))))
+                              :on-data
+                              (lambda (c data)
+                                (declare (ignore c))
+                                (%h1-tls-on-data entry data))
+                              :on-error
+                              (lambda (c e)
+                                (declare (ignore c))
+                                (if (h1-tls-entry-handler entry)
+                                    (%h1-tls-on-error entry e)
+                                    (tls-failed entry e)))
+                              :on-close
+                              (lambda (c reason)
+                                (declare (ignore c))
+                                (%h1-tls-on-close entry reason)))))
+                       (setf (h1-tls-entry-client entry) client)
+                       ;; If ON-OPEN ran synchronously, START-ON-ENTRY
+                       ;; already installed the abort that retires the
+                       ;; active request; do not overwrite it.
+                       (unless (h1-tls-entry-handler entry)
+                         (note-request-abort
+                          (lambda ()
+                            (%h1-tls-retire entry :close t))))
+                       client))
+                   (connect-fresh ()
+                     (let ((entry (%make-h1-tls-entry :key pool-key :owner owner)))
+                       (setf (h1-tls-entry-client entry) nil)
+                       (if proxy-url
+                           (let ((connecting t)
+                                 (conn nil))
+                             (labels ((abort-connect ()
+                                        (when conn
+                                          (ignore-errors
+                                            (cl-pnet:close-connection conn)))))
+                               (setf conn
+                                     (cl-pnet:tcp-connect
+                                      (or connect-address proxy-host) proxy-port
+                                      :on-connect
+                                      (lambda (c)
+                                        (setf connecting nil
+                                              conn c)
+                                        (if (%request-cancelled-p h)
+                                            (ignore-errors (cl-pnet:close-connection c))
+                                            (let ((*request-handle* h)
+                                                  (*pool-owner* owner))
+                                              ;; Abort closes the raw socket while
+                                              ;; the CONNECT response is pending.
+                                              (note-request-abort #'abort-connect)
+                                              (proxy-connect-on-connection
+                                               c proxy-url target-host target-port
+                                               (lambda (connection)
+                                                 (declare (ignore connection))
+                                                 (unless (%request-cancelled-p h)
+                                                   (handler-case
+                                                       (let ((*request-handle* h)
+                                                             (*pool-owner* owner))
+                                                         (make-tls-over entry c))
+                                                     (error (e)
+                                                       (tls-failed entry e)))))
+                                               (lambda (reason)
+                                                 (unless (%request-cancelled-p h)
+                                                   (if connect-addresses
+                                                       (let ((*request-handle* h)
+                                                             (*pool-owner* owner))
+                                                         (try-next-address))
+                                                       (when on-error
+                                                         (funcall on-error reason)))))))))
+                                      :on-error
+                                      (lambda (e)
+                                        (setf connecting nil
+                                              conn nil)
+                                        (unless (%request-cancelled-p h)
+                                          (if connect-addresses
+                                              (let ((*request-handle* h)
+                                                    (*pool-owner* owner))
+                                                (try-next-address))
+                                              (when on-error (funcall on-error e)))))))
+                               (when connecting
+                                 (if (%request-cancelled-p h)
+                                     (abort-connect)
+                                     (note-request-abort #'abort-connect)))))
+                           (let ((client
+                                   (cl-pnet-tls-client:make-tls-client
+                                    (or connect-address target-host) target-port
+                                    :verify-mode (if verify :peer :none)
+                                    :ca-certificates
+                                    (when verify
+                                      (or ca-certificates
+                                          (probe-file "/etc/ssl/certs/ca-certificates.crt")
+                                          (probe-file "/etc/pki/tls/certs/ca-bundle.crt")))
+                                    :hostname (or server-name target-host)
+                                    :alpn '("http/1.1")
+                                    :timeout timeout
+                                    :on-open
+                                    (lambda (c alpn)
+                                      (declare (ignore alpn))
+                                      (setf (h1-tls-entry-client entry) c)
+                                      (cond
+                                        ((%request-cancelled-p h)
+                                         (%h1-tls-retire entry :close t))
+                                        ((h1-tls-entry-closed entry) nil)
+                                        (t (start-on-entry entry c nil))))
+                                    :on-data
+                                    (lambda (c data)
+                                      (declare (ignore c))
+                                      (%h1-tls-on-data entry data))
+                                    :on-error
+                                    (lambda (c e)
+                                      (declare (ignore c))
+                                      (if (h1-tls-entry-handler entry)
+                                          (%h1-tls-on-error entry e)
+                                          (tls-failed entry e)))
+                                    :on-close
+                                    (lambda (c reason)
+                                      (declare (ignore c))
+                                      (%h1-tls-on-close entry reason)))))
+                             (setf (h1-tls-entry-client entry) client)
+                             (unless (h1-tls-entry-handler entry)
+                               (note-request-abort
+                                (lambda ()
+                                  (when (and (not (h1-tls-entry-handler entry))
+                                             (not (h1-tls-entry-closed entry)))
+                                    (%h1-tls-retire entry :close t)))))
+                             client)))))
+            (let ((pooled (when keep-alive (%tls-pool-get pool-key owner))))
+              (if pooled
+                  (progn
+                    (setf (h1-tls-entry-handler pooled) nil)
+                    (start-on-entry pooled (h1-tls-entry-client pooled) t))
+                  (connect-fresh))))))
+    (error (e)
+      (when on-error (funcall on-error e))
+      nil)))

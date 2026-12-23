@@ -1,3 +1,17 @@
+(defpackage #:balkort.url
+  (:use #:cl)
+  (:export #:parse-url
+           #:resolve-location
+           #:same-origin-p
+           #:default-port
+           #:format-host
+           #:format-host-port
+           #:host-header-value
+           #:url-absolute
+           #:no-proxy-p
+           #:proxy-for-url
+           #:next-redirect-request))
+
 ;;; Protocol-specific packages (formerly balkort-http1/2/3 systems)
 
 (defpackage #:balkort.http1
@@ -7,6 +21,9 @@
            #:request-handle-p
            #:request-handle-cancelled
            #:note-request-abort
+           #:proxy-authorization-header
+           #:proxy-header-list
+           #:proxy-connect-on-connection
            #:http1-request
            #:http1-request-on-client))
 

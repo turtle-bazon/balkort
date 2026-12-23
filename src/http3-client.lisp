@@ -4,21 +4,6 @@
 ;;; framing come from cl-pnet-quic. One connection serves one request here,
 ;;; which keeps the response callback unambiguous.
 
-(defun %parse-url (url)
-  (let* ((scheme "http")
-         (rest url))
-    (when (search "://" url)
-      (setf scheme (subseq url 0 (search "://" url))
-            rest (subseq url (+ (search "://" url) 3))))
-    (let* ((slash (position #\/ rest))
-           (hostport (if slash (subseq rest 0 slash) rest))
-           (path (if slash (subseq rest slash) "/"))
-           (colon (position #\: hostport))
-           (host (if colon (subseq hostport 0 colon) hostport))
-           (port (if colon (parse-integer (subseq hostport (1+ colon)))
-                     (if (string= scheme "https") 443 80))))
-      (values scheme host port (if (string= path "") "/" path)))))
-
 (defun %headers (headers)
   "HEADERS as the (name . value) pairs QPACK reads (the value from the
 CDR), with HTTP/3's rules for request fields: lowercase names, no
@@ -36,63 +21,55 @@ connection-specific fields (see BALKORT.HTTP2::REQUEST-FIELDS)."
 ON-RESPONSE is called as (STATUS HEADERS BODY TRAILERS); BODY is a latin-1
 string unless RAW-RESPONSE-BODY is true, in which case it is an octet vector.
 ON-ERROR gets a reason. Returns T when the request was started, NIL when the
-connection could not be made. The QUIC handshake is polled on a short
-repeating timer, so the event loop must be running.
+request could not be started (including a cancelled HANDLE). The QUIC
+handshake is polled on a short repeating timer, so the event loop must be
+running.
 
 HANDLE (the request handle being started, by default) is what a cancel
-stops: the request's QUIC connection is closed and no callback runs."
-  (multiple-value-bind (scheme host port path) (%parse-url url)
-    (declare (ignore scheme))
-    (when (and (null connect-address)
-               (not (burzay:numeric-address-p host)))
-      (return-from http3-request
-        (burzay:resolve-host
-         host
-         (lambda (address)
-           (http3-request method url :handle handle
-                          :headers headers :body body
-                          :on-response on-response :on-error on-error
-                          :timeout timeout :verify verify
-                          :server-name server-name
-                          :ca-certificates ca-certificates
-                          :connect-address address
-                          :resolver resolver
-                          :raw-response-body raw-response-body))
-         (lambda (e) (when on-error (funcall on-error e)))
-         :resolver resolver)))
-    (let ((connection (handler-case
-                          (let ((conn (cl-pnet-quic:quic-client-connect
-                                       (or connect-address host) port
-                                       :alpn '("h3")
-                                       :server-name (or server-name host))))
-                            (setf (cl-pnet-quic:quic-connection-allow-untrusted conn)
-                                  (not verify))
-                            (when ca-certificates
-                              (setf (cl-pnet-quic:quic-connection-trust-store conn)
-                                    (if (listp ca-certificates)
-                                        ca-certificates
-                                        (list ca-certificates))))
-                            conn)
-                        (error () nil))))
-      (if (null connection)
-          (progn (when on-error (funcall on-error :connect-failed)) nil)
-          (let ((finished nil)
-                (poll-timer nil)
-                (timeout-timer nil))
-            (labels ((stop-timers ()
-                       (when poll-timer
-                         (ignore-errors (cl-pnet:timer-stop poll-timer)))
-                       (when timeout-timer
-                         (ignore-errors (cl-pnet:timer-stop timeout-timer))))
-                     (finish (callback &rest arguments)
-                       (unless finished
-                         (setf finished t)
-                         (stop-timers)
-                         (ignore-errors (cl-pnet-quic:quic-client-close connection))
-                         (when callback (apply callback arguments))))
-                     (send ()
-                       (unless finished
-                         (stop-timers)
+stops: the request's QUIC connection is closed and no callback runs. One
+deadline covers name resolution, the QUIC connect/handshake and the response."
+  (let ((parts nil))
+    (handler-case
+        (setf parts (multiple-value-list (balkort.url:parse-url url)))
+      (error (e)
+        (when on-error (funcall on-error e))
+        (return-from http3-request nil)))
+    (destructuring-bind (scheme host port path &optional userinfo) parts
+      (declare (ignore scheme userinfo))
+      (when (and handle (balkort.http1:request-handle-cancelled handle))
+        (return-from http3-request nil))
+      (let ((finished nil)
+            (connection nil)
+            (poll-timer nil)
+            (timeout-timer nil))
+        (labels ((stop-timers ()
+                   (when poll-timer
+                     (ignore-errors (cl-pnet:timer-stop poll-timer))
+                     (setf poll-timer nil))
+                   (when timeout-timer
+                     (ignore-errors (cl-pnet:timer-stop timeout-timer))
+                     (setf timeout-timer nil)))
+                 (close-connection ()
+                   (when connection
+                     (let ((conn connection))
+                       (setf connection nil)
+                       (ignore-errors
+                         (cl-pnet-quic:quic-client-close conn)))))
+                 (cancelled-p ()
+                   (and handle
+                        (balkort.http1:request-handle-cancelled handle)))
+                 (finish (callback &rest arguments)
+                   (unless finished
+                     (setf finished t)
+                     (stop-timers)
+                     (close-connection)
+                     (when callback (apply callback arguments))))
+                 (send ()
+                   (unless finished
+                     (when poll-timer
+                       (ignore-errors (cl-pnet:timer-stop poll-timer))
+                       (setf poll-timer nil))
+                     (handler-case
                          (let ((stream-id
                                  (cl-pnet-http3:h3-client-request
                                   connection method path
@@ -115,23 +92,81 @@ stops: the request's QUIC connection is closed and no callback runs."
                                       (finish on-response status response-headers
                                               body-value nil))))))
                            (unless stream-id
-                             (finish on-error :stream-limit)))))
-                     (poll ()
-                       (cond (finished nil)
-                             ((member (cl-pnet-quic:quic-connection-state connection)
-                                      '(:1rtt :confirmed))
-                              (send))
-                             (t nil))))
-              (when handle
-                (let ((balkort.http1:*request-handle* handle))
-                  ;; one connection per request: closing it stops the request
-                  (balkort.http1:note-request-abort (lambda () (finish nil)))))
-              (when finished
-                (return-from http3-request t))
-              (setf poll-timer (cl-pnet:timer-start 0.01 0.01 #'poll))
-              (when (and timeout (plusp timeout))
-                (setf timeout-timer
-                      (cl-pnet:timer-start
-                       timeout 0
-                       (lambda () (finish on-error :timeout)))))
-              t))))))
+                             (finish on-error :stream-limit)))
+                       (error (e)
+                         (finish on-error e)))))
+                 (poll ()
+                   (cond (finished nil)
+                         ((cancelled-p) (finish nil))
+                         ((member (cl-pnet-quic:quic-connection-state connection)
+                                  '(:1rtt :confirmed))
+                          (send))
+                         (t nil)))
+                 (connect (address)
+                   (unless finished
+                     (cond
+                       ((cancelled-p) (finish nil))
+                       (t
+                        (let ((conn (handler-case
+                                        (let ((conn
+                                                (cl-pnet-quic:quic-client-connect
+                                                 address port
+                                                 :alpn '("h3")
+                                                 :server-name (or server-name host))))
+                                          (setf (cl-pnet-quic:quic-connection-allow-untrusted conn)
+                                                (not verify))
+                                          (when ca-certificates
+                                            (setf (cl-pnet-quic:quic-connection-trust-store conn)
+                                                  (if (listp ca-certificates)
+                                                      ca-certificates
+                                                      (list ca-certificates))))
+                                          conn)
+                                      (error () nil))))
+                          (cond
+                            (finished
+                             ;; Timeout or cancel fired while connecting.
+                             (when conn
+                               (ignore-errors
+                                 (cl-pnet-quic:quic-client-close conn))))
+                            ((null conn)
+                             (finish on-error :connect-failed))
+                            ((cancelled-p)
+                             (ignore-errors
+                               (cl-pnet-quic:quic-client-close conn))
+                             (finish nil))
+                            (t
+                             (setf connection conn)
+                             (setf poll-timer
+                                   (cl-pnet:timer-start 0.01 0.01 #'poll))
+                             t))))))))
+          ;; Stop the request (cancel or an enclosing timeout) without
+          ;; reporting an error: the handle's owner suppresses callbacks.
+          (when handle
+            (let ((balkort.http1:*request-handle* handle))
+              (balkort.http1:note-request-abort
+               (lambda ()
+                 (unless finished
+                   (setf finished t)
+                   (stop-timers)
+                   (close-connection))))))
+          (when finished
+            (return-from http3-request nil))
+          ;; One deadline starts before DNS and also covers connect,
+          ;; handshake and the response. It is stopped by FINISH.
+          (when (and timeout (plusp timeout))
+            (setf timeout-timer
+                  (cl-pnet:timer-start
+                   timeout 0
+                   (lambda () (finish on-error :timeout)))))
+          (if (and (null connect-address)
+                   (not (burzay:numeric-address-p host)))
+              (burzay:resolve-host
+               host
+               (lambda (address)
+                 (unless (or finished (cancelled-p))
+                   (connect address)))
+               (lambda (e)
+                 (unless finished (finish on-error e)))
+               :resolver resolver)
+              (connect (or connect-address host)))
+          t)))))
