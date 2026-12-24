@@ -90,7 +90,7 @@ request head arrives. Returns the port."
         (string-trim '(#\Space #\Tab) (subseq text start end))))))
 
 (defun start-app-server (app &key (alpn '("http/1.1")))
-  (pesekey.server:start-tls-server
+  (start-tls-server
    :address "127.0.0.1" :port 0
    :cert-path (cert "server-cert.pem")
    :key-path (cert "server-key.pem")
@@ -100,7 +100,7 @@ request head arrives. Returns the port."
 (defun start-tls-app (app &key (alpn '("h2" "http/1.1")))
   (let ((server (start-app-server app :alpn alpn)))
     (teardown-after
-     (lambda () (ignore-errors (pesekey.server:stop-tls-server server))))
+     (lambda () (ignore-errors (stop-tls-server server))))
     server))
 
 (defun tls-app-port (server)
@@ -117,7 +117,7 @@ request head arrives. Returns the port."
               (cl-cht:cht-clrhash balkort::*negotiated-version*)
               (cl-cht:cht-clrhash balkort::*alt-svc*)
               ,@body)
-         (ignore-errors (pesekey.server:stop-tls-server ,server))
+         (ignore-errors (stop-tls-server ,server))
          (ignore-errors (cl-pnet:event-loop-stop))
          (ignore-errors (bt:join-thread loop-thread))))))
 
@@ -138,9 +138,9 @@ helpers treat as unset); previous values are restored afterwards."
          (setf (uiop:getenv (car entry)) (or (cdr entry) ""))))))
 
 (defun start-plain-server (app)
-  (let ((listener (pesekey.server:start-server
+  (let ((listener (start-server
                    :address "127.0.0.1" :port 0 :app app)))
-    (teardown-after (lambda () (ignore-errors (pesekey.server:stop-server listener))))
+    (teardown-after (lambda () (ignore-errors (stop-server listener))))
     (cl-pnet:listener-bound-port listener)))
 
 (defun raw-tls-h1-server (answer &key (address "127.0.0.1") (alpn '("http/1.1")))
@@ -1138,7 +1138,7 @@ split into legal DATA frames and resumed by WINDOW_UPDATE."
 (test concurrent-h1-pools
   "Several caller threads each use their own keep-alive pool."
   (with-raw-loop
-    (let ((listener (pesekey.server:start-server
+    (let ((listener (start-server
                      :address "127.0.0.1" :port 0
                      :app (lambda (env)
                             (declare (ignore env))
@@ -1173,12 +1173,12 @@ split into legal DATA frames and resumed by WINDOW_UPDATE."
                                          (setf (aref results i) ok))))))))
              (dolist (thread threads) (bt:join-thread thread))
              (is (every #'identity results)))
-        (ignore-errors (pesekey.server:stop-server listener))))))
+        (ignore-errors (stop-server listener))))))
 
 (test h1-keep-alive-reuse
   "A pooled keep-alive connection is reused for the next request."
   (with-raw-loop
-    (let ((listener (pesekey.server:start-server
+    (let ((listener (start-server
                      :address "127.0.0.1" :port 0
                      :app (lambda (env)
                             (declare (ignore env))
@@ -1204,7 +1204,7 @@ split into legal DATA frames and resumed by WINDOW_UPDATE."
                (multiple-value-bind (s2 e2) (fetch)
                  (is (null e2))
                  (is (eql 200 s2)))))
-        (ignore-errors (pesekey.server:stop-server listener))))))
+        (ignore-errors (stop-server listener))))))
 
 (test h1-chunked-trailers
   "Trailers after the final chunk are consumed, not folded into the body."
@@ -1531,7 +1531,7 @@ origin uses HTTP/3 again."
            (body (make-string 140000 :initial-element #\h))
            (sock nil) (h3-port nil))
       (multiple-value-setq (sock h3-port)
-        (pesekey:start-quic-server
+        (start-quic-server
          :address "127.0.0.1" :port 0
          :cert-path (cert "server-cert.pem")
          :key-path (cert "server-key.pem")
@@ -1539,7 +1539,7 @@ origin uses HTTP/3 again."
                 (declare (ignore env))
                 (incf h3-hits)
                 (list 200 (list :content-type "text/plain") (list body)))))
-      (teardown-after (lambda () (ignore-errors (pesekey:stop-quic-server sock))))
+      (teardown-after (lambda () (ignore-errors (stop-quic-server sock))))
       (let* ((tcp (start-tls-app
                    (lambda (env)
                      (declare (ignore env))
@@ -1670,7 +1670,7 @@ advertisement is kept."
            (tcp-port (tls-app-port tcp))
            (sock nil) (quic-port nil))
       (multiple-value-setq (sock quic-port)
-        (pesekey:start-quic-server
+        (start-quic-server
          :address "127.0.0.1" :port 0
          :cert-path (cert "server-cert.pem")
          :key-path (cert "server-key.pem")
@@ -1680,7 +1680,7 @@ advertisement is kept."
                     (cl-pnet-quic:quic-close-connection
                      (cl-pnet-http3:h3-connection-quic-conn h3) 42)))
                 :async)))
-      (teardown-after (lambda () (ignore-errors (pesekey:stop-quic-server sock))))
+      (teardown-after (lambda () (ignore-errors (stop-quic-server sock))))
       (let* ((url (format nil "https://127.0.0.1:~A/" tcp-port))
              (origin (balkort::%origin-key "127.0.0.1" tcp-port)))
         (setf (cl-cht:cht-gethash origin balkort::*alt-svc*)
@@ -2768,18 +2768,18 @@ and the :AUTO facade."
   (string-upcase (string (getf env :request-method))))
 
 (defun env-request-host (env)
-  (or (pesekey:env-header env "host")
+  (or (env-header env "host")
       (getf env :server-name)))
 
 (defun capture-request (env)
   (list :method (env-method-name env)
         :path (or (getf env :path-info) "")
         :host (env-request-host env)
-        :authorization (pesekey:env-header env "authorization")
-        :cookie (pesekey:env-header env "cookie")
-        :proxy-auth (pesekey:env-header env "proxy-authorization")
-        :x-keep (pesekey:env-header env "x-keep")
-        :content-type (pesekey:env-header env "content-type")
+        :authorization (env-header env "authorization")
+        :cookie (env-header env "cookie")
+        :proxy-auth (env-header env "proxy-authorization")
+        :x-keep (env-header env "x-keep")
+        :content-type (env-header env "content-type")
         :body (or (getf env :body) "")))
 
 (defun request-outcome (method url &key (version :auto) (timeout 5)
@@ -3116,12 +3116,13 @@ The same policy holds for :1.1, :2 and :auto."
                (a-port (tls-app-port a))
                (base (format nil "https://127.0.0.1:~A" a-port)))
           (declare (ignorable b-port))
-          ;; Cross-origin POST -> 302 GET to another origin.
+          ;; Cross-origin POST -> 302 GET to another origin. ECL's
+          ;; pure-Lisp TLS handshakes make two origins slow.
           (setf a-reqs nil b-reqs nil)
           (multiple-value-bind (outcome calls)
               (request-outcome
                "POST" (concatenate 'string base "/cross")
-               :version version :follow-redirects t :timeout 4
+               :version version :follow-redirects t :timeout #+ecl 12 #-ecl 4
                :headers '(("Authorization" . "Bearer secret")
                           ("Cookie" . "session=1")
                           ("Proxy-Authorization" . "Basic x")
@@ -3147,7 +3148,7 @@ The same policy holds for :1.1, :2 and :auto."
           (multiple-value-bind (outcome calls)
               (request-outcome
                "POST" (concatenate 'string base "/same")
-               :version version :follow-redirects t :timeout 4
+               :version version :follow-redirects t :timeout #+ecl 12 #-ecl 4
                :headers '(("Authorization" . "Bearer same")
                           ("Cookie" . "session=same")
                           ("Proxy-Authorization" . "Basic same")
@@ -3173,7 +3174,7 @@ The same policy holds for :1.1, :2 and :auto."
           (multiple-value-bind (outcome calls)
               (request-outcome
                "PUT" (concatenate 'string base "/see-other")
-               :version version :follow-redirects t :timeout 4
+               :version version :follow-redirects t :timeout #+ecl 12 #-ecl 4
                :headers '(("Content-Type" . "application/octet-stream")
                           ("X-Keep" . "yes"))
                :body "put-body")
@@ -3191,7 +3192,7 @@ The same policy holds for :1.1, :2 and :auto."
           (multiple-value-bind (outcome calls)
               (request-outcome
                "POST" (concatenate 'string base "/temp")
-               :version version :follow-redirects t :timeout 4
+               :version version :follow-redirects t :timeout #+ecl 12 #-ecl 4
                :headers '(("Content-Type" . "text/plain"))
                :body "kept-body")
             (is (equal '(:response 200 "after-307") outcome)
@@ -3207,7 +3208,7 @@ The same policy holds for :1.1, :2 and :auto."
           (multiple-value-bind (outcome calls)
               (request-outcome
                "PUT" (concatenate 'string base "/perm")
-               :version version :follow-redirects t :timeout 4
+               :version version :follow-redirects t :timeout #+ecl 12 #-ecl 4
                :headers '(("Content-Type" . "text/plain"))
                :body "perm-body")
             (is (equal '(:response 200 "after-308") outcome)
@@ -4081,7 +4082,10 @@ followed redirects and interim answers, fires for bodyless answers, and
 BODY ERROR). EVENTS records :HEADERS/:DATA in callback order."
   (let ((events nil) (data "") (body :unset) (error :unset))
     (balkort:http-request
-     "GET" url :version version :verify nil :timeout 4
+     "GET" url :version version :verify nil
+     ;; A multi-hop chain opens a new QUIC connection per hop, and ECL's
+     ;; pure-Lisp handshake takes about two seconds each.
+     :timeout #+ecl 12 #-ecl 4
      :follow-redirects follow-redirects :max-redirects max-redirects
      :collect-body collect-body
      :on-headers (lambda (status headers)
@@ -4097,7 +4101,7 @@ BODY ERROR). EVENTS records :HEADERS/:DATA in callback order."
      :on-error (lambda (e) (setf error e)))
     (is (wait-until (lambda () (or (not (eq body :unset))
                                    (not (eq error :unset))))
-                    5)
+                    #+ecl 15 #-ecl 5)
         "redirect request timed out")
     (values (reverse events) data body
             (if (eq error :unset) nil error))))
@@ -4240,7 +4244,7 @@ honours :COLLECT-BODY NIL despite :BODY-LIMIT, fails over-limit collected
 bodies clearly, and stops after a cancel inside ON-HEADERS."
   (let ((sock nil) (port nil))
     (multiple-value-setq (sock port)
-      (pesekey:start-quic-server
+      (start-quic-server
        :address "127.0.0.1" :port 0
        :cert-path (cert "server-cert.pem")
        :key-path (cert "server-key.pem")
@@ -4366,7 +4370,7 @@ handle, suppresses a followed redirect's own head and body, and applies the
 shared redirect method/body/header policy across hops."
   (let ((captured nil) (sock nil) (port nil))
     (multiple-value-setq (sock port)
-      (pesekey:start-quic-server
+      (start-quic-server
        :address "127.0.0.1" :port 0
        :cert-path (cert "server-cert.pem")
        :key-path (cert "server-key.pem")
@@ -4389,10 +4393,10 @@ shared redirect method/body/header policy across hops."
                    (push (list :method (string-upcase
                                         (string (getf env :request-method)))
                                :path (or (getf env :path-info) "")
-                               :body (or (pesekey:env-body-string env) "")
-                               :x-keep (pesekey:env-header env "x-keep")
+                               :body (or (env-body-string env) "")
+                               :x-keep (env-header env "x-keep")
                                :authorization
-                               (pesekey:env-header env "authorization"))
+                               (env-header env "authorization"))
                          captured)
                    '(200 (:content-type "text/plain") ("echoed")))
                   (t '(404 () ("not found"))))))))
@@ -4486,7 +4490,7 @@ shared redirect method/body/header policy across hops."
                (is (equal "POST" (getf seen :method)) "h3 307 method ~S" seen)
                (is (equal "payload" (getf seen :body)) "h3 307 body ~S" seen)
                (is (equal "yes" (getf seen :x-keep)) "h3 307 header ~S" seen)))
-        (ignore-errors (pesekey:stop-quic-server sock))
+        (ignore-errors (stop-quic-server sock))
         (ignore-errors (cl-pnet:event-loop-stop))
         (ignore-errors (bt:join-thread loop-thread))))))
 
@@ -4582,7 +4586,7 @@ HTTP/1.1, HTTP/2, :AUTO and HTTP/3, and is not called for a bodyless GET."
   ;; HTTP/3.
   (let ((sock nil) (port nil))
     (multiple-value-setq (sock port)
-      (pesekey:start-quic-server
+      (start-quic-server
        :address "127.0.0.1" :port 0
        :cert-path (cert "server-cert.pem")
        :key-path (cert "server-key.pem")

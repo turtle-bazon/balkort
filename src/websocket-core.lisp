@@ -4,6 +4,28 @@
 ;;; The RFC 6455 wire format itself is cl-websocket-codec; this file is the
 ;;; client session built on it.
 
+(defstruct ws-conn
+  transport          ; transport backend object/handle
+  transport-type     ; :h1 :h2 :h3
+  buffer
+  (open nil)
+  (close-sent nil)
+  (closed nil)
+  subprotocol
+  (on-open nil)
+  (on-message nil)
+  (on-close nil)
+  (on-error nil)
+  (on-ping nil)
+  on-handshake
+  (handshake-done nil)
+  (frag-opcode nil)
+  (frag-parts nil)
+  (frag-size 0)
+  (max-message-size (* 16 1024 1024))
+  send-fn            ; function to send raw bytes on tunnel
+  close-fn)
+
 (defun %utf8-octets (string)
   (cl-websocket-codec:utf8-octets string))
 
@@ -67,28 +89,6 @@ Signals error on protocol violation."
               (cl-websocket-codec:ws-frame-opcode frame)
               (cl-websocket-codec:ws-frame-payload frame)
               end))))
-
-(defstruct ws-conn
-  transport          ; transport backend object/handle
-  transport-type     ; :h1 :h2 :h3
-  buffer
-  (open nil)
-  (close-sent nil)
-  (closed nil)
-  subprotocol
-  (on-open nil)
-  (on-message nil)
-  (on-close nil)
-  (on-error nil)
-  (on-ping nil)
-  on-handshake
-  (handshake-done nil)
-  (frag-opcode nil)
-  (frag-parts nil)
-  (frag-size 0)
-  (max-message-size (* 16 1024 1024))
-  send-fn            ; function to send raw bytes on tunnel
-  close-fn)
 
 ;;; Compatibility aliases
 (setf (fdefinition 'ws) #'make-ws-conn)

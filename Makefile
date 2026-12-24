@@ -54,9 +54,8 @@ FASL_CACHE ?= $(BUILD_DIR)/fasl/$(PNET_BACKEND)-$(SSL_BACKEND)
 ASDF_OUTPUT_TRANSLATIONS := (:output-translations (t ("$(FASL_CACHE)/" :implementation :**/ :*.*.*)) :ignore-inherited-configuration)
 export ASDF_OUTPUT_TRANSLATIONS
 
-# balkort is its own checkout; its tests resolve pesekey, like every other
-# dependency, from the bazon-public dist. A local pesekey checkout is used
-# when PESEKEY_ROOT names one or it sits beside balkort.
+# balkort is its own checkout; its tests resolve all other dependencies from
+# the configured dists.
 BALKORT_ROOT ?= $(CURDIR)
 export BALKORT_ROOT
 

@@ -50,7 +50,7 @@
 (defun hpack-decode (context bytes)
   (decode-headers context bytes))
 
-;; Stubs for less-used exports (pesekey hpack-frame tests disabled)
+;; Stubs for less-used exports (hpack-frame tests disabled)
 (define-condition hpack-encoding-error (error) ())
 (define-condition hpack-decoding-error (error)
   ((offset :initarg :offset :reader hpack-error-offset)

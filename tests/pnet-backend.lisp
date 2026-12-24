@@ -54,12 +54,10 @@
 (format t "~&[pnet-backend] backend=~A ssl=~A~%"
         *selected-pnet-backend* *selected-ssl-backend*)
 
-;; Register local checkouts through an ASDF source registry tree rather than
-;; Quicklisp local projects, so tests resolve local systems without writing a
-;; system-index.txt into either tree. balkort's own checkout is always
-;; registered; a local pesekey checkout is registered when PESEKEY_ROOT names
-;; one or it sits beside balkort, otherwise tests resolve pesekey from the
-;; bazon-public dist.
+;; Register the local checkout through an ASDF source registry tree rather
+;; than a Quicklisp local project, so tests resolve local systems without
+;; writing a system-index.txt into the tree. balkort's own checkout is always
+;; registered; all other dependencies resolve from the configured dists.
 (defun pnet-test-directory (name)
   (let ((dir (uiop:ensure-directory-pathname name)))
     (unless (uiop:directory-exists-p dir)
@@ -73,19 +71,7 @@
                  "../" (make-pathname :name nil :type nil
                                       :defaults *load-truename*)))))
 
-(defparameter *pesekey-repo-root*
-  (let ((env (uiop:getenv "PESEKEY_ROOT")))
-    (cond
-      (env (pnet-test-directory env))
-      (t
-       (let ((sibling (merge-pathnames "../pesekey/" *balkort-repo-root*)))
-         (when (uiop:directory-exists-p sibling)
-           (uiop:ensure-directory-pathname sibling)))))))
-
-(let ((trees (remove-duplicates
-              (mapcar #'namestring
-                      (remove nil (list *balkort-repo-root* *pesekey-repo-root*)))
-              :test #'string=)))
+(let ((trees (list (namestring *balkort-repo-root*))))
   (format t "~&[pnet-backend] source trees: ~{~A~^, ~}~%" trees)
   (asdf:initialize-source-registry
    (append (list :source-registry)
@@ -93,11 +79,12 @@
            (list :inherit-configuration))))
 
 ;; CCL builds ironclad-unsafe's fixed-base secp256r1 table on first use,
-;; which takes about ten seconds. That first handshake would spend the time
-;; inside the event loop and trip a client timeout that is meant to measure
-;; the server; build the table before any test starts instead. The FFI TLS
+;; which takes about ten seconds. ECL builds the same table (in pure Lisp)
+;; in about four seconds. That first handshake would spend the time inside
+;; the event loop and trip a client timeout that is meant to measure the
+;; server; build the table before any test starts instead. The FFI TLS
 ;; backend does not use this table.
-#+ccl
+#+(or ccl ecl)
 (unless (member :ssl-backend-ffi *features*)
   (asdf:load-system "cl-ssl")
   (uiop:symbol-call :cl-ssl.crypto :ecdh-generate-key :secp256r1))
