@@ -6,7 +6,8 @@
 (defvar *repo-root*
   (uiop:ensure-directory-pathname
    (or (uiop:getenv "PESEKEY_ROOT")
-       (merge-pathnames "../" (asdf:system-source-directory "balkort")))))
+       (merge-pathnames "../pesekey/"
+                        (asdf:system-source-directory "balkort")))))
 
 (defun cert (name)
   (namestring (merge-pathnames (format nil "pesekey/tests/certs/~A" name)

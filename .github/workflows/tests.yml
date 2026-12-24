@@ -1,0 +1,329 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux (${{ matrix.lisp }}, pnet=${{ matrix.network }}, ssl=${{ matrix.ssl }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        lisp: [sbcl, ccl, ecl]
+        network: [puma, libev, libuv]
+        ssl: [lisp, ffi]
+    env:
+      PNET_BACKEND: ${{ matrix.network }}
+      SSL_BACKEND: ${{ matrix.ssl }}
+      BALKORT_ROOT: ${{ github.workspace }}/balkort
+      PESEKEY_ROOT: ${{ github.workspace }}/pesekey
+    steps:
+      - name: Check out balkort
+        uses: actions/checkout@v4
+        with:
+          path: balkort
+
+      # balkort-tests uses pesekey for the shared certificate fixtures and
+      # in-process TLS/QUIC/WebSocket servers. pesekey is not in the
+      # bazon-public dist, so it is checked out beside this repository and
+      # registered through tests/pnet-backend.lisp.
+      - name: Check out pesekey
+        uses: actions/checkout@v4
+        with:
+          repository: turtle-bazon/pesekey
+          path: pesekey
+          token: ${{ secrets.PESEKEY_TOKEN || github.token }}
+
+      - name: Install dependencies and Lisp
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libev-dev libuv1-dev libssl-dev libffi-dev openssl curl bzip2 ca-certificates
+          case "${{ matrix.lisp }}" in
+            sbcl)
+              curl -fsSL -o "$RUNNER_TEMP/sbcl.tar.bz2" \
+                https://downloads.sourceforge.net/project/sbcl/sbcl/2.6.7/sbcl-2.6.7-x86-64-linux-binary.tar.bz2
+              tar xjf "$RUNNER_TEMP/sbcl.tar.bz2" -C "$RUNNER_TEMP"
+              (cd "$RUNNER_TEMP/sbcl-2.6.7-x86-64-linux" && sudo sh install.sh)
+              echo "LISP_BIN=sbcl" >> "$GITHUB_ENV"
+              ;;
+            ccl)
+              curl -fsSL https://github.com/Clozure/ccl/releases/download/v1.14/ccl-1.14-linuxx86.tar.gz \
+                -o "$RUNNER_TEMP/ccl.tar.gz"
+              tar -xzf "$RUNNER_TEMP/ccl.tar.gz" -C "$RUNNER_TEMP"
+              echo "CCL_DEFAULT_DIRECTORY=$RUNNER_TEMP/ccl/" >> "$GITHUB_ENV"
+              echo "LISP_BIN=$RUNNER_TEMP/ccl/lx86cl64" >> "$GITHUB_ENV"
+              ;;
+            ecl)
+              sudo apt-get install -y ecl
+              echo "LISP_BIN=ecl" >> "$GITHUB_ENV"
+              ;;
+          esac
+
+      - name: Install Quicklisp and bazon-public dist
+        run: |
+          curl -fsSL https://beta.quicklisp.org/quicklisp.lisp -o "$RUNNER_TEMP/quicklisp.lisp"
+          QL_SETUP='(ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil)'
+          case "${{ matrix.lisp }}" in
+            sbcl)
+              sbcl --non-interactive --load "$RUNNER_TEMP/quicklisp.lisp" \
+                --eval '(quicklisp-quickstart:install)'
+              sbcl --non-interactive --load "$HOME/quicklisp/setup.lisp" \
+                --eval "$QL_SETUP"
+              ;;
+            ccl)
+              "$LISP_BIN" -n --batch --load "$RUNNER_TEMP/quicklisp.lisp" \
+                --eval '(quicklisp-quickstart:install)' --eval '(ccl:quit)'
+              "$LISP_BIN" -n --batch --load "$HOME/quicklisp/setup.lisp" \
+                --eval "$QL_SETUP" \
+                --eval '(ccl:quit)'
+              ;;
+            ecl)
+              ecl --norc --load "$RUNNER_TEMP/quicklisp.lisp" \
+                --eval '(quicklisp-quickstart:install)' --eval '(ext:quit 0)'
+              ecl --norc --load "$HOME/quicklisp/setup.lisp" \
+                --eval "$QL_SETUP" \
+                --eval '(ext:quit 0)'
+              ;;
+          esac
+
+      - name: Run tests
+        working-directory: balkort
+        run: make test LISP="$LISP_BIN"
+
+  windows:
+    name: Windows (${{ matrix.lisp }}, pnet=puma, ssl=lisp)
+    runs-on: windows-2022
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lisp: sbcl
+            msys_packages: make mingw-w64-x86_64-libuv mingw-w64-x86_64-openssl mingw-w64-x86_64-libffi
+          - lisp: ccl
+            msys_packages: make mingw-w64-x86_64-libuv mingw-w64-x86_64-openssl mingw-w64-x86_64-libffi
+          - lisp: ecl
+            msys_packages: make mingw-w64-x86_64-libuv mingw-w64-x86_64-openssl mingw-w64-x86_64-gcc mingw-w64-x86_64-gmp mingw-w64-x86_64-libffi unzip coreutils
+    env:
+      PNET_BACKEND: puma
+      SSL_BACKEND: lisp
+    steps:
+      # Keep Windows checkouts LF so MSYS2 make and Lisp sources see the
+      # same files as on the other platforms.
+      - name: Disable CRLF conversion
+        shell: pwsh
+        run: git config --global core.autocrlf input
+
+      - name: Check out balkort
+        uses: actions/checkout@v4
+        with:
+          path: balkort
+
+      - name: Check out pesekey
+        uses: actions/checkout@v4
+        with:
+          repository: turtle-bazon/pesekey
+          path: pesekey
+          token: ${{ secrets.PESEKEY_TOKEN || github.token }}
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          # ECL's bundled config.guess/config.sub predate MSYS2's UCRT64
+          # environment name; MINGW64 is still the environment upstream detects.
+          msystem: MINGW64
+          suppress-deprecation-warnings: msystem-mingw64
+          update: true
+          install: curl ${{ matrix.msys_packages }}
+
+      - name: Install SBCL
+        if: matrix.lisp == 'sbcl'
+        shell: pwsh
+        run: |
+          $msi = Join-Path $env:RUNNER_TEMP 'sbcl.msi'
+          $install = Join-Path $env:RUNNER_TEMP 'sbcl'
+          curl.exe -fsSL https://downloads.sourceforge.net/project/sbcl/sbcl/2.6.7/sbcl-2.6.7-x86-64-windows-binary.msi -o $msi
+          New-Item -ItemType Directory -Path $install -Force | Out-Null
+          $process = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @(
+            '/a', "`"$msi`"", '/qn', "TARGETDIR=`"$install`""
+          )
+          if ($process.ExitCode -ne 0) {
+            throw "SBCL administrative install failed with exit code $($process.ExitCode)"
+          }
+          $sbcl = Get-ChildItem -Path $install -Recurse -Filter sbcl.exe |
+            Select-Object -First 1
+          if (-not $sbcl) {
+            throw "sbcl.exe was not extracted under $install"
+          }
+          $bin = $sbcl.FullName -replace '\\', '/'
+          Add-Content -Path $env:GITHUB_ENV -Value "LISP_BIN=$bin"
+
+      - name: Install CCL
+        if: matrix.lisp == 'ccl'
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'ccl.zip'
+          $install = Join-Path $env:RUNNER_TEMP 'ccl'
+          curl.exe -fsSL https://github.com/Clozure/ccl/releases/download/v1.14/ccl-1.14-windowsx86.zip -o $zip
+          Expand-Archive -LiteralPath $zip -DestinationPath $install -Force
+          $ccl = Get-ChildItem -Path $install -Recurse -Filter wx86cl64.exe |
+            Select-Object -First 1
+          if (-not $ccl) {
+            throw "wx86cl64.exe was not extracted under $install"
+          }
+          $bin = $ccl.FullName -replace '\\', '/'
+          $cclDir = ($ccl.DirectoryName -replace '\\', '/') + '/'
+          Add-Content -Path $env:GITHUB_ENV -Value "LISP_BIN=$bin"
+          Add-Content -Path $env:GITHUB_ENV -Value "CCL_DEFAULT_DIRECTORY=$cclDir"
+
+      - name: Install prebuilt ECL
+        if: matrix.lisp == 'ecl'
+        shell: msys2 {0}
+        run: |
+          set -eux
+          WORK="$(cygpath -u "$RUNNER_TEMP")"
+          # Prebuilt by turtle-bazon/ecl-windows-build.
+          ECL_VERSION=26.5.5
+          ECL_ZIP="ecl-$ECL_VERSION-win64.zip"
+          ECL_URL="https://github.com/turtle-bazon/ecl-windows-build/releases/download/v$ECL_VERSION/$ECL_ZIP"
+          curl -fsSL "$ECL_URL" -o "$WORK/$ECL_ZIP"
+          curl -fsSL "$ECL_URL.sha256" -o "$WORK/$ECL_ZIP.sha256"
+          (cd "$WORK" && sha256sum -c "$ECL_ZIP.sha256")
+          rm -rf "$WORK/ecl-$ECL_VERSION"
+          unzip -q "$WORK/$ECL_ZIP" -d "$WORK"
+          test -f "$WORK/ecl-$ECL_VERSION/ecl.exe"
+          echo "LISP_BIN=$WORK/ecl-$ECL_VERSION/ecl.exe" >> "$GITHUB_ENV"
+
+      - name: Install Quicklisp and bazon-public dist
+        shell: msys2 {0}
+        run: |
+          set -eux
+          WORK="$(cygpath -u "$RUNNER_TEMP")"
+          QL_HOME="$WORK/ql-home"
+          QL_HOME_WIN="$(cygpath -m "$QL_HOME")"
+          QL_INSTALL="(quicklisp-quickstart:install :path \"$QL_HOME_WIN/quicklisp/\")"
+          mkdir -p "$QL_HOME"
+          echo "QUICKLISP_SETUP=$QL_HOME_WIN/quicklisp/setup.lisp" >> "$GITHUB_ENV"
+          case "$LISP_BIN" in
+            [A-Za-z]:/*) LISP_BIN="$(cygpath -u "$LISP_BIN")" ;;
+          esac
+          echo "LISP_BIN=$LISP_BIN" >> "$GITHUB_ENV"
+          curl -fsSL https://beta.quicklisp.org/quicklisp.lisp -o "$QL_HOME/quicklisp.lisp"
+          QL_SETUP='(ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil)'
+          case "${{ matrix.lisp }}" in
+            sbcl)
+              "$LISP_BIN" --non-interactive --load "$QL_HOME_WIN/quicklisp.lisp" \
+                --eval "$QL_INSTALL"
+              "$LISP_BIN" --non-interactive --load "$QL_HOME_WIN/quicklisp/setup.lisp" \
+                --eval "$QL_SETUP"
+              ;;
+            ccl)
+              "$LISP_BIN" -n --batch --load "$QL_HOME_WIN/quicklisp.lisp" \
+                --eval "$QL_INSTALL" --eval '(ccl:quit)'
+              "$LISP_BIN" -n --batch --load "$QL_HOME_WIN/quicklisp/setup.lisp" \
+                --eval "$QL_SETUP" \
+                --eval '(ccl:quit)'
+              ;;
+            ecl)
+              "$LISP_BIN" --norc --load "$QL_HOME_WIN/quicklisp.lisp" \
+                --eval "$QL_INSTALL" --eval '(ext:quit 0)'
+              "$LISP_BIN" --norc --load "$QL_HOME_WIN/quicklisp/setup.lisp" \
+                --eval "$QL_SETUP" \
+                --eval '(ext:quit 0)'
+              ;;
+          esac
+
+      - name: Run tests
+        shell: msys2 {0}
+        run: |
+          set -eux
+          WIN_ROOT="$(cygpath -m "$PWD")"
+          cd balkort
+          PNET_BACKEND=puma SSL_BACKEND=lisp make test LISP="$LISP_BIN" \
+            BALKORT_ROOT="$WIN_ROOT/balkort" \
+            PESEKEY_ROOT="$WIN_ROOT/pesekey" \
+            BUILD_DIR="$WIN_ROOT/balkort/_build"
+
+  freebsd:
+    name: FreeBSD (${{ matrix.lisp.name }}, pnet=${{ matrix.network }}, ssl=${{ matrix.ssl }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        lisp:
+          - name: sbcl
+            package: lang/sbcl
+            lisp_bin: /usr/local/bin/sbcl
+          - name: ccl
+            package: lang/ccl
+            lisp_bin: /usr/local/bin/ccl
+          - name: ecl
+            package: lang/ecl
+            lisp_bin: /usr/local/bin/ecl
+        network: [puma, libev, libuv]
+        ssl: [lisp, ffi]
+    env:
+      PNET_BACKEND: ${{ matrix.network }}
+      SSL_BACKEND: ${{ matrix.ssl }}
+    steps:
+      - name: Check out balkort
+        uses: actions/checkout@v4
+        with:
+          path: balkort
+
+      - name: Check out pesekey
+        uses: actions/checkout@v4
+        with:
+          repository: turtle-bazon/pesekey
+          path: pesekey
+          token: ${{ secrets.PESEKEY_TOKEN || github.token }}
+
+      - name: Test in FreeBSD
+        uses: vmactions/freebsd-vm@v1
+        with:
+          copyback: false
+          prepare: |
+            pkg install -y ca_root_nss curl gmake libev libuv libffi openssl ${{ matrix.lisp.package }}
+          run: |
+            set -eux
+            export PATH="/usr/local/bin:$PATH"
+            LISP_BIN="${{ matrix.lisp.lisp_bin }}"
+            curl -fsSL https://beta.quicklisp.org/quicklisp.lisp -o "$HOME/quicklisp.lisp"
+            QL_SETUP='(ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil)'
+            case "${{ matrix.lisp.name }}" in
+              sbcl)
+                "$LISP_BIN" --non-interactive --load "$HOME/quicklisp.lisp" \
+                  --eval '(quicklisp-quickstart:install)'
+                "$LISP_BIN" --non-interactive --load "$HOME/quicklisp/setup.lisp" \
+                  --eval "$QL_SETUP"
+                ;;
+              ccl)
+                "$LISP_BIN" -n --batch --load "$HOME/quicklisp.lisp" \
+                  --eval '(quicklisp-quickstart:install)' --eval '(ccl:quit)'
+                "$LISP_BIN" -n --batch --load "$HOME/quicklisp/setup.lisp" \
+                  --eval "$QL_SETUP" \
+                  --eval '(ccl:quit)'
+                ;;
+              ecl)
+                "$LISP_BIN" --norc --load "$HOME/quicklisp.lisp" \
+                  --eval '(quicklisp-quickstart:install)' --eval '(ext:quit 0)'
+                "$LISP_BIN" --norc --load "$HOME/quicklisp/setup.lisp" \
+                  --eval "$QL_SETUP" \
+                  --eval '(ext:quit 0)'
+                ;;
+            esac
+            cd balkort
+            BALKORT_ROOT="$(pwd)" PESEKEY_ROOT="$(cd ../pesekey && pwd)" \
+              PNET_BACKEND="${{ matrix.network }}" SSL_BACKEND="${{ matrix.ssl }}" \
+              gmake test LISP="$LISP_BIN"

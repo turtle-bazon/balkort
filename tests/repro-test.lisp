@@ -1859,7 +1859,7 @@ fragments and Host formatting, and rejects malformed URLs."
   (signals error (balkort.url:parse-url
                   (format nil "http://exam~Cple.com/" #\Linefeed)))
   (signals error (balkort.url:parse-url
-                  (format nil "http://example.com/~C" #\Nul))))
+                  (format nil "http://example.com/~C" (code-char 0)))))
 
 (test next-redirect-request-policy-and-origin
   "Redirects rewrite only the method/body browsers rewrite, keep harmless
@@ -1989,27 +1989,27 @@ header values and reason, and rejects malformed header pairs."
             :headers headers)))
     (dolist (bad (list (format nil "GE~CT" #\Return)
                        (format nil "GE~CT" #\Linefeed)
-                       (format nil "GE~CT" #\Nul)))
+                       (format nil "GE~CT" (code-char 0))))
       (signals error (cl-http1-codec:serialize-http-request (req :method bad))))
     (dolist (bad (list (format nil "/a~Cb" #\Return)
                        (format nil "/a~Cb" #\Linefeed)
-                       (format nil "/a~Cb" #\Nul)))
+                       (format nil "/a~Cb" (code-char 0))))
       (signals error (cl-http1-codec:serialize-http-request (req :uri bad))))
     (dolist (bad (list (format nil "X-Bad~CName" #\Return)
                        (format nil "X-Bad~CName" #\Linefeed)
-                       (format nil "X-Bad~CName" #\Nul)))
+                       (format nil "X-Bad~CName" (code-char 0))))
       (signals error
         (cl-http1-codec:serialize-http-request
          (req :headers (list (cons bad "ok"))))))
     (dolist (bad (list (format nil "ok~CX: y" #\Return)
                        (format nil "ok~CX: y" #\Linefeed)
-                       (format nil "ok~C" #\Nul)))
+                       (format nil "ok~C" (code-char 0))))
       (signals error
         (cl-http1-codec:serialize-http-request
          (req :headers (list (cons "X-Test" bad))))))
     (dolist (bad (list (format nil "O~CK" #\Return)
                        (format nil "O~CK" #\Linefeed)
-                       (format nil "O~CK" #\Nul)))
+                       (format nil "O~CK" (code-char 0))))
       (signals error (cl-http1-codec:serialize-http-response (resp :reason bad))))
     (signals error (cl-http1-codec:serialize-http-request
                     (req :headers (list '("X-Test" "a" "b")))))
