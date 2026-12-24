@@ -3,15 +3,13 @@
 (def-suite balkort-suite :description "balkort HTTP client")
 (in-suite balkort-suite)
 
-(defvar *repo-root*
-  (uiop:ensure-directory-pathname
-   (or (uiop:getenv "PESEKEY_ROOT")
-       (merge-pathnames "../pesekey/"
-                        (asdf:system-source-directory "balkort")))))
-
 (defun cert (name)
-  (namestring (merge-pathnames (format nil "pesekey/tests/certs/~A" name)
-                               *repo-root*)))
+  (namestring
+   (merge-pathnames
+    name
+    (uiop:ensure-directory-pathname
+     (or (uiop:getenv "PESEKEY_TEST_CERTS")
+         (asdf:system-relative-pathname "pesekey" "tests/certs/"))))))
 
 (defun wait-until (predicate &optional (seconds 5))
   (let ((deadline (+ (get-internal-real-time)

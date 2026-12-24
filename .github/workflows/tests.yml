@@ -27,23 +27,11 @@ jobs:
       PNET_BACKEND: ${{ matrix.network }}
       SSL_BACKEND: ${{ matrix.ssl }}
       BALKORT_ROOT: ${{ github.workspace }}/balkort
-      PESEKEY_ROOT: ${{ github.workspace }}/pesekey
     steps:
       - name: Check out balkort
         uses: actions/checkout@v4
         with:
           path: balkort
-
-      # balkort-tests uses pesekey for the shared certificate fixtures and
-      # in-process TLS/QUIC/WebSocket servers. pesekey is not in the
-      # bazon-public dist, so it is checked out beside this repository and
-      # registered through tests/pnet-backend.lisp.
-      - name: Check out pesekey
-        uses: actions/checkout@v4
-        with:
-          repository: turtle-bazon/pesekey
-          path: pesekey
-          token: ${{ secrets.PESEKEY_TOKEN || github.token }}
 
       - name: Install dependencies and Lisp
         run: |
@@ -129,13 +117,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: balkort
-
-      - name: Check out pesekey
-        uses: actions/checkout@v4
-        with:
-          repository: turtle-bazon/pesekey
-          path: pesekey
-          token: ${{ secrets.PESEKEY_TOKEN || github.token }}
 
       - uses: msys2/setup-msys2@v2
         with:
@@ -251,7 +232,6 @@ jobs:
           cd balkort
           PNET_BACKEND=puma SSL_BACKEND=lisp make test LISP="$LISP_BIN" \
             BALKORT_ROOT="$WIN_ROOT/balkort" \
-            PESEKEY_ROOT="$WIN_ROOT/pesekey" \
             BUILD_DIR="$WIN_ROOT/balkort/_build"
 
   freebsd:
@@ -281,13 +261,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: balkort
-
-      - name: Check out pesekey
-        uses: actions/checkout@v4
-        with:
-          repository: turtle-bazon/pesekey
-          path: pesekey
-          token: ${{ secrets.PESEKEY_TOKEN || github.token }}
 
       - name: Test in FreeBSD
         uses: vmactions/freebsd-vm@v1
@@ -324,6 +297,6 @@ jobs:
                 ;;
             esac
             cd balkort
-            BALKORT_ROOT="$(pwd)" PESEKEY_ROOT="$(cd ../pesekey && pwd)" \
+            BALKORT_ROOT="$(pwd)" \
               PNET_BACKEND="${{ matrix.network }}" SSL_BACKEND="${{ matrix.ssl }}" \
               gmake test LISP="$LISP_BIN"

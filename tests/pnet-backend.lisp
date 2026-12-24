@@ -54,10 +54,12 @@
 (format t "~&[pnet-backend] backend=~A ssl=~A~%"
         *selected-pnet-backend* *selected-ssl-backend*)
 
-;; Register both checkouts through an ASDF source registry tree rather than
+;; Register local checkouts through an ASDF source registry tree rather than
 ;; Quicklisp local projects, so tests resolve local systems without writing a
-;; system-index.txt into either tree. balkort's tests live in this checkout
-;; and use the pesekey sibling for the shared cert fixtures and server.
+;; system-index.txt into either tree. balkort's own checkout is always
+;; registered; a local pesekey checkout is registered when PESEKEY_ROOT names
+;; one or it sits beside balkort, otherwise tests resolve pesekey from the
+;; bazon-public dist.
 (defun pnet-test-directory (name)
   (let ((dir (uiop:ensure-directory-pathname name)))
     (unless (uiop:directory-exists-p dir)
@@ -72,21 +74,17 @@
                                       :defaults *load-truename*)))))
 
 (defparameter *pesekey-repo-root*
-  (if (uiop:getenv "PESEKEY_ROOT")
-      (pnet-test-directory (uiop:getenv "PESEKEY_ROOT"))
-      (let ((sibling (merge-pathnames "../pesekey/" *balkort-repo-root*)))
-        (unless (uiop:directory-exists-p sibling)
-          (error "Cannot locate the pesekey checkout: set PESEKEY_ROOT"))
-        (uiop:ensure-directory-pathname sibling))))
-
-(defparameter *pnet-test-certs-dir*
-  (uiop:ensure-directory-pathname
-   (or (uiop:getenv "PESEKEY_TEST_CERTS")
-       (merge-pathnames "pesekey/tests/certs/" *pesekey-repo-root*))))
+  (let ((env (uiop:getenv "PESEKEY_ROOT")))
+    (cond
+      (env (pnet-test-directory env))
+      (t
+       (let ((sibling (merge-pathnames "../pesekey/" *balkort-repo-root*)))
+         (when (uiop:directory-exists-p sibling)
+           (uiop:ensure-directory-pathname sibling)))))))
 
 (let ((trees (remove-duplicates
               (mapcar #'namestring
-                      (list *balkort-repo-root* *pesekey-repo-root*))
+                      (remove nil (list *balkort-repo-root* *pesekey-repo-root*)))
               :test #'string=)))
   (format t "~&[pnet-backend] source trees: ~{~A~^, ~}~%" trees)
   (asdf:initialize-source-registry
