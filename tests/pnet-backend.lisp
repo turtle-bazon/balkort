@@ -84,9 +84,13 @@
 ;; the event loop and trip a client timeout that is meant to measure the
 ;; server; build the table before any test starts instead. The FFI TLS
 ;; backend does not use this table.
+;;
+;; Load through Quicklisp rather than calling ASDF directly: on a fresh
+;; Quicklisp installation the dist has metadata but may not have downloaded
+;; or indexed the release yet, and only Quicklisp can autoload it.
 #+(or ccl ecl)
 (unless (member :ssl-backend-ffi *features*)
-  (asdf:load-system "cl-ssl")
+  (ql:quickload "cl-ssl" :silent t)
   (uiop:symbol-call :cl-ssl.crypto :ecdh-generate-key :secp256r1))
 
 (provide 'pnet-backend)
