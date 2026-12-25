@@ -1575,62 +1575,72 @@ handshake, redirects, retries and the response."
                                 (t
                                  (setf active-transport pending
                                        active-tls-p nil))))))
+                        ;; The CONNECT-TCP calls below are deliberately not
+                        ;; in tail position.  SBCL 2.6.9's assignment
+                        ;; conversion otherwise removes the surrounding
+                        ;; HANDLER-CASE binding before the local call,
+                        ;; unbalancing the binding stack and disabling the
+                        ;; handler.
                         (connect-plain (host-to-connect port-to-connect)
-                          (connect-tcp
-                           host-to-connect port-to-connect
-                           (lambda (c)
-                             (if (or (h2-conn-closed conn) (cancelled))
-                                 (ignore-errors
-                                   (cl-pnet:close-connection c))
-                                 (progn
-                                   (setf (h2-conn-tcp-conn conn) c
-                                         active-transport nil
-                                         active-tls-p nil
-                                         connected-p t)
-                                   (unless (cancelled)
-                                     (handler-case
-                                         (progn
-                                           (%h2-send-preface conn)
-                                           (%send-request conn stream))
-                                       (error (e)
-                                         (%h2-state-fail state e)
-                                         (ignore-errors
-                                           (%h2-abandon-connection conn)))))
-                                   (cl-pnet:tcp-read
-                                    c
-                                    (lambda (data)
-                                      (%conn-read-data conn data))))))
-                           (lambda (e) (retry-or-fail e))))
+                          (progn
+                            (connect-tcp
+                             host-to-connect port-to-connect
+                             (lambda (c)
+                               (if (or (h2-conn-closed conn) (cancelled))
+                                   (ignore-errors
+                                     (cl-pnet:close-connection c))
+                                   (progn
+                                     (setf (h2-conn-tcp-conn conn) c
+                                           active-transport nil
+                                           active-tls-p nil
+                                           connected-p t)
+                                     (unless (cancelled)
+                                       (handler-case
+                                           (progn
+                                             (%h2-send-preface conn)
+                                             (%send-request conn stream))
+                                         (error (e)
+                                           (%h2-state-fail state e)
+                                           (ignore-errors
+                                             (%h2-abandon-connection conn)))))
+                                     (cl-pnet:tcp-read
+                                      c
+                                      (lambda (data)
+                                        (%conn-read-data conn data))))))
+                             (lambda (e) (retry-or-fail e)))
+                            nil))
                         (connect-proxy-tls ()
-                          (connect-tcp
-                           (or connect-address conn-host) conn-port
-                           (lambda (c)
-                             (if (or (h2-conn-closed conn) (cancelled))
-                                 (ignore-errors
-                                   (cl-pnet:close-connection c))
-                                 (progn
-                                   (setf active-transport c
-                                         active-tls-p nil)
-                                   (balkort.http1::proxy-connect-on-connection
-                                    c proxy-url host port
-                                    (lambda (connection)
-                                      (declare (ignore connection))
-                                      (if (or (h2-conn-closed conn)
-                                              (cancelled))
-                                          (close-active)
-                                          (handler-case
-                                              (connect-tls-over c)
-                                            (error (e)
-                                              (setf active-transport nil
-                                                    active-tls-p nil)
-                                              (ignore-errors
-                                                (cl-pnet:close-connection c))
-                                              (retry-or-fail e)))))
-                                    (lambda (reason)
-                                      (setf active-transport nil
-                                            active-tls-p nil)
-                                      (retry-or-fail reason))))))
-                           (lambda (e) (retry-or-fail e)))))
+                          (progn
+                            (connect-tcp
+                             (or connect-address conn-host) conn-port
+                             (lambda (c)
+                               (if (or (h2-conn-closed conn) (cancelled))
+                                   (ignore-errors
+                                     (cl-pnet:close-connection c))
+                                   (progn
+                                     (setf active-transport c
+                                           active-tls-p nil)
+                                     (balkort.http1::proxy-connect-on-connection
+                                      c proxy-url host port
+                                      (lambda (connection)
+                                        (declare (ignore connection))
+                                        (if (or (h2-conn-closed conn)
+                                                (cancelled))
+                                            (close-active)
+                                            (handler-case
+                                                (connect-tls-over c)
+                                              (error (e)
+                                                (setf active-transport nil
+                                                      active-tls-p nil)
+                                                (ignore-errors
+                                                  (cl-pnet:close-connection c))
+                                                (retry-or-fail e)))))
+                                      (lambda (reason)
+                                        (setf active-transport nil
+                                              active-tls-p nil)
+                                        (retry-or-fail reason))))))
+                             (lambda (e) (retry-or-fail e)))
+                            nil)))
                      (setf (h2-request-state-abort state)
                            (lambda ()
                              (setf (h2-request-state-settled state) t)
