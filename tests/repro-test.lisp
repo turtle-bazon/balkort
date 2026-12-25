@@ -124,18 +124,22 @@ request head arrives. Returns the port."
 (defmacro with-env-vars ((&rest bindings) &body body)
   "Run BODY with environment variables BINDINGS set. A NIL value means the
 variable should look unset (we set it to the empty string, which the proxy
-helpers treat as unset); previous values are restored afterwards."
-  `(let ((saved (list ,@(mapcar (lambda (b)
-                                 `(cons ,(car b) (uiop:getenv ,(car b))))
-                               bindings))))
-     (unwind-protect
-          (progn
-            ,@(mapcar (lambda (b)
-                        `(setf (uiop:getenv ,(car b)) (or ,(second b) "")))
-                      bindings)
-            ,@body)
-       (dolist (entry saved)
-         (setf (uiop:getenv (car entry)) (or (cdr entry) ""))))))
+helpers treat as unset); previous values are restored afterwards. Bind NIL
+values before real ones: Windows environment names are case-insensitive, so
+setting http_proxy=NIL after HTTP_PROXY=value would erase the value."
+  (let ((ordered (append (remove-if-not (lambda (b) (null (second b))) bindings)
+                         (remove-if (lambda (b) (null (second b))) bindings))))
+    `(let ((saved (list ,@(mapcar (lambda (b)
+                                   `(cons ,(car b) (uiop:getenv ,(car b))))
+                                 ordered))))
+       (unwind-protect
+            (progn
+              ,@(mapcar (lambda (b)
+                          `(setf (uiop:getenv ,(car b)) (or ,(second b) "")))
+                        ordered)
+              ,@body)
+         (dolist (entry saved)
+           (setf (uiop:getenv (car entry)) (or (cdr entry) "")))))))
 
 (defun start-plain-server (app)
   (let ((listener (start-server
@@ -1465,13 +1469,12 @@ connection's), and the next request on the pooled connection works."
             "the second request did not reuse the connection")))))
 
 (test h2-cancel-while-connecting-sends-nothing
-  "A request cancelled before its connection opened sends no request: the
-connection is closed once it opens."
+  "A request cancelled before its connection opened sends no request.
+Whether the pending TCP connect is closed before the server accepts it is
+kernel timing; the server may never see a connection at all."
   (with-raw-loop
     (let* ((state (list nil))
-           (closed nil)
-           (port (raw-h2-server (streaming-h2-scenario state)
-                                :on-close (lambda () (setf closed t))))
+           (port (raw-h2-server (streaming-h2-scenario state)))
            (calls (list nil))
            (done nil))
       (cl-pnet:call-on-loop
@@ -1484,10 +1487,35 @@ connection is closed once it opens."
                                 :on-error (lambda (e) (push (list :error e) (car calls)))))
          (setf done t)))
       (is (wait-until (lambda () done)))
-      (is (wait-until (lambda () closed) 5) "the connection was left open")
+      (sleep 0.2)
       (is (null (h2-frames-of (getf (car state) :frames) balkort.h2:+frame-headers+))
           "a request went out after the cancel")
       (is (null (car calls)) "callbacks after the cancel: ~S" (car calls)))))
+
+(test h2-cancel-during-tls-handshake-closes-connection
+  "A request cancelled while its TLS handshake is stalled sends nothing and
+closes the connection it opened."
+  (with-raw-loop
+    (multiple-value-bind (port accepted closed) (stalling-tcp-listener)
+      (let ((calls (list nil)) (handle nil) (started nil))
+        (cl-pnet:call-on-loop
+         (lambda ()
+           (setf handle
+                 (balkort:http-request
+                  "GET" (format nil "https://127.0.0.1:~A/" port)
+                  :version :2 :verify nil
+                  :on-response (lambda (&rest a) (declare (ignore a))
+                                 (push :response (car calls)))
+                  :on-error (lambda (e) (push (list :error e) (car calls)))))
+           (setf started t)))
+        (is (wait-until (lambda () started) 2))
+        (is (wait-until (lambda () (>= (funcall accepted) 1)) 5)
+            "the connection never reached the server")
+        (cl-pnet:call-on-loop (lambda () (balkort:cancel-request handle)))
+        (is (wait-until (lambda () (= (funcall accepted) (funcall closed))) 5)
+            "the connection was left open")
+        (sleep 0.2)
+        (is (null (car calls)) "callbacks after the cancel: ~S" (car calls))))))
 
 (test auto-cancel-closes-the-connection
   "Over :AUTO the request has a connection of its own: a cancel closes it.
@@ -3635,7 +3663,13 @@ within the same single timeout for HTTP/1.1, HTTP/2 and :AUTO."
            :version version :timeout 0.3 :follow-redirects nil
            :resolver (lambda (host ok err)
                        (declare (ignore host err))
-                       (funcall ok '("127.0.0.2" "127.0.0.1")))
+                       ;; A broadcast address is rejected by connect()
+                       ;; immediately on Linux, FreeBSD and Windows.  A
+                       ;; loopback address with no listener (127.0.0.2) is
+                       ;; refused at once on Linux/FreeBSD but Windows takes
+                       ;; about two seconds to report WSAECONNREFUSED, which
+                       ;; would consume the whole timeout before fallback.
+                       (funcall ok '("255.255.255.255" "127.0.0.1")))
            :on-response (lambda (&rest args)
                           (declare (ignore args))
                           (setf result :response))
