@@ -2696,16 +2696,19 @@ Returns the first port."
     (cl-pnet:timer-start
      delay 0
      (lambda ()
-       (cl-pnet-tls-server:tls-server-send
-        srv conn
-        (balkort.h2:encode-frame
-         (balkort.h2:make-frame
-          balkort.h2:+frame-headers+ sid
-          (balkort.hpack:encode-headers
-           hpack (list (list ":status" "302")
-                       (list "location" location)))
-          (logior balkort.h2:+flag-end-headers+
-                  balkort.h2:+flag-end-stream+))))))))
+       ;; The client may already have timed out and closed CONN; a late
+       ;; redirect then has no live TLS server connection to send on.
+       (ignore-errors
+         (cl-pnet-tls-server:tls-server-send
+          srv conn
+          (balkort.h2:encode-frame
+           (balkort.h2:make-frame
+            balkort.h2:+frame-headers+ sid
+            (balkort.hpack:encode-headers
+             hpack (list (list ":status" "302")
+                         (list "location" location)))
+            (logior balkort.h2:+flag-end-headers+
+                    balkort.h2:+flag-end-stream+)))))))))
 
 (defun make-delayed-h2-chain (delays)
   (labels ((build (remaining)
