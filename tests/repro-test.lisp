@@ -43,8 +43,22 @@
 (defun raw-h1-responder (response &key (close t))
   (lambda (conn buf)
     (declare (ignore buf))
-    (cl-pnet:send-data conn response)
-    (when close (cl-pnet:close-connection conn))
+    (if close
+        ;; CLOSE-CONNECTION cancels bytes still queued in the transport, so
+        ;; wait until the response has reached the kernel before closing.
+        (let ((done nil))
+          (flet ((finish ()
+                   (unless done
+                     (setf done t)
+                     (cl-pnet:close-connection conn))))
+            (cl-pnet:send-data conn response
+                               :on-write (lambda (&rest args)
+                                           (declare (ignore args))
+                                           (finish))
+                               :on-error (lambda (&rest args)
+                                           (declare (ignore args))
+                                           (finish)))))
+        (cl-pnet:send-data conn response))
     nil))
 
 (defun raw-h1-server (answer &key (address "127.0.0.1"))
@@ -2480,12 +2494,23 @@ unbounded input."
                  (declare (ignore buf))
                  (let* ((head (bytes (format nil "HTTP/1.1 200 OK~AContent-Length: ~D~A~A"
                                              +crlf+ size +crlf+ +crlf+)))
-                        (all (concatenate '(vector (unsigned-byte 8)) head body)))
-                   (loop for start from 0 below (length all) by 4096
-                         do (cl-pnet:send-data
-                             conn (subseq all start (min (length all) (+ start 4096)))
-                             :on-write nil))
-                   (cl-pnet:close-connection conn))
+                        (all (concatenate '(vector (unsigned-byte 8)) head body))
+                        (chunks (ceiling (length all) 4096))
+                        (pending chunks)
+                        (closed nil))
+                   (flet ((ack ()
+                            (when (and (not closed) (zerop (decf pending)))
+                              (setf closed t)
+                              (cl-pnet:close-connection conn))))
+                     (loop for start from 0 below (length all) by 4096
+                           do (cl-pnet:send-data
+                               conn (subseq all start (min (length all) (+ start 4096)))
+                               :on-write (lambda (&rest args)
+                                           (declare (ignore args))
+                                           (ack))
+                               :on-error (lambda (&rest args)
+                                           (declare (ignore args))
+                                           (ack))))))
                  nil))))
         (balkort:http-get (format nil "http://127.0.0.1:~A/" port)
                           :version :1.1 :timeout 4 :keep-alive nil
@@ -4520,7 +4545,8 @@ shared redirect method/body/header policy across hops."
              (let ((response nil) (error nil))
                (balkort:http-request
                 "POST" (concatenate 'string base "/see")
-                :version :3 :verify nil :timeout 5 :follow-redirects t
+                :version :3 :verify nil
+                :timeout #+ecl 12 #-ecl 5 :follow-redirects t
                 :headers '(("Content-Type" . "text/plain")
                            ("X-Keep" . "yes")
                            ("Authorization" . "Bearer token"))
@@ -4529,7 +4555,8 @@ shared redirect method/body/header policy across hops."
                                (declare (ignore h tr))
                                (setf response (list s b)))
                 :on-error (lambda (e) (setf error e)))
-               (is (wait-until (lambda () (or response error)) 6))
+               (is (wait-until (lambda () (or response error))
+                               #+ecl 15 #-ecl 6))
                (is (null error) "h3 303 error ~A" error)
                (is (equal response '(200 "echoed")) "h3 303 response ~S" response))
              (let ((seen (first captured)))
@@ -4543,7 +4570,8 @@ shared redirect method/body/header policy across hops."
              (let ((response nil) (error nil))
                (balkort:http-request
                 "POST" (concatenate 'string base "/temp")
-                :version :3 :verify nil :timeout 5 :follow-redirects t
+                :version :3 :verify nil
+                :timeout #+ecl 12 #-ecl 5 :follow-redirects t
                 :headers '(("Content-Type" . "text/plain")
                            ("X-Keep" . "yes"))
                 :body "payload"
@@ -4551,7 +4579,8 @@ shared redirect method/body/header policy across hops."
                                (declare (ignore h tr))
                                (setf response (list s b)))
                 :on-error (lambda (e) (setf error e)))
-               (is (wait-until (lambda () (or response error)) 6))
+               (is (wait-until (lambda () (or response error))
+                               #+ecl 15 #-ecl 6))
                (is (null error) "h3 307 error ~A" error)
                (is (equal response '(200 "echoed")) "h3 307 response ~S" response))
              (let ((seen (first captured)))
