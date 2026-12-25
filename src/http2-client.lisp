@@ -1821,6 +1821,18 @@ it belongs to this WebSocket for its whole life."
            (%flush-request-body conn stream)
            t))))))
 
+(defun h2-tunnel-buffered (tunnel)
+  "Bytes queued on TUNNEL that the peer's flow-control windows have not let
+us write yet: the remaining unsent tail of the stream's request body."
+  (if (h2-tunnel-closed tunnel)
+      0
+      (let* ((stream (h2-tunnel-stream tunnel))
+             (body (h2-stream-request-body stream)))
+        (if body
+            (max 0 (- (length body)
+                      (h2-stream-request-body-offset stream)))
+            0))))
+
 (defun h2-tunnel-close (tunnel)
   "Close TUNNEL: flush what is queued, then end its stream."
   (unless (h2-tunnel-closed tunnel)

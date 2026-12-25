@@ -176,10 +176,13 @@
            #:websocket-send-binary
            #:websocket-send-ping
            #:websocket-close
+           #:websocket-cancel
+           #:websocket-buffered-amount
            #:ws
            #:ws-open
            #:ws-closed
-           #:ws-subprotocol))
+           #:ws-subprotocol
+           #:ws-buffered-amount))
 
 ;;; Unified client facade
 
@@ -193,7 +196,8 @@
   (:import-from #:balkort.http3 #:http3-request)
   (:import-from #:balkort.websocket #:websocket-connect
                 #:websocket-send-text #:websocket-send-binary
-                #:websocket-send-ping #:websocket-close)
+                #:websocket-send-ping #:websocket-close
+                #:websocket-cancel #:websocket-buffered-amount)
   (:export #:http-request
            #:cancel-request
            #:request-handle
@@ -213,4 +217,6 @@
            #:websocket-send-text
            #:websocket-send-binary
            #:websocket-send-ping
-           #:websocket-close))
+           #:websocket-close
+           #:websocket-cancel
+           #:websocket-buffered-amount))

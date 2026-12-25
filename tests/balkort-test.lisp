@@ -912,12 +912,9 @@ arity, not a connection's: the first handshake response killed the loop."
                (is (not (null (wait-until (lambda () text-msg) 5))))
                (is (string= "hello" text-msg))
                (balkort:websocket-close ws 1000 "bye")
-               ;; The H1 transport's close function closes the TCP socket
-               ;; immediately after sending the close frame, so the server's
-               ;; reply never reaches the parser and ON-CLOSE does not fire
-               ;; here (the H3 transport waits for it). Assert only that the
-               ;; close frame was sent; the close handshake is not what this
-               ;; test pins.
+               ;; WEBSOCKET-CLOSE sends the close frame and waits for the
+               ;; server's reply (bounded by the close timeout); the full
+               ;; close handshake is covered by the dedicated regression tests.
                (is (balkort.websocket::ws-conn-close-sent ws))))
         (ignore-errors (stop-server server))
         (ignore-errors (cl-pnet:event-loop-stop))

@@ -4809,3 +4809,739 @@ with :RETRIES 2, over HTTP/1.1, HTTP/2 and :AUTO."
           (is (= 0 responses)
               "AUTO ~A response delivered after partial body" proto)
           (is (= 1 errors) "AUTO ~A error count ~A" proto errors))))))
+
+;;; ---- WebSocket client regressions (audit A-H and follow-ups) ----
+
+(defun raw-ws-h1-server (on-head &optional on-after)
+  "Raw HTTP/1.1 server for WebSocket tests.
+ON-HEAD is called with (CONN REQUEST-HEAD-BYTES) once the blank line ends
+the request head.  When ON-AFTER is non-NIL it replaces the read callback
+immediately after ON-HEAD, receiving (CONN DATA AFTER-BYTES) with DATA NIL
+on EOF and AFTER-BYTES accumulated post-handshake bytes.  Returns the port."
+  (let ((conns nil))
+    (let ((listener
+            (cl-pnet:make-tcp-listener
+             "127.0.0.1" 0
+             :on-accept
+             (lambda (conn)
+               (push conn conns)
+               (let ((buf (make-array 0 :element-type '(unsigned-byte 8)
+                                        :adjustable t :fill-pointer 0))
+                     (answered nil))
+                 (cl-pnet:on-data
+                  conn
+                  (lambda (data)
+                    (cond
+                      ((null data)
+                       (when (and answered on-after)
+                         (funcall on-after conn nil nil)))
+                      (answered nil)
+                      (t
+                       (loop for b across data do (vector-push-extend b buf))
+                       (let ((pos (search #(13 10 13 10) buf)))
+                         (when pos
+                           (setf answered t)
+                           (let* ((head (subseq buf 0 (+ pos 4)))
+                                  (rest (subseq buf (+ pos 4)))
+                                  (after-buf (make-array 0
+                                                        :element-type '(unsigned-byte 8)
+                                                        :adjustable t
+                                                        :fill-pointer 0)))
+                             (loop for b across rest
+                                   do (vector-push-extend b after-buf))
+                             (funcall on-head conn head)
+                             (when on-after
+                               (cl-pnet:on-data
+                                conn
+                                (lambda (d)
+                                  (if (null d)
+                                      (funcall on-after conn nil after-buf)
+                                      (progn
+                                        (loop for b across d
+                                              do (vector-push-extend b after-buf))
+                                        (funcall on-after conn d after-buf))))))))))))))))))
+      (teardown-after
+       (lambda ()
+         (ignore-errors (cl-pnet:close-listener listener))
+         (dolist (c conns)
+           (ignore-errors (cl-pnet:close-connection c)))))
+      (cl-pnet:listener-bound-port listener))))
+
+(defun ws-h1-handshake-bytes (key &key
+                                   (status-line "HTTP/1.1 101 Switching Protocols")
+                                   (upgrade "websocket")
+                                   (connection "Upgrade")
+                                   (accept :default)
+                                   subprotocol
+                                   extra-headers)
+  "A raw HTTP/1.1 WebSocket handshake response for KEY."
+  (let ((accept (if (eq accept :default)
+                    (cl-websocket-codec:accept-key key)
+                    accept)))
+    (bytes
+     (with-output-to-string (s)
+       (format s "~A~A" status-line +crlf+)
+       (when upgrade (format s "Upgrade: ~A~A" upgrade +crlf+))
+       (when connection (format s "Connection: ~A~A" connection +crlf+))
+       (when accept
+         (format s "Sec-WebSocket-Accept: ~A~A" accept +crlf+))
+       (when subprotocol
+         (format s "Sec-WebSocket-Protocol: ~A~A" subprotocol +crlf+))
+       (dolist (h extra-headers)
+         (format s "~A: ~A~A" (car h) (cdr h) +crlf+))
+       (format s "~A" +crlf+)))))
+
+(defun ws-h1-close-frame (code reason)
+  "An unmasked server-to-client close frame."
+  (let* ((code-bytes (vector (ldb (byte 8 8) code) (ldb (byte 8 0) code)))
+         (reason-bytes (if (and reason (plusp (length reason)))
+                           (cl-websocket-codec:utf8-octets reason)
+                           #())))
+    (cl-websocket-codec:make-frame
+     #x8
+     (cl-websocket-codec:concat-octets code-bytes reason-bytes)
+     :mask nil)))
+
+(defun parse-client-ws-frame (buf)
+  "First complete client-to-server frame in BUF, or NIL."
+  (when (and buf (>= (length buf) 2))
+    (multiple-value-bind (frame end)
+        (cl-websocket-codec:parse-frame buf 0)
+      (declare (ignore end))
+      frame)))
+
+(test websocket-h1-strict-handshake
+  "HTTP/1.1 upgrade validation (defects A and B): reject a wrong or missing
+Sec-WebSocket-Accept, non-101/malformed status lines, missing or wrong
+Upgrade, and Connection without the Upgrade token; accept mixed-case valid
+headers and a Connection list containing Upgrade."
+  (with-raw-loop
+    (flet ((try-reject (builder label)
+             (let ((opened nil) (error nil))
+               (let* ((port
+                        (raw-ws-h1-server
+                         (lambda (conn head)
+                           (let ((key (request-header head "sec-websocket-key")))
+                             (cl-pnet:send-data conn (funcall builder key))))))
+                      (ws (balkort:websocket-connect
+                           (format nil "ws://127.0.0.1:~A/ws" port)
+                           :version :h1 :timeout 2 :close-timeout 0.2
+                           :on-open (lambda (w) (declare (ignore w))
+                                      (setf opened t))
+                           :on-error (lambda (w e) (declare (ignore w))
+                                       (setf error e)))))
+                 (is (not (null (wait-until (lambda () (or opened error)) 3)))
+                     "~A: neither opened nor failed" label)
+                 (is (null opened) "~A reached ON-OPEN" label)
+                 (is (consp error) "~A did not reach ON-ERROR: ~S" label error)
+                 (when ws
+                   (ignore-errors (balkort:websocket-cancel ws)))))))
+      (dolist (case
+               (list
+                (cons "wrong Sec-WebSocket-Accept"
+                      (lambda (key)
+                        (ws-h1-handshake-bytes
+                         key
+                         :accept (cl-websocket-codec:accept-key
+                                  "dGhlIHNhbXBsZSBub25jZQ=="))))
+                (cons "missing Sec-WebSocket-Accept"
+                      (lambda (key)
+                        (ws-h1-handshake-bytes key :accept nil)))
+                (cons "200 status"
+                      (lambda (key)
+                        (ws-h1-handshake-bytes
+                         key :status-line "HTTP/1.1 200 OK")))
+                (cons "malformed 1010 status"
+                      (lambda (key)
+                        (ws-h1-handshake-bytes
+                         key :status-line "HTTP/1.1 1010 Switching")))
+                (cons "HTTP/1.0 status line"
+                      (lambda (key)
+                        (ws-h1-handshake-bytes
+                         key :status-line "HTTP/1.0 101 Switching Protocols")))
+                (cons "missing Upgrade"
+                      (lambda (key)
+                        (ws-h1-handshake-bytes key :upgrade nil)))
+                (cons "wrong Upgrade"
+                      (lambda (key)
+                        (ws-h1-handshake-bytes key :upgrade "h2c")))
+                (cons "missing Connection"
+                      (lambda (key)
+                        (ws-h1-handshake-bytes key :connection nil)))
+                (cons "Connection without Upgrade token"
+                      (lambda (key)
+                        (ws-h1-handshake-bytes
+                         key :connection "keep-alive")))))
+        (try-reject (cdr case) (car case))))
+    ;; Positive control: mixed-case values and a Connection list work.
+    (let ((opened nil) (error nil))
+      (let* ((port
+               (raw-ws-h1-server
+                (lambda (conn head)
+                  (let ((key (request-header head "sec-websocket-key")))
+                    (cl-pnet:send-data
+                     conn
+                     (ws-h1-handshake-bytes
+                      key
+                      :upgrade "WebSocket"
+                      :connection "keep-alive, Upgrade"))))))
+             (ws (balkort:websocket-connect
+                  (format nil "ws://127.0.0.1:~A/ws" port)
+                  :version :h1 :timeout 2 :close-timeout 0.2
+                  :on-open (lambda (w) (declare (ignore w)) (setf opened t))
+                  :on-error (lambda (w e) (declare (ignore w)) (setf error e)))))
+        (is (not (null (wait-until (lambda () (or opened error)) 3))))
+        (is (null error) "valid handshake failed: ~S" error)
+        (is (not (null opened)))
+        (when ws
+          (ignore-errors (balkort:websocket-cancel ws)))))))
+
+(test websocket-h1-response-head-size-cap
+  "Defect H: an HTTP/1.1 response head over 64 KiB is rejected as too large
+and closed instead of buffered without bound; a large head under the cap
+still opens the connection."
+  (with-raw-loop
+    ;; Over the cap, with no blank line at all.
+    (let ((saw-eof nil))
+      (let* ((port
+               (raw-ws-h1-server
+                (lambda (conn head)
+                  (declare (ignore head))
+                  (cl-pnet:send-data
+                   conn
+                   (bytes (concatenate 'string
+                                       "HTTP/1.1 101 Switching Protocols" +crlf+
+                                       "X-Pad: "
+                                       (make-string (* 96 1024) :initial-element #\a)))))
+                (lambda (conn data buf)
+                  (declare (ignore conn buf))
+                  (when (null data) (setf saw-eof t)))))
+             (opened nil) (error nil)
+             (ws (balkort:websocket-connect
+                  (format nil "ws://127.0.0.1:~A/ws" port)
+                  :version :h1 :timeout 3 :close-timeout 0.2
+                  :on-open (lambda (w) (declare (ignore w)) (setf opened t))
+                  :on-error (lambda (w e) (declare (ignore w)) (setf error e)))))
+        (is (not (null (wait-until (lambda () (or opened error)) 3))))
+        (is (null opened) "oversized head reached ON-OPEN")
+        (is (consp error) "oversized head gave no error")
+        (is (member :response-head-too-large error))
+        (is (not (null (wait-until (lambda () saw-eof) 2)))
+            "client did not close the connection")
+        (when ws
+          (ignore-errors (balkort:websocket-cancel ws)))))
+    ;; Under the cap: a 48 KiB extension header is accepted.
+    (let ((opened nil) (error nil))
+      (let* ((port
+               (raw-ws-h1-server
+                (lambda (conn head)
+                  (let ((key (request-header head "sec-websocket-key")))
+                    (cl-pnet:send-data
+                     conn
+                     (ws-h1-handshake-bytes
+                      key
+                      :extra-headers
+                      (list (cons "X-Pad"
+                                  (make-string (* 48 1024)
+                                               :initial-element #\a)))))))))
+             (ws (balkort:websocket-connect
+                  (format nil "ws://127.0.0.1:~A/ws" port)
+                  :version :h1 :timeout 3 :close-timeout 0.2
+                  :on-open (lambda (w) (declare (ignore w)) (setf opened t))
+                  :on-error (lambda (w e) (declare (ignore w)) (setf error e)))))
+        (is (not (null (wait-until (lambda () (or opened error)) 3))))
+        (is (null error) "48 KiB head rejected: ~S" error)
+        (is (not (null opened)))
+        (when ws
+          (ignore-errors (balkort:websocket-cancel ws)))))))
+
+(test websocket-server-close-is-answered-and-closed
+  "Defect D: receiving a server close frame sends a close frame back, closes
+the TCP connection, and fires ON-CLOSE with the server's code and reason."
+  (with-raw-loop
+    (let ((client-frame nil) (saw-eof nil))
+      (let* ((port
+               (raw-ws-h1-server
+                (lambda (conn head)
+                  (let* ((key (request-header head "sec-websocket-key"))
+                         (resp (ws-h1-handshake-bytes key))
+                         (close (ws-h1-close-frame 1001 "bye")))
+                    (cl-pnet:send-data
+                     conn
+                     (cl-websocket-codec:concat-octets resp close))))
+                (lambda (conn data buf)
+                  (declare (ignore conn data))
+                  (when (null data) (setf saw-eof t))
+                  (let ((frame (parse-client-ws-frame buf)))
+                    (when frame
+                      (cl-websocket-codec:validate-frame frame :masked t)
+                      (setf client-frame frame))))))
+             (opened nil) (closed nil) (error nil)
+             (ws (balkort:websocket-connect
+                  (format nil "ws://127.0.0.1:~A/ws" port)
+                  :version :h1 :timeout 3 :close-timeout 1
+                  :on-open (lambda (w) (declare (ignore w)) (setf opened t))
+                  :on-close (lambda (w code reason)
+                              (declare (ignore w))
+                              (setf closed (list code reason)))
+                  :on-error (lambda (w e) (declare (ignore w)) (setf error e)))))
+        (is (not (null (wait-until (lambda () (or opened error closed)) 3))))
+        (is (null error) "unexpected error: ~S" error)
+        (is (not (null opened)))
+        (is (not (null (wait-until (lambda () closed) 3))))
+        (is (eql 1001 (first closed)))
+        (is (string= "bye" (second closed)))
+        (is (not (null (wait-until (lambda () (and client-frame saw-eof)) 3)))
+            "client did not answer close and close TCP")
+        (is (eql 1001
+                 (cl-websocket-codec:close-code
+                  (cl-websocket-codec:ws-frame-payload client-frame))))
+        (is (balkort.websocket:ws-closed ws))))))
+
+(test websocket-protocol-errors-send-close-and-tear-down
+  "Defect E (and F, single-frame limit): an RSV1 frame fails with 1002 and a
+single text frame over :max-message-size fails with 1009; each sends a close
+frame with that code, closes TCP, and fires ON-ERROR and ON-CLOSE."
+  (with-raw-loop
+    (dolist (case (list
+                   (list "rsv1" #(193 1 120) 1002 nil)
+                   (list "oversized invalid text" #(129 2 255 254) 1009 1)))
+      (destructuring-bind (label bad-frame expected-code max-size) case
+        (let ((client-frame nil) (saw-eof nil) (errors nil) (closed nil))
+          (let* ((port
+                   (raw-ws-h1-server
+                    (lambda (conn head)
+                      (let* ((key (request-header head "sec-websocket-key"))
+                             (resp (ws-h1-handshake-bytes key)))
+                        (cl-pnet:send-data
+                         conn
+                         (cl-websocket-codec:concat-octets resp bad-frame))))
+                    (lambda (conn data buf)
+                      (declare (ignore conn data))
+                      (when (null data) (setf saw-eof t))
+                      (let ((frame (parse-client-ws-frame buf)))
+                        (when frame
+                          (cl-websocket-codec:validate-frame frame :masked t)
+                          (setf client-frame frame))))))
+                 (opened nil)
+                 (conn-args (list (format nil "ws://127.0.0.1:~A/ws" port)
+                                  :version :h1 :timeout 3 :close-timeout 1
+                                  :on-open (lambda (w) (declare (ignore w))
+                                             (setf opened t))
+                                  :on-close (lambda (w code reason)
+                                              (declare (ignore w))
+                                              (setf closed (list code reason)))
+                                  :on-error (lambda (w e)
+                                              (declare (ignore w))
+                                              (push e errors))))
+                 (ws (apply #'balkort:websocket-connect
+                            (if max-size
+                                (append conn-args
+                                        (list :max-message-size max-size))
+                                conn-args))))
+            (is (not (null (wait-until
+                            (lambda () (and errors closed)) 3)))
+                "~A: no error/close" label)
+            (is (not (null opened)) "~A: ON-OPEN did not fire" label)
+            (is (= 1 (length errors)) "~A: errors ~S" label errors)
+            (let ((e (first errors)))
+              (is (typep e 'cl-websocket-codec:websocket-protocol-error)
+                  "~A: error ~S" label e)
+              (when (typep e 'cl-websocket-codec:websocket-protocol-error)
+                (is (eql expected-code
+                         (cl-websocket-codec:websocket-protocol-error-code e)))))
+            (is (eql expected-code (first closed))
+                "~A: close ~S" label closed)
+            (is (not (null (wait-until
+                            (lambda () (and client-frame saw-eof)) 3)))
+                "~A: no close frame/EOF from client" label)
+            (is (eql expected-code
+                     (cl-websocket-codec:close-code
+                      (cl-websocket-codec:ws-frame-payload client-frame)))
+                "~A: on-wire close code" label)
+            (is (balkort.websocket:ws-closed ws))))))))
+
+(test websocket-default-fallback-race
+  "Defect C: without :VERSION a cleartext ws:// URL races H2 and H1 and opens
+against an HTTP/1.1-only server rather than timing out; a wss:// URL also
+falls back to HTTP/1.1 over TLS (and offers the http/1.1 ALPN token)."
+  ;; Cleartext: reject the H2 preface connection, answer the H1 GET.
+  (with-raw-loop
+    (let* ((port
+             (raw-ws-h1-server
+              (lambda (conn head)
+                (if (and (>= (length head) 4)
+                         (= (aref head 0) 71) (= (aref head 1) 69)
+                         (= (aref head 2) 84) (= (aref head 3) 32))
+                    (let ((key (request-header head "sec-websocket-key")))
+                      (cl-pnet:send-data
+                       conn (ws-h1-handshake-bytes key)))
+                    (cl-pnet:close-connection conn)))))
+           (opened nil) (error nil)
+           (ws (balkort:websocket-connect
+                (format nil "ws://127.0.0.1:~A/ws" port)
+                :timeout 5 :close-timeout 0.2
+                :on-open (lambda (w) (declare (ignore w)) (setf opened t))
+                :on-error (lambda (w e) (declare (ignore w)) (setf error e)))))
+      (is (not (null (wait-until (lambda () (or opened error)) 6)))
+          "default ws:// timed out instead of falling back to H1")
+      (is (null error) "default ws:// reported error: ~S" error)
+      (is (not (null opened)))
+      (sleep 0.3)
+      (is (null error) "losing attempt reported after open: ~S" error)
+      (when ws
+        (ignore-errors (balkort:websocket-cancel ws)))))
+  ;; TLS: H3/H2 cannot negotiate, H1 with ALPN http/1.1 succeeds.
+  (let ((app (lambda (env)
+               (if (websocket-request-p env)
+                   (accept
+                    :on-message
+                    (lambda (c payload &key opcode textp)
+                      (declare (ignore opcode))
+                      (if textp
+                          (websocket-send-text c payload)
+                          (websocket-send-binary c payload))))
+                   '(200 (:content-type "text/plain") ("ok"))))))
+    (with-app-loop (server app :alpn ("http/1.1"))
+      (let ((opened nil) (msg nil) (closed nil) (error nil)
+            (url (format nil "wss://127.0.0.1:~A/ws" (tls-app-port server))))
+        (let ((ws (balkort:websocket-connect
+                   url
+                   :verify nil
+                   :timeout #+ecl 12 #-ecl 6
+                   :close-timeout 1
+                   :on-open (lambda (w) (declare (ignore w)) (setf opened t))
+                   :on-message (lambda (w payload &key opcode textp)
+                                 (declare (ignore w opcode))
+                                 (when textp (setf msg payload)))
+                   :on-close (lambda (w code reason)
+                               (declare (ignore w))
+                               (setf closed (list code reason)))
+                   :on-error (lambda (w e) (declare (ignore w))
+                               (setf error e)))))
+          (is (not (null (wait-until (lambda () (or opened error)) 13))))
+          (is (null error) "default wss:// error: ~S" error)
+          (is (not (null opened)))
+          (balkort:websocket-send-text ws "tls-h1")
+          (is (not (null (wait-until (lambda () msg) 5))))
+          (is (string= "tls-h1" msg))
+          (balkort:websocket-close ws 1000 "bye")
+          (is (not (null (wait-until (lambda () closed) 5)))))))))
+
+(test websocket-subprotocol-selection-and-rejection
+  "Defect G: WS-SUBPROTOCOL reports the server-selected protocol, not the
+offered header; an unoffered selection is rejected and an omitted one is NIL."
+  (with-raw-loop
+    ;; Server selects one of the offered protocols.
+    (let ((app (lambda (env)
+                 (if (websocket-request-p env)
+                     (accept :subprotocol "superchat")
+                     '(200 (:content-type "text/plain") ("ok"))))))
+      (let* ((port (start-plain-server app))
+             (opened nil) (error nil)
+             (ws (balkort:websocket-connect
+                  (format nil "ws://127.0.0.1:~A/ws" port)
+                  :version :h1 :timeout 3 :close-timeout 0.2
+                  :subprotocol '("chat" "superchat")
+                  :on-open (lambda (w) (declare (ignore w)) (setf opened t))
+                  :on-error (lambda (w e) (declare (ignore w)) (setf error e)))))
+        (is (not (null (wait-until (lambda () (or opened error)) 3))))
+        (is (null error) "valid subprotocol rejected: ~S" error)
+        (is (not (null opened)))
+        (is (string= "superchat"
+                     (balkort.websocket:ws-subprotocol ws)))
+        (when ws (ignore-errors (balkort:websocket-cancel ws)))))
+    ;; Server selects a protocol the client did not offer.
+    (let ((app (lambda (env)
+                 (if (websocket-request-p env)
+                     (accept :subprotocol "evil")
+                     '(200 (:content-type "text/plain") ("ok"))))))
+      (let* ((port (start-plain-server app))
+             (opened nil) (error nil)
+             (ws (balkort:websocket-connect
+                  (format nil "ws://127.0.0.1:~A/ws" port)
+                  :version :h1 :timeout 3 :close-timeout 0.2
+                  :subprotocol '("chat" "superchat")
+                  :on-open (lambda (w) (declare (ignore w)) (setf opened t))
+                  :on-error (lambda (w e) (declare (ignore w)) (setf error e)))))
+        (is (not (null (wait-until (lambda () (or opened error)) 3))))
+        (is (null opened) "unoffered subprotocol reached ON-OPEN")
+        (is (consp error) "unoffered subprotocol was not rejected")
+        (when ws (ignore-errors (balkort:websocket-cancel ws)))))
+    ;; Server omits the header: valid, and reports NIL.
+    (let ((app (lambda (env)
+                 (if (websocket-request-p env)
+                     (accept)
+                     '(200 (:content-type "text/plain") ("ok"))))))
+      (let* ((port (start-plain-server app))
+             (opened nil) (error nil)
+             (ws (balkort:websocket-connect
+                  (format nil "ws://127.0.0.1:~A/ws" port)
+                  :version :h1 :timeout 3 :close-timeout 0.2
+                  :subprotocol "chat"
+                  :on-open (lambda (w) (declare (ignore w)) (setf opened t))
+                  :on-error (lambda (w e) (declare (ignore w)) (setf error e)))))
+        (is (not (null (wait-until (lambda () (or opened error)) 3))))
+        (is (null error) "omitted server protocol failed: ~S" error)
+        (is (not (null opened)))
+        (is (null (balkort.websocket:ws-subprotocol ws)))
+        (when ws (ignore-errors (balkort:websocket-cancel ws)))))))
+
+(test websocket-close-handshake-and-timeout
+  "Nice-to-have 1: WEBSOCKET-CLOSE sends a close frame and waits for the
+server's reply or CLOSE-TIMEOUT instead of closing TCP immediately; ON-CLOSE
+fires for the client's own close (reply, EOF, or timeout)."
+  ;; Server replies: the reply is observed before the timeout, ON-CLOSE gets it.
+  (with-raw-loop
+    (let* ((app (lambda (env)
+                  (if (websocket-request-p env)
+                      (accept)
+                      '(200 (:content-type "text/plain") ("ok")))))
+           (port (start-plain-server app))
+           (opened nil) (closed nil) (error nil)
+           (ws (balkort:websocket-connect
+                (format nil "ws://127.0.0.1:~A/ws" port)
+                :version :h1 :timeout 3 :close-timeout 2
+                :on-open (lambda (w) (declare (ignore w)) (setf opened t))
+                :on-close (lambda (w code reason)
+                            (declare (ignore w))
+                            (setf closed (list code reason)))
+                :on-error (lambda (w e) (declare (ignore w)) (setf error e)))))
+      (is (not (null (wait-until (lambda () (or opened error)) 3))))
+      (is (null error))
+      (is (not (null opened)))
+      (balkort:websocket-close ws 1000 "bye")
+      (is (not (null (wait-until (lambda () closed) 2)))
+          "close reply not handled within 2s (timeout is 2s)")
+      (is (eql 1000 (first closed)))
+      (is (string= "" (or (second closed) "")))
+      (is (balkort.websocket:ws-closed ws))))
+  ;; Server never replies: TCP stays open until the close timeout.
+  (with-raw-loop
+    (let ((client-frame nil) (saw-eof nil))
+      (let* ((port
+               (raw-ws-h1-server
+                (lambda (conn head)
+                  (let ((key (request-header head "sec-websocket-key")))
+                    (cl-pnet:send-data
+                     conn (ws-h1-handshake-bytes key))))
+                (lambda (conn data buf)
+                  (declare (ignore conn data))
+                  (cond
+                    ((null data)
+                     (setf saw-eof t))
+                    (t
+                     (let ((frame (parse-client-ws-frame buf)))
+                       (when frame
+                         (cl-websocket-codec:validate-frame
+                          frame :masked t)
+                         (setf client-frame frame))))))))
+             (opened nil) (closed nil) (error nil)
+             (close-timeout #-ecl 0.6 #+ecl 1.2)
+             (ws (balkort:websocket-connect
+                  (format nil "ws://127.0.0.1:~A/ws" port)
+                  :version :h1 :timeout 3 :close-timeout close-timeout
+                  :on-open (lambda (w) (declare (ignore w)) (setf opened t))
+                  :on-close (lambda (w code reason)
+                              (declare (ignore w))
+                              (setf closed (list code reason)))
+                  :on-error (lambda (w e) (declare (ignore w)) (setf error e)))))
+        (is (not (null (wait-until (lambda () (or opened error)) 3))))
+        (is (null error))
+        (is (not (null opened)))
+        (let ((start (get-internal-real-time)))
+          (balkort:websocket-close ws 1000 "bye")
+          (is (not (null (wait-until (lambda () client-frame) 2)))
+              "close frame never reached the server")
+          (sleep 0.15)
+          (is (null saw-eof)
+              "TCP closed before the close timeout elapsed")
+          (is (not (null (wait-until (lambda () closed) 4)))
+              "ON-CLOSE did not fire after close timeout")
+          (is (eql 1006 (first closed)))
+          (is (string= "close timeout" (second closed)))
+          (is (not (null (wait-until (lambda () saw-eof) 2)))
+              "TCP was never closed after close timeout")
+          (let ((elapsed (- (get-internal-real-time) start)))
+            (is (>= elapsed (* (max 0.3 (- close-timeout 0.3))
+                               internal-time-units-per-second)))
+            (is (eql 1000
+                     (cl-websocket-codec:close-code
+                      (cl-websocket-codec:ws-frame-payload client-frame)))))
+          (is (balkort.websocket:ws-closed ws)))))))
+
+(test websocket-send-errors-are-reported
+  "Nice-to-have 2: a failed WebSocket send reaches ON-ERROR instead of being
+silently swallowed by IGNORE-ERRORS."
+  (with-raw-loop
+    (let* ((port
+             (raw-ws-h1-server
+              (lambda (conn head)
+                (let ((key (request-header head "sec-websocket-key")))
+                  (cl-pnet:send-data
+                   conn (ws-h1-handshake-bytes key))))))
+           (opened nil) (errors nil) (sync nil)
+           (ws (balkort:websocket-connect
+                (format nil "ws://127.0.0.1:~A/ws" port)
+                :version :h1 :timeout 3 :close-timeout 0.2
+                :on-open (lambda (w) (declare (ignore w)) (setf opened t))
+                :on-error (lambda (w e)
+                            (declare (ignore w))
+                            (push e errors)))))
+      (is (not (null (wait-until (lambda () opened) 3))))
+      (let ((transport (balkort.websocket::ws-conn-transport ws)))
+        (is (not (null transport)))
+        ;; Close the transport behind the WebSocket layer's back; the next
+        ;; send must report the failure rather than dropping it.
+        (cl-pnet:call-on-loop
+         (lambda () (cl-pnet:close-connection transport)))
+        (is (not (null (wait-until
+                        (lambda () (cl-pnet:connection-closed transport)) 2))))
+        (handler-case
+            (balkort:websocket-send-text ws "lost")
+          (error (e) (setf sync e)))
+        (is (null sync) "send signalled synchronously: ~A" sync)
+        (is (not (null (wait-until (lambda () errors) 2)))
+            "send error was not reported")
+        (is (= 1 (length errors)))
+        (let ((e (first errors)))
+          (is (typep e 'condition))
+          (is (search "send failed"
+                      (string-downcase (princ-to-string e)))))
+        (is (= 0 (balkort:websocket-buffered-amount ws)))
+        (ignore-errors (balkort:websocket-cancel ws))))))
+
+(test websocket-buffered-amount-tracks-backpressure
+  "Nice-to-have 3: WEBSOCKET-BUFFERED-AMOUNT / WS-BUFFERED-AMOUNT expose the
+bytes queued in the transport, go positive under backpressure, and return 0
+after cancellation."
+  (with-raw-loop
+    (let ((slept nil) (release (list nil)))
+      (let* ((port
+               (raw-ws-h1-server
+                (lambda (conn head)
+                  (let ((key (request-header head "sec-websocket-key")))
+                    (cl-pnet:send-data
+                     conn (ws-h1-handshake-bytes key))))
+                (lambda (conn data buf)
+                  (declare (ignore conn buf))
+                  (when (and data (not slept))
+                    (setf slept t)
+                    ;; Block this loop's server read side so the client's
+                    ;; kernel/transport queue fills.
+                    (loop repeat 250
+                          while (null (car release))
+                          do (sleep 0.02))))))
+             (opened nil) (error nil)
+             (ws (balkort:websocket-connect
+                  (format nil "ws://127.0.0.1:~A/ws" port)
+                  :version :h1 :timeout 3 :close-timeout 0.2
+                  :on-open (lambda (w) (declare (ignore w)) (setf opened t))
+                  :on-error (lambda (w e) (declare (ignore w)) (setf error e))))
+             (payload (make-array 65536 :element-type '(unsigned-byte 8))))
+        (is (not (null (wait-until (lambda () (or opened error)) 3))))
+        (is (null error) "connect failed: ~S" error)
+        (is (not (null opened)))
+        (is (= 0 (balkort:websocket-buffered-amount ws)))
+        (loop repeat 400
+              while (zerop (balkort:websocket-buffered-amount ws))
+              do (balkort:websocket-send-binary ws payload))
+        (let ((buffered (balkort:websocket-buffered-amount ws)))
+          (is (plusp buffered) "backpressure never produced queued bytes")
+          (is (= buffered (balkort.websocket:ws-buffered-amount ws))))
+        (setf (car release) t)
+        (balkort:websocket-cancel ws)
+        (is (= 0 (balkort:websocket-buffered-amount ws)))
+        (is (= 0 (balkort.websocket:ws-buffered-amount ws)))))))
+
+(test websocket-cancel-before-handshake
+  "Nice-to-have 4: WEBSOCKET-CANCEL tears down a connection whose handshake
+has not completed, for an explicit transport and for the default race, with
+no ON-OPEN/ON-CLOSE/ON-ERROR callbacks."
+  (with-raw-loop
+    (multiple-value-bind (port accepted closed)
+        (stalling-tcp-listener)
+      (let ((events nil)
+            (ws (balkort:websocket-connect
+                 (format nil "ws://127.0.0.1:~A/ws" port)
+                 :version :h1 :timeout 5
+                 :on-open (lambda (w) (declare (ignore w)) (push :open events))
+                 :on-close (lambda (w code reason)
+                             (declare (ignore w code reason))
+                             (push :close events))
+                 :on-error (lambda (w e)
+                             (declare (ignore w e))
+                             (push :error events)))))
+        (is (not (null (wait-until (lambda () (>= (funcall accepted) 1)) 2))))
+        (is (not (balkort.websocket:ws-open ws)))
+        (balkort:websocket-cancel ws)
+        (is (balkort.websocket:ws-closed ws))
+        (is (not (null (wait-until (lambda () (>= (funcall closed) 1)) 2)))
+            "server never saw the cancelled connection close")
+        (sleep 0.2)
+        (is (null events) "callbacks after cancel: ~S" events)
+        ;; Idempotent second cancel.
+        (is (null (balkort:websocket-cancel ws)))))
+    ;; Default race: both H2 and H1 attempts are cancelled.
+    (multiple-value-bind (port accepted closed)
+        (stalling-tcp-listener)
+      (let ((events nil)
+            (ws (balkort:websocket-connect
+                 (format nil "ws://127.0.0.1:~A/ws" port)
+                 :timeout 5
+                 :on-open (lambda (w) (declare (ignore w)) (push :open events))
+                 :on-close (lambda (w code reason)
+                             (declare (ignore w code reason))
+                             (push :close events))
+                 :on-error (lambda (w e)
+                             (declare (ignore w e))
+                             (push :error events)))))
+        (is (not (null (wait-until (lambda () (>= (funcall accepted) 2)) 2)))
+            "default race did not open both attempts")
+        (balkort:websocket-cancel ws)
+        (is (balkort.websocket:ws-closed ws))
+        (is (not (null (wait-until (lambda () (>= (funcall closed) 2)) 2)))
+            "not all race attempts closed")
+        (sleep 0.2)
+        (is (null events) "race callbacks after cancel: ~S" events)))))
+
+(test websocket-input-validation
+  "Nice-to-have 5: CR/LF and other controls in :SUBPROTOCOL or :HEADERS are
+rejected before any DNS lookup or connection, reporting through ON-ERROR."
+  (with-raw-loop
+    (multiple-value-bind (port accepted closed)
+        (stalling-tcp-listener)
+      (declare (ignore closed))
+      (dolist (args
+               (list
+                (list :subprotocol
+                      (format nil "chat~C~CX-Evil: 1" #\Return #\Newline))
+                (list :subprotocol
+                      (format nil "chat~CX-Evil: 1" #\Newline))
+                (list :headers
+                      (list (cons "X-Test"
+                                  (format nil "ok~C~CX-Evil: 1"
+                                          #\Return #\Newline))))
+                (list :headers
+                      (list (cons (format nil "Bad~CName" #\Return)
+                                  "ok")))
+                (list :headers
+                      (list (cons "X-Test"
+                                  (format nil "bad~Cvalue" #\Nul))))))
+        (let ((errors nil) (sync nil) (ws :unset))
+          (handler-case
+              (setf ws (apply #'balkort:websocket-connect
+                              (format nil "ws://127.0.0.1:~A/ws" port)
+                              :version :h1 :timeout 1
+                              :on-error (lambda (w e)
+                                          (declare (ignore w))
+                                          (push e errors))
+                              args))
+            (error (e) (setf sync e)))
+          (is (null sync) "validation signalled synchronously: ~S" sync)
+          (is (null ws) "invalid input returned a connection")
+          (is (= 1 (length errors)) "errors ~S for ~S" errors args)
+          (is (typep (first errors) 'condition))))
+      (sleep 0.2)
+      (is (= 0 (funcall accepted))
+          "invalid input still opened a TCP connection"))))
