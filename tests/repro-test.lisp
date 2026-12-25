@@ -1517,6 +1517,37 @@ closes the connection it opened."
         (sleep 0.2)
         (is (null (car calls)) "callbacks after the cancel: ~S" (car calls))))))
 
+(test h2-tunnel-abort-during-tls-handshake-closes-connection
+  "Aborting a WebSocket tunnel before its TLS transport opens closes that
+transport instead of trying to send a frame through a nil connection."
+  (with-raw-loop
+    (multiple-value-bind (port accepted closed) (stalling-tcp-listener)
+      (let ((tunnel nil) (tunnel-error nil))
+        (cl-pnet:call-on-loop
+         (lambda ()
+           (setf tunnel
+                 (balkort.http2:h2-websocket-tunnel
+                  "127.0.0.1" port "/ws"
+                  :use-tls t :verify nil
+                  :headers '((":protocol" . "websocket"))
+                  :on-headers (lambda (&rest a) (declare (ignore a)))
+                  :on-error (lambda (e) (setf tunnel-error e))))))
+        (is (wait-until (lambda () (not (null tunnel))) 5)
+            "the tunnel was never created")
+        (is (wait-until (lambda () (>= (funcall accepted) 1)) 5)
+            "the connection never reached the server")
+        (let ((abort-error nil))
+          (cl-pnet:call-on-loop
+           (lambda ()
+             (handler-case
+                 (balkort.http2:h2-tunnel-abort tunnel :cancelled)
+               (error (e) (setf abort-error e)))))
+          (is (null abort-error) "abort signalled: ~A" abort-error))
+        (is (wait-until (lambda () (= (funcall accepted) (funcall closed))) 5)
+            "the pending TLS transport was left open")
+        (is (eq :cancelled tunnel-error)
+            "tunnel abort did not report once: ~S" tunnel-error)))))
+
 (test auto-cancel-closes-the-connection
   "Over :AUTO the request has a connection of its own: a cancel closes it.
 Cancelling used to stop only the callbacks on this path."

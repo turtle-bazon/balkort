@@ -122,6 +122,11 @@
   conn
   stream
   (closed nil)
+  ;; TCP/TLS transport while the tunnel is still connecting. ON-OPEN hands it
+  ;; over to the connection; ABORT/CLOSE close it so cancelling a tunnel before
+  ;; the handshake completes neither leaks the socket nor sends through NIL.
+  pending-transport
+  (pending-tls-p nil)
   on-headers
   on-data
   on-close
@@ -189,6 +194,8 @@ speaks for (TARGET-HOST:TARGET-PORT), and the TLS/trust settings."
 (defun %h2-send-bytes (conn bytes)
   "Write BYTES on CONN, over TLS or cleartext."
   (let ((target (h2-conn-tcp-conn conn)))
+    (unless target
+      (error "HTTP/2 connection is not open"))
     (if (h2-conn-use-tls conn)
         (cl-pnet-tls-client:tls-client-send target bytes)
         (cl-pnet:send-data target bytes))))
@@ -1699,11 +1706,23 @@ handshake, redirects, retries and the response."
 ;;; headers are the handshake and are handed over once, DATA is the tunnel's
 ;;; bytes in both directions, and END_STREAM or RST_STREAM closes it.
 
+(defun %h2-tunnel-drop-pending (tunnel)
+  "Close and forget TUNNEL's still-connecting transport, when there is one."
+  (let ((transport (h2-tunnel-pending-transport tunnel))
+        (tls-p (h2-tunnel-pending-tls-p tunnel)))
+    (when transport
+      (setf (h2-tunnel-pending-transport tunnel) nil
+            (h2-tunnel-pending-tls-p tunnel) nil)
+      (if tls-p
+          (ignore-errors (cl-pnet-tls-client:tls-client-close transport))
+          (ignore-errors (cl-pnet:close-connection transport))))))
+
 (defun %h2-tunnel-notify-error (tunnel reason)
   "Report REASON to TUNNEL once.  Callers own the connection cleanup."
   (unless (h2-tunnel-closed tunnel)
     (setf (h2-tunnel-closed tunnel) t
           (h2-conn-closed (h2-tunnel-conn tunnel)) t)
+    (%h2-tunnel-drop-pending tunnel)
     (let ((cb (h2-tunnel-on-error tunnel)))
       (when cb (funcall cb reason)))))
 
@@ -1712,6 +1731,7 @@ handshake, redirects, retries and the response."
   (unless (h2-tunnel-closed tunnel)
     (setf (h2-tunnel-closed tunnel) t
           (h2-conn-closed (h2-tunnel-conn tunnel)) t)
+    (%h2-tunnel-drop-pending tunnel)
     (let ((cb (h2-tunnel-on-close tunnel)))
       (when cb (funcall cb reason)))))
 
@@ -1764,50 +1784,76 @@ it belongs to this WebSocket for its whole life."
                (%send-request conn stream)))
       (cond
         (use-tls
-         (cl-pnet-tls-client:make-tls-client
-          (or connect-address host) port
-          :verify-mode (if verify :peer :none)
-          :ca-certificates
-          (when verify
-            (or ca-certificates
-                (probe-file "/etc/ssl/certs/ca-certificates.crt")
-                (probe-file "/etc/pki/tls/certs/ca-bundle.crt")))
-          :hostname (or server-name host)
-          :alpn (list "h2")
-          :on-open (lambda (c alpn)
-                     (setf (h2-conn-tcp-conn conn) c)
-                     (cond
-                       ((h2-conn-closed conn)
-                        (ignore-errors (cl-pnet-tls-client:tls-client-close c)))
-                       ((equal alpn "h2") (start))
-                       (t
-                        (%h2-tunnel-notify-error
-                         tunnel
-                         (format nil "the server did not negotiate HTTP/2 (ALPN ~A)"
-                                 alpn))
-                        (ignore-errors (cl-pnet-tls-client:tls-client-close c)))))
-          :on-data (lambda (c data)
-                     (declare (ignore c))
-                     (%conn-read-data conn data)
-                     nil)
-          :on-error (lambda (c e)
-                      (declare (ignore c))
-                      (%h2-tunnel-notify-error tunnel e))
-          :on-close (lambda (c r)
-                      (declare (ignore c r))
-                      (%h2-tunnel-notify-error tunnel "connection closed"))))
+         (let ((connecting t))
+           (let ((client
+                   (cl-pnet-tls-client:make-tls-client
+                    (or connect-address host) port
+                    :verify-mode (if verify :peer :none)
+                    :ca-certificates
+                    (when verify
+                      (or ca-certificates
+                          (probe-file "/etc/ssl/certs/ca-certificates.crt")
+                          (probe-file "/etc/pki/tls/certs/ca-bundle.crt")))
+                    :hostname (or server-name host)
+                    :alpn (list "h2")
+                    :on-open (lambda (c alpn)
+                               (setf connecting nil
+                                     (h2-tunnel-pending-transport tunnel) nil
+                                     (h2-tunnel-pending-tls-p tunnel) nil)
+                               (cond
+                                 ((h2-conn-closed conn)
+                                  (ignore-errors (cl-pnet-tls-client:tls-client-close c)))
+                                 (t
+                                  (setf (h2-conn-tcp-conn conn) c)
+                                  (cond
+                                    ((equal alpn "h2") (start))
+                                    (t
+                                     (%h2-tunnel-notify-error
+                                      tunnel
+                                      (format nil "the server did not negotiate HTTP/2 (ALPN ~A)"
+                                              alpn))
+                                     (ignore-errors (cl-pnet-tls-client:tls-client-close c)))))))
+                    :on-data (lambda (c data)
+                               (declare (ignore c))
+                               (%conn-read-data conn data)
+                               nil)
+                    :on-error (lambda (c e)
+                                (declare (ignore c))
+                                (setf connecting nil
+                                      (h2-tunnel-pending-transport tunnel) nil
+                                      (h2-tunnel-pending-tls-p tunnel) nil)
+                                (%h2-tunnel-notify-error tunnel e))
+                    :on-close (lambda (c r)
+                                (declare (ignore c r))
+                                (setf connecting nil
+                                      (h2-tunnel-pending-transport tunnel) nil
+                                      (h2-tunnel-pending-tls-p tunnel) nil)
+                                (%h2-tunnel-notify-error tunnel "connection closed")))))
+             (when connecting
+               (setf (h2-tunnel-pending-transport tunnel) client
+                     (h2-tunnel-pending-tls-p tunnel) t)))))
         (t
-         (cl-pnet:tcp-connect
-          (or connect-address host) port
-          :on-connect (lambda (c)
-                        (setf (h2-conn-tcp-conn conn) c)
-                        (if (h2-conn-closed conn)
-                            (ignore-errors (cl-pnet:close-connection c))
-                            (progn
-                              (start)
-                              (cl-pnet:tcp-read
-                               c (lambda (data) (%conn-read-data conn data))))))
-          :on-error (lambda (e) (%h2-tunnel-notify-error tunnel e))))))
+         (let ((connecting t))
+           (let ((client
+                   (cl-pnet:tcp-connect
+                    (or connect-address host) port
+                    :on-connect (lambda (c)
+                                  (setf connecting nil
+                                        (h2-tunnel-pending-transport tunnel) nil)
+                                  (if (h2-conn-closed conn)
+                                      (ignore-errors (cl-pnet:close-connection c))
+                                      (progn
+                                        (setf (h2-conn-tcp-conn conn) c)
+                                        (start)
+                                        (cl-pnet:tcp-read
+                                         c (lambda (data) (%conn-read-data conn data))))))
+                    :on-error (lambda (e)
+                                (setf connecting nil
+                                      (h2-tunnel-pending-transport tunnel) nil)
+                                (%h2-tunnel-notify-error tunnel e)))))
+             (when connecting
+               (setf (h2-tunnel-pending-transport tunnel) client
+                     (h2-tunnel-pending-tls-p tunnel) nil)))))))
     tunnel))
 
 (defun h2-tunnel-send (tunnel bytes)
@@ -1847,10 +1893,11 @@ us write yet: the remaining unsent tail of the stream's request body."
   "Close TUNNEL: flush what is queued, then end its stream."
   (unless (h2-tunnel-closed tunnel)
     (setf (h2-tunnel-closed tunnel) t)
+    (%h2-tunnel-drop-pending tunnel)
     (let* ((conn (h2-tunnel-conn tunnel))
            (stream (h2-tunnel-stream tunnel))
            (sid (h2-stream-stream-id stream)))
-      (when (and sid (not (h2-conn-closed conn)))
+      (when (and sid (h2-conn-tcp-conn conn) (not (h2-conn-closed conn)))
         (ignore-errors
           (%flush-request-body conn stream)
           (%send-frame
@@ -1866,10 +1913,11 @@ us write yet: the remaining unsent tail of the stream's request body."
   "Fail TUNNEL with REASON, resetting its stream when it can."
   (unless (h2-tunnel-closed tunnel)
     (setf (h2-tunnel-closed tunnel) t)
+    (%h2-tunnel-drop-pending tunnel)
     (let* ((conn (h2-tunnel-conn tunnel))
            (stream (h2-tunnel-stream tunnel))
            (sid (h2-stream-stream-id stream)))
-      (when (and sid (not (h2-conn-closed conn)))
+      (when (and sid (h2-conn-tcp-conn conn) (not (h2-conn-closed conn)))
         (ignore-errors
           (%send-frame
            conn
