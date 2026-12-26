@@ -782,32 +782,51 @@ HTTP/1.1 400 was read as frames."
     (is (stringp outcome))
     (is (search "did not negotiate HTTP/2" outcome))))
 
-(test h2-goaway-fails-request
-  "GOAWAY fails the in-flight stream instead of leaving it to time out."
+(test h2-goaway-retries-unprocessed-stream
+  "GOAWAY(last=0, NO_ERROR) leaves the stream unprocessed and it is retried
+on a fresh connection, where it completes normally."
   (with-raw-loop
-    (let ((sender nil) (sent nil) (status nil) (error nil)
-          (start (get-internal-real-time)))
-      (setf sender
-            (make-h2-accumulator
-             (lambda (srv conn frames)
-               (declare (ignore frames))
-               (unless sent
-                 (setf sent t)
-                 (send-h2-frame srv conn
-                                (balkort.h2:make-frame
-                                 balkort.h2:+frame-goaway+ 0
-                                 (balkort.h2:encode-goaway 0 0)))))))
-      (let ((port (raw-h2-server sender)))
+    (let* ((conns nil)
+           (accs (make-hash-table :test 'eq))
+           (status nil) (body nil) (error nil)
+           (start (get-internal-real-time)))
+      (let ((port
+              (raw-h2-server
+               (lambda (srv conn plain)
+                 (let ((acc (gethash conn accs)))
+                   (unless acc
+                     (setf acc (make-h2-accumulator
+                                (lambda (srv conn frames)
+                                  (dolist (f frames)
+                                    (when (= (getf f :type) balkort.h2:+frame-headers+)
+                                      (let ((sid (getf f :stream-id)))
+                                        (if (= 1 (length conns))
+                                            ;; First connection: refused without
+                                            ;; processing; stream 1 is retryable.
+                                            (send-h2-frame
+                                             srv conn
+                                             (balkort.h2:make-frame
+                                              balkort.h2:+frame-goaway+ 0
+                                              (balkort.h2:encode-goaway 0 0)))
+                                            (send-h2-response srv conn sid "ok")))))))
+                           (gethash conn accs) acc)
+                     (push conn conns)
+                     (send-h2-frame srv conn
+                                    (balkort.h2:make-frame
+                                     balkort.h2:+frame-settings+ 0 #() 0)))
+                   (funcall acc srv conn plain))))))
         (balkort.http2:http2-request
          "GET" (format nil "https://127.0.0.1:~A/" port)
          :verify nil :timeout 5 :follow-redirects nil
          :on-response (lambda (s h b &optional tr)
-                        (declare (ignore h b tr))
-                        (setf status s))
+                        (declare (ignore h tr))
+                        (setf status s body b))
          :on-error (lambda (e) (setf error e)))
-        (is (wait-until (lambda () (or error status)) 3))
-        (is (null status))
-        (is (not (null error)))
+        (is (wait-until (lambda () (or error status)) 4))
+        (is (null error))
+        (is (eql 200 status))
+        (is (equal "ok" body))
+        (is (= 2 (length conns)))
         (is (< (- (get-internal-real-time) start)
                (* 3 internal-time-units-per-second)))))))
 
@@ -6153,9 +6172,9 @@ request's stream; another request on the same connection completes."
       (is (member '(1 8) (getf (car state) :resets) :test #'equal)
           "resets ~S" (getf (car state) :resets)))))
 
-(test h2-shared-goaway-fails-all-and-next-connection-works
-  "GOAWAY on a shared connection fails its in-flight streams and removes the
-connection from the pool so the next request opens a fresh one."
+(test h2-shared-goaway-retries-and-next-connection-is-reused
+  "GOAWAY(last=0) on a shared connection retries both in-flight streams on a
+fresh connection; the retried connection is then reused by the next request."
   (with-raw-loop
     (let* ((state (list (list :conns nil :headers nil :events nil
                               :first-conn nil :goaway-sent nil)))
@@ -6194,7 +6213,7 @@ connection from the pool so the next request opens a fresh one."
                       balkort.h2:+frame-settings+ 0 #() 0)))
                   (funcall acc srv conn plain)))))
            (url (format nil "https://127.0.0.1:~A/" port))
-           (errors (make-array 2 :initial-element nil)))
+           (results (make-array 2 :initial-element nil)))
       (dotimes (i 2)
         (let ((idx i))
           (cl-pnet:call-on-loop
@@ -6202,17 +6221,17 @@ connection from the pool so the next request opens a fresh one."
              (balkort:http-request
               "GET" url :version :2 :verify nil :timeout 5
               :follow-redirects nil
-              :on-response (lambda (&rest a)
-                             (declare (ignore a))
-                             (setf (aref errors idx) :response))
+              :on-response (lambda (s h b &optional tr)
+                             (declare (ignore s h tr))
+                             (setf (aref results idx) b))
               :on-error (lambda (e)
-                          (setf (aref errors idx) (princ-to-string e))))))))
-      (is (wait-until (lambda () (every #'identity errors)) 5))
-      (is (every (lambda (e) (search "GOAWAY" e))
-                 (coerce errors 'list))
-          "errors ~S" errors)
-      (is (= 1 (length (getf (car state) :conns)))
-          "conns before retry ~D" (length (getf (car state) :conns)))
+                          (setf (aref results idx)
+                                (list :error (princ-to-string e)))))))))
+      (is (wait-until (lambda () (every #'identity results)) 5))
+      (is (equal '("ok" "ok") (coerce results 'list))
+          "results ~S" results)
+      (is (= 2 (length (getf (car state) :conns)))
+          "conns after retry ~D" (length (getf (car state) :conns)))
       (let ((body nil) (error nil))
         (cl-pnet:call-on-loop
          (lambda ()
@@ -6228,6 +6247,177 @@ connection from the pool so the next request opens a fresh one."
         (is (equal "ok" body))
         (is (= 2 (length (getf (car state) :conns)))
             "conns after retry ~D" (length (getf (car state) :conns)))))))
+
+(test h2-goaway-keeps-processed-streams-and-retries-higher
+  "A GOAWAY naming last stream 11 while streams 1..19 are open lets streams
+1..11 finish on the old connection and resends 13..19 on a new connection.
+All ten requests are answered over two connections."
+  (with-raw-loop
+    (let* ((conns nil)
+           (first-conn nil)
+           (accs (make-hash-table :test 'eq))
+           (headers-by-conn (make-hash-table :test 'eq))
+           (goaway-sent nil)
+           (results (make-array 10 :initial-element nil))
+           (port nil))
+      (setf port
+            (raw-h2-server
+             (lambda (srv conn plain)
+               (let ((acc (gethash conn accs)))
+                 (unless acc
+                   (setf acc
+                         (make-h2-accumulator
+                          (lambda (srv conn frames)
+                            (dolist (f frames)
+                              (when (= (getf f :type) balkort.h2:+frame-headers+)
+                                (let ((sid (getf f :stream-id)))
+                                  (push sid (gethash conn headers-by-conn))
+                                  (cond
+                                    ((not (eq conn first-conn))
+                                     (send-h2-response srv conn sid "ok"))
+                                    ((and (not goaway-sent)
+                                          (= 10 (length (gethash conn headers-by-conn))))
+                                     ;; All ten streams are open.  The server
+                                     ;; processed only up to 11; answer those
+                                     ;; while the connection remains open for
+                                     ;; them, and ignore the higher streams.
+                                     (setf goaway-sent t)
+                                     (send-h2-frame
+                                      srv conn
+                                      (balkort.h2:make-frame
+                                       balkort.h2:+frame-goaway+ 0
+                                       (balkort.h2:encode-goaway 11 0)))
+                                     (dolist (answered
+                                              (sort (copy-list
+                                                     (gethash conn headers-by-conn))
+                                                    #'<))
+                                       (when (<= answered 11)
+                                         (let ((s srv) (c conn) (id answered))
+                                           (cl-pnet:timer-start
+                                            0.05 0
+                                            (lambda ()
+                                              (send-h2-response s c id "ok")))))))
+                                    (t nil)))))))
+                         (gethash conn accs) acc)
+                   (unless first-conn (setf first-conn conn))
+                   (push conn conns)
+                   (send-h2-frame srv conn
+                                  (balkort.h2:make-frame
+                                   balkort.h2:+frame-settings+ 0 #() 0)))
+                 (funcall acc srv conn plain)))))
+      (let ((url (format nil "https://127.0.0.1:~A/" port)))
+        (dotimes (i 10)
+          (let ((idx i))
+            (cl-pnet:call-on-loop
+             (lambda ()
+               (balkort:http-request
+                "GET" url :version :2 :verify nil :timeout 5
+                :follow-redirects nil
+                :on-response (lambda (s h b &optional tr)
+                               (declare (ignore h tr))
+                               (setf (aref results idx)
+                                     (if (eql s 200) b (list :status s))))
+                :on-error (lambda (e)
+                            (setf (aref results idx)
+                                  (list :error (princ-to-string e)))))))))
+        (is (wait-until (lambda () (every #'identity results)) 7)
+            "results ~S" results)
+        (is (equal (make-list 10 :initial-element "ok")
+                   (coerce results 'list)))
+        (is (= 2 (length conns)) "conns ~S" (length conns))
+        (is (equal '(1 3 5 7 9 11 13 15 17 19)
+                   (sort (copy-list (gethash first-conn headers-by-conn)) #'<))
+            "first connection headers")
+        (is (equal '(1 3 5 7)
+                   (sort (copy-list
+                          (gethash (car (remove first-conn conns))
+                                   headers-by-conn))
+                         #'<))
+            "retried headers ~S"
+            (gethash (car (remove first-conn conns)) headers-by-conn))))))
+
+(test h2-goaway-error-reports-only-unanswered-streams
+  "GOAWAY with a non-NO_ERROR code keeps the same retry rule: an answered
+processed stream completes, an unanswered processed stream gets the GOAWAY
+error when the connection closes, and a higher stream is retried."
+  (with-raw-loop
+    (let* ((conns nil)
+           (first-conn nil)
+           (accs (make-hash-table :test 'eq))
+           (headers-by-conn (make-hash-table :test 'eq))
+           (goaway-sent nil)
+           (results (make-array 3 :initial-element nil))
+           (port nil))
+      (setf port
+            (raw-h2-server
+             (lambda (srv conn plain)
+               (let ((acc (gethash conn accs)))
+                 (unless acc
+                   (setf acc
+                         (make-h2-accumulator
+                          (lambda (srv conn frames)
+                            (dolist (f frames)
+                              (when (= (getf f :type) balkort.h2:+frame-headers+)
+                                (let ((sid (getf f :stream-id)))
+                                  (push sid (gethash conn headers-by-conn))
+                                  (if (not (eq conn first-conn))
+                                      (send-h2-response srv conn sid "ok")
+                                      (when (and (not goaway-sent)
+                                                 (= 3 (length
+                                                       (gethash conn headers-by-conn))))
+                                        (setf goaway-sent t)
+                                        (send-h2-frame
+                                         srv conn
+                                         (balkort.h2:make-frame
+                                          balkort.h2:+frame-goaway+ 0
+                                          (balkort.h2:encode-goaway 3 1)))
+                                        ;; Stream 1 is answered; stream 3
+                                        ;; stays unanswered.  The connection
+                                        ;; then drops.
+                                        (send-h2-response srv conn 1 "ok")
+                                        (let ((s srv) (c conn))
+                                          (cl-pnet:timer-start
+                                           0.1 0
+                                           (lambda ()
+                                             (cl-pnet-tls-server:tls-server-drop-connection
+                                              s c "goaway test")))))))))))
+                         (gethash conn accs) acc)
+                   (unless first-conn (setf first-conn conn))
+                   (push conn conns)
+                   (send-h2-frame srv conn
+                                  (balkort.h2:make-frame
+                                   balkort.h2:+frame-settings+ 0 #() 0)))
+                 (funcall acc srv conn plain)))))
+      (let ((url (format nil "https://127.0.0.1:~A/" port)))
+        (dotimes (i 3)
+          (let ((idx i))
+            (cl-pnet:call-on-loop
+             (lambda ()
+               (balkort:http-request
+                "GET" url :version :2 :verify nil :timeout 5
+                :follow-redirects nil
+                :on-response (lambda (s h b &optional tr)
+                               (declare (ignore h tr))
+                               (setf (aref results idx)
+                                     (list :response s b)))
+                :on-error (lambda (e)
+                            (setf (aref results idx)
+                                  (list :error (princ-to-string e)))))))))
+        (is (wait-until (lambda () (every #'identity results)) 7)
+            "results ~S" results)
+        (is (equal '(:response 200 "ok") (aref results 0)))
+        (is (and (consp (aref results 1))
+                 (eq :error (first (aref results 1)))
+                 (search "GOAWAY" (second (aref results 1)))
+                 (search "PROTOCOL_ERROR" (second (aref results 1))))
+            "unanswered stream result ~S" (aref results 1))
+        (is (equal '(:response 200 "ok") (aref results 2)))
+        (is (= 2 (length conns)) "conns ~S" (length conns))
+        (is (equal '(1 3 5)
+                   (sort (copy-list (gethash first-conn headers-by-conn)) #'<)))
+        (is (equal '(1)
+                   (gethash (car (remove first-conn conns)) headers-by-conn))
+            "retried stream on new connection")))))
 
 (test h2-shared-upload-flushing-is-fair
   "Two large uploads sharing one HTTP/2 connection alternate DATA frames

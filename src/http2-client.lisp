@@ -90,6 +90,9 @@
   ;; tunnel's ON-DATA, and END_STREAM or RST_STREAM closes the tunnel
   ;; instead of completing a response.
   (tunnel nil)
+  ;; Function that starts this request again on a new connection when a
+  ;; GOAWAY says its stream was not processed.  NIL for one-off requests.
+  (resend nil)
   ;; Normal streams: the final response headers were handed over.  Tunnels:
   ;; the handshake response headers were handed to the tunnel callback.
   (headers-delivered (list nil)))
@@ -132,7 +135,14 @@
   ;; Peer SETTINGS_MAX_CONCURRENT_STREAMS (NIL means no advertised limit) and
   ;; whether the peer's initial SETTINGS have been seen.
   (remote-max-streams nil)
-  (peer-settings-received nil))
+  (peer-settings-received nil)
+  ;; GOAWAY (RFC 9113 6.8).  A connection that has received one is removed
+  ;; from the pool; streams at or below LAST-STREAM-ID may still finish,
+  ;; higher-numbered streams are detached and resent on another connection.
+  (goaway-received-p nil)
+  (goaway-last-stream-id nil)
+  (goaway-error-code nil)
+  (goaway-reason nil))
 
 (defstruct h2-tunnel
   conn
@@ -182,7 +192,9 @@ speaks for (TARGET-HOST:TARGET-PORT), and the TLS/trust settings."
   "Keep live CONN in its owner's pool once, whether idle or active."
   (let ((key (h2-conn-pool-key conn))
         (owner (h2-conn-pool-owner conn)))
-    (when (and key owner (not (h2-conn-closed conn)))
+    (when (and key owner
+               (not (h2-conn-closed conn))
+               (not (h2-conn-goaway-received-p conn)))
       (let* ((pool (%h2-pool-for owner))
              (lst (gethash key pool)))
         (unless (member conn lst :test #'eq)
@@ -215,6 +227,7 @@ speaks for (TARGET-HOST:TARGET-PORT), and the TLS/trust settings."
 (defun %h2-connection-capacity-p (conn)
   "True when an established CONN can send another request now."
   (and (%h2-connection-ready-p conn)
+       (not (h2-conn-goaway-received-p conn))
        (cond
          ;; Before the peer's first SETTINGS, send one stream and wait for
          ;; SETTINGS before assuming there is room for more.
@@ -331,6 +344,76 @@ live connection exists and the caller must create one."
     (%h2-pool-remove conn)
     (%h2-close-transport conn)))
 
+(defun %h2-goaway-reason (conn)
+  "The condition to report for a stream left unanswered by a GOAWAY.
+For NO_ERROR a completed response is still delivered normally; only a stream
+whose answer never arrived sees this when the connection finally closes."
+  (or (h2-conn-goaway-reason conn)
+      (make-condition 'simple-error :format-control "connection closed by GOAWAY")))
+
+(defun %h2-finish-goaway-connection (conn)
+  "Close CONN once a GOAWAY-retired connection has no streams left."
+  (when (and (h2-conn-goaway-received-p conn)
+             (not (h2-conn-closed conn))
+             (zerop (hash-table-count (h2-conn-streams conn))))
+    (%h2-abandon-connection conn))
+  nil)
+
+(defun %h2-handle-goaway (conn last-stream-id error-code debug-text)
+  "Apply RFC 9113 6.8 to a GOAWAY received on CONN.
+
+The connection leaves the pool immediately.  Streams numbered above
+LAST-STREAM-ID (and streams whose request head was never sent) were not
+processed and are reissued on a fresh connection; this is safe regardless of
+the request method because the server promised they had no effect.  Streams
+at or below LAST-STREAM-ID stay on CONN and may finish; CONN closes when the
+last of them completes or is cancelled."
+  (let ((reason (make-condition
+                 'simple-error
+                 :format-control "connection closed by GOAWAY (~A~@[: ~A~])"
+                 :format-arguments (list (%h2-error-code-name error-code)
+                                         debug-text))))
+    (setf (h2-conn-goaway-received-p conn) t
+          (h2-conn-goaway-last-stream-id conn) last-stream-id
+          (h2-conn-goaway-error-code conn) error-code
+          (h2-conn-goaway-reason conn) reason)
+    (%h2-pool-remove conn)
+    (let ((retry nil))
+      (maphash (lambda (sid stream)
+                 (declare (ignore sid))
+                 (when (or (> (h2-stream-stream-id stream) last-stream-id)
+                           (not (h2-stream-request-sent stream)))
+                   (push stream retry)))
+               (h2-conn-streams conn))
+      (setf retry (sort retry #'< :key #'h2-stream-stream-id))
+      (dolist (stream retry)
+        (remhash (h2-stream-stream-id stream) (h2-conn-streams conn)))
+      ;; If no processed stream remains, the connection's work is done.
+      (%h2-finish-goaway-connection conn)
+      (dolist (stream retry)
+        (let ((resend (h2-stream-resend stream))
+              (state (h2-stream-request-state stream)))
+          (cond
+            ((h2-stream-tunnel stream)
+             (%h2-tunnel-notify-error (h2-stream-tunnel stream) reason))
+            ((and resend
+                  (not (and state
+                            (or (h2-request-state-settled state)
+                                (%h2-state-cancelled-p state)))))
+             ;; Detach the old stream before reissuing so late frames or a
+             ;; reset from the old connection cannot touch the new attempt.
+             (setf (car (h2-stream-delivered stream)) t)
+             (when (h2-stream-timer stream)
+               (ignore-errors (cl-pnet:timer-stop (h2-stream-timer stream))))
+             (funcall resend))
+            (t
+             (setf (car (h2-stream-delivered stream)) t)
+             (when (h2-stream-timer stream)
+               (ignore-errors (cl-pnet:timer-stop (h2-stream-timer stream))))
+             (let ((cb (h2-stream-on-error stream)))
+               (when cb (funcall cb reason))))))))
+    nil))
+
 (defun %h2-cancel-stream (conn stream &key close-on-sole)
   "Stop STREAM for a cancelled request: no callback of it runs, and the
 server is told to stop with RST_STREAM (CANCEL) when the stream was sent.
@@ -360,6 +443,9 @@ request owned the connection (the :AUTO fresh-connection path)."
              (error () (%h2-abandon-connection conn))))
          (cond
            ((h2-conn-closed conn) nil)
+           ((and (h2-conn-goaway-received-p conn)
+                 (zerop (hash-table-count (h2-conn-streams conn))))
+            (%h2-abandon-connection conn))
            ((and close-on-sole
                  (zerop (hash-table-count (h2-conn-streams conn))))
             (%h2-abandon-connection conn))
@@ -636,8 +722,11 @@ on the same owner thread, and it should find this connection available
 rather than open a second one."
   (remhash (h2-stream-stream-id stream) (h2-conn-streams conn))
   (unless (h2-conn-closed conn)
-    (%h2-pool-put conn)
-    (%h2-dispatch-pending conn)))
+    (if (h2-conn-goaway-received-p conn)
+        (%h2-finish-goaway-connection conn)
+        (progn
+          (%h2-pool-put conn)
+          (%h2-dispatch-pending conn)))))
 
 (defun %stream-complete (stream conn)
   (let* ((status (car (h2-stream-status stream)))
@@ -1012,15 +1101,21 @@ window."
                                              (h2-stream-send-window stream)
                                              increment)))))
                               (%flush-request-bodies conn)))))
-                       ;; GOAWAY: open streams will not finish.
+                       ;; GOAWAY (RFC 9113 6.8): retire the connection from the
+                       ;; pool, keep streams <= last-stream-id waiting for their
+                       ;; answers, and reissue higher streams on a new connection.
                        ((= ftype 7)
-                        (%h2-fail-connection
-                         conn (make-condition
-                               'simple-error
-                               :format-control "connection closed by GOAWAY (~A~@[: ~A~])"
-                               :format-arguments
-                               (list (%h2-error-code-name (%payload-u32 payload 4))
-                                     (%h2-debug-text payload 8)))))
+                        (let ((last-stream-id
+                                (if (>= (length payload) 4)
+                                    (logand (%payload-u32 payload 0) #x7FFFFFFF)
+                                    0))
+                              (error-code
+                                (if (>= (length payload) 8)
+                                    (%payload-u32 payload 4)
+                                    0)))
+                          (%h2-handle-goaway
+                           conn last-stream-id error-code
+                           (%h2-debug-text payload 8))))
                        ((= ftype 3)
                         (let ((stream (gethash stream-id (h2-conn-streams conn))))
                           (when stream
@@ -1157,7 +1252,9 @@ window."
 (defun %conn-read-data (conn data)
   (if (null data)
       (%h2-fail-connection
-       conn (make-condition 'simple-error :format-control "connection closed"))
+       conn (if (h2-conn-goaway-received-p conn)
+                (%h2-goaway-reason conn)
+                (make-condition 'simple-error :format-control "connection closed")))
       (let* ((buf (h2-conn-buf conn))
              (old (fill-pointer buf))
              (count (length data))
@@ -1247,7 +1344,8 @@ stream is sent (the first request still goes out with the preface, so a
 server that waits for client bytes before sending SETTINGS cannot deadlock);
 the rest wait for SETTINGS or for the first server frame."
   (when (and (%h2-connection-ready-p conn)
-             (not (h2-conn-closed conn)))
+             (not (h2-conn-closed conn))
+             (not (h2-conn-goaway-received-p conn)))
     (let ((pending nil))
       (maphash (lambda (sid stream)
                  (declare (ignore sid))
@@ -1599,7 +1697,12 @@ handshake, redirects, retries and the response."
                           :request-state state
                           :ca-certificates ca-certificates
                           :server-name server-name
-                          :handle handle))
+                          :handle handle
+                          :resend
+                          (lambda ()
+                            (recall :connect-address connect-address
+                                    :connect-addresses connect-addresses
+                                    :retries retries))))
                    (setf (h2-conn-pool-key conn) pool-key
                          (h2-conn-pool-owner conn) owner
                          (h2-conn-use-tls conn) use-tls)
@@ -1708,9 +1811,11 @@ handshake, redirects, retries and the response."
                              (unless (h2-conn-closed conn)
                                (%h2-fail-connection
                                 conn
-                                (make-condition
-                                 'simple-error
-                                 :format-control "connection closed"))))))
+                                (if (h2-conn-goaway-received-p conn)
+                                    (%h2-goaway-reason conn)
+                                    (make-condition
+                                     'simple-error
+                                     :format-control "connection closed")))))))
                         (connect-tls-over (tcp)
                           (let ((tls nil))
                             (setf tls
