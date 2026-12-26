@@ -1814,7 +1814,12 @@ handshake, redirects, retries and the response."
                              (%h2-cancel-stream conn stream))
                            (h2-request-state-abandon state)
                            (lambda ()
-                             (%h2-cancel-stream conn stream)))
+                             ;; A timed-out request closes its connection when
+                             ;; it was the only stream: a stalled peer should
+                             ;; not leave a dead pooled connection behind.
+                             ;; Shared connections stay for their other streams.
+                             (%h2-cancel-stream conn stream
+                                                :close-on-sole t)))
                      (when handle
                        (let ((balkort.http1:*request-handle* handle))
                          (balkort.http1:note-request-abort
