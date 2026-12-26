@@ -22,6 +22,29 @@
   (cl-cht:make-cht :test 'equal :size 64 :mode :auto)
   "Origin (\"host:port\") -> (ALT-HOST ALT-PORT EXPIRY) from Alt-Svc.")
 
+(defparameter *alt-svc-suppressed*
+  (cl-cht:make-cht :test 'equal :size 64 :mode :auto)
+  "Origin -> universal time until which Alt-Svc advertisements are ignored.")
+
+(defparameter +alt-svc-suppress-seconds+ 300
+  "How long a failed or too-slow HTTP/3 advertisement is forgotten, in seconds.")
+
+(defun %alt-svc-suppressed-p (origin)
+  (let ((until (cl-cht:cht-gethash origin *alt-svc-suppressed*)))
+    (cond
+      ((null until) nil)
+      ((> until (get-universal-time)) t)
+      (t
+       (cl-cht:cht-remhash origin *alt-svc-suppressed*)
+       nil))))
+
+(defun %suppress-alt-svc (origin)
+  "Forget ORIGIN's Alt-Svc entry and ignore new advertisements for a while."
+  (cl-cht:cht-remhash origin *alt-svc*)
+  (setf (cl-cht:cht-gethash origin *alt-svc-suppressed*)
+        (+ (get-universal-time) +alt-svc-suppress-seconds+))
+  nil)
+
 (defun %origin-key (host port)
   (format nil "~A:~A" host port))
 
@@ -38,7 +61,12 @@
     (nreverse parts)))
 
 (defun %note-alt-svc (origin origin-host headers)
-  "Remember (or forget) the HTTP/3 alternative HEADERS advertise for ORIGIN."
+  "Remember (or forget) the HTTP/3 alternative HEADERS advertise for ORIGIN.
+While ORIGIN is suppressed after a failed or slow QUIC handshake, an
+advertisement is ignored until the suppression expires."
+  (when (%alt-svc-suppressed-p origin)
+    (cl-cht:cht-remhash origin *alt-svc*)
+    (return-from %note-alt-svc nil))
   (let ((value (cdr (assoc "alt-svc" headers :test #'string-equal))))
     (when value
       (if (search "clear" value :test #'char-equal)
@@ -78,9 +106,10 @@
                                   (+ (get-universal-time) ma)))))))))))))
 
 (defun %alt-svc-fresh (origin)
-  (let ((entry (cl-cht:cht-gethash origin *alt-svc*)))
-    (when (and entry (> (third entry) (get-universal-time)))
-      entry)))
+  (unless (%alt-svc-suppressed-p origin)
+    (let ((entry (cl-cht:cht-gethash origin *alt-svc*)))
+      (when (and entry (> (third entry) (get-universal-time)))
+        entry))))
 
 (defun %alt-url (path alt)
   (format nil "https://~A:~A~A"
@@ -309,6 +338,7 @@ final response's head and body."
          method (%alt-url path alt)
          :handle (%auto-state-handle state)
          :headers headers :body body :timeout nil
+         :handshake-timeout 1
          :verify (%auto-state-verify state)
          :ca-certificates (%auto-state-ca-certificates state)
          :server-name (or (%auto-state-server-name state) host)
@@ -337,14 +367,44 @@ final response's head and body."
              ;; A failure before the request was handed to QUIC reached no
              ;; server: forget the advertisement and retry over ALPN. Once the
              ;; request was delivered a retry could duplicate it, so the error
-             ;; is the answer and the advertisement is left in place.
-             (if delivered
-                 (%auto-fail state reason)
-                 (progn
-                   (cl-cht:cht-remhash origin *alt-svc*)
-                   (fallback))))))))) )
+             ;; is the answer and the advertisement is left in place. A QUIC
+             ;; handshake that is still incomplete after about a second (UDP
+             ;; loss on the way) is forgotten for a few minutes so later
+             ;; requests do not keep waiting on it.
+             (cond
+               (delivered
+                (%auto-fail state reason))
+               ((eq reason :handshake-timeout)
+                (%suppress-alt-svc origin)
+                (fallback))
+               (t
+                (cl-cht:cht-remhash origin *alt-svc*)
+                (fallback))))))))) )
 
 ;;; ---- fresh ALPN connection ----
+
+(defstruct %auto-connect
+  key
+  first-state
+  (waiters nil))
+
+(defparameter *auto-connecting*
+  (cl-cht:make-cht :test 'equal :size 16 :mode :auto)
+  "Key -> in-progress :AUTO fresh connection, so concurrent cold requests to
+one origin share a single TLS/ALPN connection instead of racing to open one
+each. Keyed by pool owner and TLS target/policy.")
+
+(defun %auto-release-connect (entry)
+  "Forget ENTRY and resume its queued requests; each re-enters the cached
+ALPN path, which shares the freshly pooled connection when it negotiated h2."
+  (when entry
+    (let ((key (%auto-connect-key entry)))
+      (when (eq (cl-cht:cht-gethash key *auto-connecting*) entry)
+        (cl-cht:cht-remhash key *auto-connecting*)))
+    (let ((waiters (%auto-connect-waiters entry)))
+      (setf (%auto-connect-waiters entry) nil)
+      (dolist (waiter (nreverse waiters))
+        (ignore-errors (funcall waiter))))))
 
 (defun %auto-fresh-attempt (state method url scheme host port path
                             headers body max-redirects
@@ -352,17 +412,53 @@ final response's head and body."
                             connect-address connect-addresses)
   "Open one fresh connection to CONNECT-ADDRESS (the proxy when PROXY-URL is
 given), offer h2 and http/1.1 through ALPN and start the request."
-  (let ((owner (%auto-state-owner state))
-        (handle (%auto-state-handle state))
-        (pool-conn-host (if proxy-url proxy-host host))
-        (pool-conn-port (if proxy-url proxy-port port))
-        (opened nil)
-        (failed nil)
-        (tls-client nil)
-        (raw-conn nil)
-        (entry nil)
-        (handler nil))
-    (labels ((close-attempt-transport ()
+  (let* ((owner (%auto-state-owner state))
+         (handle (%auto-state-handle state))
+         (pool-conn-host (if proxy-url proxy-host host))
+         (pool-conn-port (if proxy-url proxy-port port))
+         (connect-key
+           (cons owner
+                 (balkort.http1::%https-pool-key
+                  (%auto-state-server-name state) host port
+                  (%auto-state-verify state)
+                  (%auto-state-ca-certificates state) proxy-url)))
+         (existing (cl-cht:cht-gethash connect-key *auto-connecting*)))
+    (when (and existing
+               (not (eq (%auto-connect-first-state existing) state)))
+      ;; Another request is already opening this exact connection. Wait for
+      ;; its ALPN result rather than opening a second connection.
+      (let ((waiter
+              (lambda ()
+                (unless (%auto-stopped-p state)
+                  (handler-case
+                      (let ((balkort.http1:*request-handle* handle)
+                            (balkort.http1::*pool-owner* owner))
+                        (%auto-alpn-path state method url scheme host port path
+                                         headers body max-redirects
+                                         proxy-url proxy-host proxy-port))
+                    (error (e) (%auto-fail state e)))))))
+        (push waiter (%auto-connect-waiters existing))
+        (when handle
+          (let ((balkort.http1:*request-handle* handle))
+            (balkort.http1:note-request-abort
+             (lambda ()
+               (setf (%auto-connect-waiters existing)
+                     (delete waiter (%auto-connect-waiters existing)
+                             :test #'eq)))))))
+      (return-from %auto-fresh-attempt nil))
+    (let ((connect-entry
+            (or existing
+                (let ((new (make-%auto-connect
+                            :key connect-key :first-state state)))
+                  (setf (cl-cht:cht-gethash connect-key *auto-connecting*) new)
+                  new)))
+          (opened nil)
+          (failed nil)
+          (tls-client nil)
+          (raw-conn nil)
+          (entry nil)
+          (handler nil))
+      (labels ((close-attempt-transport ()
                (cond
                  (entry
                   (ignore-errors (balkort.http1::%h1-tls-retire entry :close t)))
@@ -372,18 +468,24 @@ given), offer h2 and http/1.1 through ALPN and start the request."
                  (raw-conn
                   (ignore-errors (cl-pnet:close-connection raw-conn)))))
              (attempt-fail (e)
-               (unless (or failed opened (%auto-stopped-p state))
+               (unless (or failed opened)
                  (setf failed t)
                  (close-attempt-transport)
-                 (if (and connect-addresses
-                          (not (%auto-stopped-p state)))
-                     (%auto-fresh-attempt
-                      state method url scheme host port path headers body
-                      max-redirects proxy-url proxy-host proxy-port
-                      (first connect-addresses) (rest connect-addresses))
-                     (%auto-fail state e))))
+                 (cond
+                   ((%auto-stopped-p state)
+                    (%auto-release-connect connect-entry))
+                   ((and connect-addresses
+                         (not (%auto-stopped-p state)))
+                    (%auto-fresh-attempt
+                     state method url scheme host port path headers body
+                     max-redirects proxy-url proxy-host proxy-port
+                     (first connect-addresses) (rest connect-addresses)))
+                   (t
+                    (%auto-release-connect connect-entry)
+                    (%auto-fail state e)))))
              (abort-attempt ()
-               (close-attempt-transport))
+               (close-attempt-transport)
+               (%auto-release-connect connect-entry))
              (dispatch-data (data)
                (cond
                  (entry
@@ -452,6 +554,7 @@ given), offer h2 and http/1.1 through ALPN and start the request."
                                          :follow-redirects nil :max-redirects 0
                                          :retries 0
                                          :handle handle
+                                         :close-on-sole-cancel t
                                          :raw-response-body
                                          (%auto-state-raw-response-body state)
                                          :proxy-url proxy-url
@@ -512,7 +615,8 @@ given), offer h2 and http/1.1 through ALPN and start the request."
                       (setf failed t)
                       (close-attempt-transport)
                       (unless (%auto-stopped-p state)
-                        (%auto-fail state e)))))))
+                        (%auto-fail state e))))
+                  (%auto-release-connect connect-entry))))
              (tls-callbacks ()
                (list
                 :verify-mode (if (%auto-state-verify state) :peer :none)
@@ -538,7 +642,9 @@ given), offer h2 and http/1.1 through ALPN and start the request."
         (when handle
           (balkort.http1:note-request-abort #'abort-attempt)))
       (cond
-        ((or (%auto-stopped-p state) failed) nil)
+        ((or (%auto-stopped-p state) failed)
+         (%auto-release-connect connect-entry)
+         nil)
         (proxy-url
          (setf raw-conn
                (cl-pnet:tcp-connect
@@ -569,7 +675,8 @@ given), offer h2 and http/1.1 through ALPN and start the request."
                         (attempt-fail reason))))))
                 :on-error #'attempt-fail))
          (when (%auto-stopped-p state)
-           (close-attempt-transport)))
+           (close-attempt-transport)
+           (%auto-release-connect connect-entry)))
         (t
          (handler-case
              (setf tls-client
@@ -577,8 +684,9 @@ given), offer h2 and http/1.1 through ALPN and start the request."
                           connect-address port (tls-callbacks)))
            (error (e) (attempt-fail e)))
          (when (%auto-stopped-p state)
-           (close-attempt-transport))))
-      nil)))
+           (close-attempt-transport)
+           (%auto-release-connect connect-entry))))
+      nil))))
 
 (defun %auto-http1-dispatch (state method url headers body max-redirects
                               host port)

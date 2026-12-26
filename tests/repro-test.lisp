@@ -21,6 +21,8 @@
             (progn
               (cl-cht:cht-clrhash balkort::*negotiated-version*)
               (cl-cht:cht-clrhash balkort::*alt-svc*)
+              (cl-cht:cht-clrhash balkort::*alt-svc-suppressed*)
+              (cl-cht:cht-clrhash balkort::*auto-connecting*)
               ,@body)
          (dolist (thunk (reverse *raw-teardown*))
            (ignore-errors (funcall thunk)))
@@ -130,6 +132,8 @@ request head arrives. Returns the port."
               (declare (ignorable port))
               (cl-cht:cht-clrhash balkort::*negotiated-version*)
               (cl-cht:cht-clrhash balkort::*alt-svc*)
+              (cl-cht:cht-clrhash balkort::*alt-svc-suppressed*)
+              (cl-cht:cht-clrhash balkort::*auto-connecting*)
               ,@body)
          (ignore-errors (stop-tls-server ,server))
          (ignore-errors (cl-pnet:event-loop-stop))
@@ -5642,3 +5646,636 @@ rejected before any DNS lookup or connection, reporting through ON-ERROR."
       (sleep 0.2)
       (is (= 0 (funcall accepted))
           "invalid input still opened a TCP connection"))))
+
+;;; ---- HTTP/3 handshake fallback and Alt-Svc suppression ----
+
+(test h3-handshake-timeout-fallback-suppresses-alt-svc
+  "A QUIC handshake still incomplete after about a second falls back over ALPN
+to HTTP/1.1, forgets the Alt-Svc entry, and ignores re-advertisements for a
+few minutes. Once that suppression expires a new advertisement is learned."
+  (with-raw-loop
+    (let* ((quic-port (blackhole-udp-port))
+           (tcp-hits 0)
+           (tcp (start-tls-app
+                 (lambda (env)
+                   (declare (ignore env))
+                   (incf tcp-hits)
+                   (list 200
+                         (list :content-type "text/plain"
+                               :alt-svc (format nil "h3=\":~A\"" quic-port))
+                         (list (format nil "tcp-~D" tcp-hits))))
+                 :alpn '("http/1.1")))
+           (tcp-port (tls-app-port tcp))
+           (origin (balkort::%origin-key "127.0.0.1" tcp-port))
+           (url (format nil "https://127.0.0.1:~A/" tcp-port)))
+      (setf (cl-cht:cht-gethash origin balkort::*alt-svc*)
+            (list "127.0.0.1" quic-port (+ (get-universal-time) 600)))
+      (let ((body nil) (error nil) (start (get-internal-real-time)))
+        (balkort:http-request
+         "GET" url :version :auto :verify nil :timeout 6
+         :follow-redirects nil
+         :on-response (lambda (s h b &optional tr)
+                        (declare (ignore s h tr))
+                        (setf body b))
+         :on-error (lambda (e) (setf error e)))
+        (is (wait-until (lambda () (or body error)) 8))
+        (let ((elapsed (/ (- (get-internal-real-time) start)
+                          internal-time-units-per-second)))
+          (is (null error) "fallback error ~A" error)
+          (is (equal "tcp-1" body) "fallback body ~S" body)
+          (is (>= elapsed 0.7) "fallback waited only ~,2F s" elapsed)
+          (is (< elapsed 4.0) "fallback took ~,2F s" elapsed))
+        (is (= 1 tcp-hits))
+        (is (null (cl-cht:cht-gethash origin balkort::*alt-svc*))
+            "timed-out advertisement was not forgotten")
+        (is (not (null (cl-cht:cht-gethash
+                        origin balkort::*alt-svc-suppressed*)))
+            "timed-out advertisement was not suppressed"))
+      ;; Immediate retry over TCP: the response re-advertises Alt-Svc, which
+      ;; must be ignored while the origin is suppressed.
+      (let ((body nil) (error nil) (start (get-internal-real-time)))
+        (balkort:http-request
+         "GET" url :version :auto :verify nil :timeout 4
+         :follow-redirects nil
+         :on-response (lambda (s h b &optional tr)
+                        (declare (ignore s h tr))
+                        (setf body b))
+         :on-error (lambda (e) (setf error e)))
+        (is (wait-until (lambda () (or body error)) 6))
+        (is (null error) "second error ~A" error)
+        (is (equal "tcp-2" body) "second body ~S" body)
+        (is (= 2 tcp-hits))
+        (is (< (- (get-internal-real-time) start)
+               (* 0.8 internal-time-units-per-second))
+            "suppressed origin tried HTTP/3 again")
+        (is (null (cl-cht:cht-gethash origin balkort::*alt-svc*))))
+      ;; Expiring the suppression lets a newly advertised alternative through.
+      (setf (cl-cht:cht-gethash origin balkort::*alt-svc-suppressed*)
+            (1- (get-universal-time)))
+      (let ((body nil) (error nil))
+        (balkort:http-request
+         "GET" url :version :auto :verify nil :timeout 4
+         :follow-redirects nil
+         :on-response (lambda (s h b &optional tr)
+                        (declare (ignore s h tr))
+                        (setf body b))
+         :on-error (lambda (e) (setf error e)))
+        (is (wait-until (lambda () (or body error)) 6))
+        (is (null error) "third error ~A" error)
+        (is (equal "tcp-3" body) "third body ~S" body)
+        (is (= 3 tcp-hits))
+        (is (not (null (cl-cht:cht-gethash origin balkort::*alt-svc*)))
+            "Alt-Svc was not learned again after suppression expired")))))
+
+(test h3-direct-handshake-timeout
+  "HANDSHAKE-TIMEOUT bounds only the QUIC handshake and reports
+:HANDSHAKE-TIMEOUT before any request is sent."
+  (with-raw-loop
+    (let* ((port (blackhole-udp-port))
+           (responses 0)
+           (errors nil)
+           (start (get-internal-real-time)))
+      (balkort.http3:http3-request
+       "GET" (format nil "https://127.0.0.1:~A/" port)
+       :verify nil :timeout 5 :handshake-timeout 0.25
+       :on-response (lambda (&rest a)
+                      (declare (ignore a))
+                      (incf responses))
+       :on-error (lambda (e) (push e errors)))
+      (is (wait-until (lambda () errors) 3))
+      (let ((elapsed (/ (- (get-internal-real-time) start)
+                        internal-time-units-per-second)))
+        (is (>= elapsed 0.18) "handshake timeout fired early (~,2F s)" elapsed)
+        (is (< elapsed 2.0) "handshake timeout fired late (~,2F s)" elapsed))
+      (is (equal '(:handshake-timeout) errors))
+      (sleep 0.2)
+      (is (zerop responses))
+      (is (equal '(:handshake-timeout) errors)))))
+
+(test auto-cancel-during-h3-handshake
+  "Cancelling an :AUTO request while its QUIC handshake is pending closes it
+without callbacks and without falling back to ALPN later."
+  (with-raw-loop
+    (let* ((tcp-hits 0)
+           (tcp (start-tls-app
+                 (lambda (env)
+                   (declare (ignore env))
+                   (incf tcp-hits)
+                   (list 200 (list :content-type "text/plain") (list "tcp")))
+                 :alpn '("http/1.1")))
+           (tcp-port (tls-app-port tcp))
+           (quic-port (blackhole-udp-port))
+           (origin (balkort::%origin-key "127.0.0.1" tcp-port))
+           (calls nil)
+           (handle nil))
+      (setf (cl-cht:cht-gethash origin balkort::*alt-svc*)
+            (list "127.0.0.1" quic-port (+ (get-universal-time) 600)))
+      (cl-pnet:call-on-loop
+       (lambda ()
+         (setf handle
+               (balkort:http-request
+                "GET" (format nil "https://127.0.0.1:~A/" tcp-port)
+                :version :auto :verify nil :timeout 6
+                :follow-redirects nil
+                :on-response (lambda (&rest a)
+                               (declare (ignore a))
+                               (push :response calls))
+                :on-error (lambda (e) (push (list :error e) calls))))))
+      (is (wait-until (lambda () handle) 2))
+      (sleep 0.15)
+      (cl-pnet:call-on-loop (lambda () (balkort:cancel-request handle)))
+      (sleep 1.3)
+      (is (null calls) "callbacks after cancel: ~S" calls)
+      (is (zerop tcp-hits) "cancelled H3 handshake fell back to TCP"))))
+
+;;; ---- HTTP/2 connection sharing, capacity, isolation and upload fairness ----
+
+(defun h2-recording-scenario (state &key max-concurrent delay)
+  "Raw HTTP/2 server recording connection count, request streams, DATA frames,
+RST_STREAM frames and ordered header/response events in STATE's plist.
+With MAX-CONCURRENT advertise SETTINGS_MAX_CONCURRENT_STREAMS; DELAY seconds
+before each response."
+  (let ((accs (make-hash-table :test 'eq)))
+    (labels ((record (key value)
+               (push value (getf (car state) key)))
+             (respond (srv conn sid)
+               (record :responses sid)
+               (record :events (list :respond sid))
+               (send-h2-response srv conn sid "ok"))
+             (on-frames (srv conn frames)
+               (dolist (f frames)
+                 (let ((sid (getf f :stream-id))
+                       (ft (getf f :type)))
+                   (cond
+                     ((= ft balkort.h2:+frame-headers+)
+                      (record :headers sid)
+                      (record :events (list :headers sid))
+                      (let ((s srv) (c conn) (id sid) (d delay))
+                        (if (and d (plusp d))
+                            (cl-pnet:timer-start
+                             d 0
+                             (lambda ()
+                               (unless (member id (getf (car state) :cancelled))
+                                 (respond s c id))))
+                            (respond s c id))))
+                     ((= ft balkort.h2:+frame-data+)
+                      (record :data (list sid (length (getf f :payload))
+                                          (getf f :flags))))
+                     ((= ft balkort.h2:+frame-rst-stream+)
+                      (let ((code (frame-u32 (getf f :payload))))
+                        (record :resets (list sid code))
+                        (record :cancelled sid)
+                        (record :events (list :reset sid code))))))))
+             (settings-payload ()
+               (if max-concurrent
+                   (let ((v (make-array 6 :element-type '(unsigned-byte 8))))
+                     (setf (aref v 0) 0 (aref v 1) 3
+                           (aref v 2) 0 (aref v 3) 0
+                           (aref v 4) 0 (aref v 5) max-concurrent)
+                     v)
+                   #()))
+             (scenario (srv conn plain)
+               (let ((acc (gethash conn accs)))
+                 (unless acc
+                   (setf acc (make-h2-accumulator #'on-frames)
+                         (gethash conn accs) acc)
+                   (record :conns conn)
+                   (send-h2-frame
+                    srv conn
+                    (balkort.h2:make-frame
+                     balkort.h2:+frame-settings+ 0 (settings-payload) 0)))
+                 (funcall acc srv conn plain))))
+      (raw-h2-server #'scenario))))
+
+(defun h2-upload-scenario (state)
+  "Raw HTTP/2 server for the shared-upload test. Answers WINDOW_UPDATE for
+every DATA frame (connection and stream), records DATA frame shapes, and
+responds 200 when each stream's END_STREAM arrives."
+  (let ((accs (make-hash-table :test 'eq)))
+    (labels ((record (key value)
+               (push value (getf (car state) key)))
+             (on-frames (srv conn frames)
+               (dolist (f frames)
+                 (let ((sid (getf f :stream-id))
+                       (ft (getf f :type))
+                       (flags (getf f :flags))
+                       (payload (getf f :payload)))
+                   (cond
+                     ((= ft balkort.h2:+frame-headers+)
+                      (record :headers sid))
+                     ((= ft balkort.h2:+frame-data+)
+                      (let ((n (length payload)))
+                        (record :data (list sid n flags))
+                        (when (plusp n)
+                          (send-h2-frame
+                           srv conn
+                           (balkort.h2:make-frame
+                            balkort.h2:+frame-window-update+ 0
+                            (balkort.h2:encode-window-update n) 0))
+                          (send-h2-frame
+                           srv conn
+                           (balkort.h2:make-frame
+                            balkort.h2:+frame-window-update+ sid
+                            (balkort.h2:encode-window-update n) 0)))
+                        (when (logtest flags balkort.h2:+flag-end-stream+)
+                          (record :ended sid)
+                          (unless (member sid (getf (car state) :responded))
+                            (record :responded sid)
+                            (send-h2-response srv conn sid "ok")))))))))
+             (scenario (srv conn plain)
+               (let ((acc (gethash conn accs)))
+                 (unless acc
+                   (setf acc (make-h2-accumulator #'on-frames)
+                         (gethash conn accs) acc)
+                   (record :conns conn)
+                   (send-h2-frame
+                    srv conn
+                    (balkort.h2:make-frame
+                     balkort.h2:+frame-settings+ 0 #() 0)))
+                 (funcall acc srv conn plain))))
+      (raw-h2-server #'scenario))))
+
+(test h2-concurrent-requests-share-one-connection
+  "Two concurrent :2 requests to the same origin use one connection and run
+on streams 1 and 3 instead of opening a connection each."
+  (with-raw-loop
+    (let* ((state (list (list :conns nil :headers nil :data nil
+                              :resets nil :events nil :responses nil
+                              :cancelled nil)))
+           (port (h2-recording-scenario state :delay 0.08))
+           (url (format nil "https://127.0.0.1:~A/" port))
+           (results (make-array 2 :initial-element nil)))
+      (dotimes (i 2)
+        (let ((idx i))
+          (cl-pnet:call-on-loop
+           (lambda ()
+             (balkort:http-request
+              "GET" url :version :2 :verify nil :timeout 5
+              :follow-redirects nil
+              :on-response (lambda (s h b &optional tr)
+                             (declare (ignore h tr))
+                             (setf (aref results idx) (list s b)))
+              :on-error (lambda (e)
+                          (setf (aref results idx) (list :error e))))))))
+      (is (wait-until (lambda () (every #'identity results)) 8))
+      (is (equal '((200 "ok") (200 "ok")) (coerce results 'list)))
+      (is (= 1 (length (getf (car state) :conns)))
+          "opened ~D connections" (length (getf (car state) :conns)))
+      (is (equal '(1 3) (sort (copy-list (getf (car state) :headers)) #'<))))))
+
+(test auto-cold-concurrent-requests-share-one-connection
+  "Two concurrent cold :AUTO requests coordinate their TLS/ALPN connection
+and then share the HTTP/2 connection instead of opening one each."
+  (with-raw-loop
+    (let* ((state (list (list :conns nil :headers nil :data nil
+                              :resets nil :events nil :responses nil
+                              :cancelled nil)))
+           (port (h2-recording-scenario state :delay 0.08))
+           (url (format nil "https://127.0.0.1:~A/" port))
+           (results (make-array 2 :initial-element nil)))
+      (dotimes (i 2)
+        (let ((idx i))
+          (cl-pnet:call-on-loop
+           (lambda ()
+             (balkort:http-request
+              "GET" url :version :auto :verify nil :timeout 5
+              :follow-redirects nil
+              :on-response (lambda (s h b &optional tr)
+                             (declare (ignore h tr))
+                             (setf (aref results idx) (list s b)))
+              :on-error (lambda (e)
+                          (setf (aref results idx) (list :error e))))))))
+      (is (wait-until (lambda () (every #'identity results)) 8))
+      (is (equal '((200 "ok") (200 "ok")) (coerce results 'list)))
+      (is (= 1 (length (getf (car state) :conns)))
+          "opened ~D connections" (length (getf (car state) :conns)))
+      (is (equal '(1 3) (sort (copy-list (getf (car state) :headers)) #'<))))))
+
+(test auto-warm-concurrent-requests-share-one-connection
+  "After :AUTO has negotiated h2, concurrent requests reuse the pooled
+connection on streams 3 and 5 rather than opening another connection."
+  (with-raw-loop
+    (let* ((state (list (list :conns nil :headers nil :data nil
+                              :resets nil :events nil :responses nil
+                              :cancelled nil)))
+           (port (h2-recording-scenario state :delay 0.05))
+           (url (format nil "https://127.0.0.1:~A/" port))
+           (results (make-array 2 :initial-element nil)))
+      (let ((first nil) (error nil))
+        (cl-pnet:call-on-loop
+         (lambda ()
+           (balkort:http-request
+            "GET" url :version :auto :verify nil :timeout 5
+            :follow-redirects nil
+            :on-response (lambda (s h b &optional tr)
+                           (declare (ignore s h tr))
+                           (setf first b))
+            :on-error (lambda (e) (setf error e)))))
+        (is (wait-until (lambda () (or first error)) 6))
+        (is (null error) "warmup error ~A" error)
+        (is (equal "ok" first)))
+      (dotimes (i 2)
+        (let ((idx i))
+          (cl-pnet:call-on-loop
+           (lambda ()
+             (balkort:http-request
+              "GET" url :version :auto :verify nil :timeout 5
+              :follow-redirects nil
+              :on-response (lambda (s h b &optional tr)
+                             (declare (ignore h tr))
+                             (setf (aref results idx) (list s b)))
+              :on-error (lambda (e)
+                          (setf (aref results idx) (list :error e))))))))
+      (is (wait-until (lambda () (every #'identity results)) 8))
+      (is (equal '((200 "ok") (200 "ok")) (coerce results 'list)))
+      (is (= 1 (length (getf (car state) :conns)))
+          "opened ~D connections" (length (getf (car state) :conns)))
+      (is (equal '(1 3 5)
+                 (sort (copy-list (getf (car state) :headers)) #'<))))))
+
+(test auto-cold-shared-connect-cancel-isolation
+  "Cancelling a cold :AUTO request queued behind another request's shared
+connection removes only the waiter; the first request completes alone."
+  (with-raw-loop
+    (let* ((state (list (list :conns nil :headers nil :data nil
+                              :resets nil :events nil :responses nil
+                              :cancelled nil)))
+           (port (h2-recording-scenario state :delay 0.08))
+           (url (format nil "https://127.0.0.1:~A/" port))
+           (result1 nil)
+           (calls2 nil)
+           (handle2 nil))
+      (cl-pnet:call-on-loop
+       (lambda ()
+         (balkort:http-request
+          "GET" url :version :auto :verify nil :timeout 5
+          :follow-redirects nil
+          :on-response (lambda (s h b &optional tr)
+                         (declare (ignore h tr))
+                         (setf result1 (list s b)))
+          :on-error (lambda (e) (setf result1 (list :error e))))))
+      (cl-pnet:call-on-loop
+       (lambda ()
+         (setf handle2
+               (balkort:http-request
+                "GET" url :version :auto :verify nil :timeout 5
+                :follow-redirects nil
+                :on-response (lambda (&rest a)
+                               (declare (ignore a))
+                               (push :response calls2))
+                :on-error (lambda (e) (push (list :error e) calls2))))))
+      (cl-pnet:call-on-loop
+       (lambda ()
+         (when handle2
+           (balkort:cancel-request handle2))))
+      (is (wait-until (lambda () result1) 8))
+      (is (not (null handle2)))
+      (is (equal '(200 "ok") result1))
+      (sleep 0.2)
+      (is (null calls2) "cancelled waiter callbacks ran: ~S" calls2)
+      (is (= 1 (length (getf (car state) :conns))))
+      (is (equal '(1) (getf (car state) :headers))
+          "a cancelled waiter sent a request: ~S"
+          (getf (car state) :headers)))))
+
+(test h2-concurrent-requests-respect-max-streams
+  "On a shared connection, requests past SETTINGS_MAX_CONCURRENT_STREAMS are
+queued and sent after an earlier stream finishes, still on the same
+connection."
+  (with-raw-loop
+    (let* ((state (list (list :conns nil :headers nil :data nil
+                              :resets nil :events nil :responses nil
+                              :cancelled nil)))
+           (port (h2-recording-scenario state :max-concurrent 1 :delay 0.15))
+           (url (format nil "https://127.0.0.1:~A/" port))
+           (results (make-array 2 :initial-element nil)))
+      (dotimes (i 2)
+        (let ((idx i))
+          (cl-pnet:call-on-loop
+           (lambda ()
+             (balkort:http-request
+              "GET" url :version :2 :verify nil :timeout 5
+              :follow-redirects nil
+              :on-response (lambda (s h b &optional tr)
+                             (declare (ignore h tr))
+                             (setf (aref results idx) (list s b)))
+              :on-error (lambda (e)
+                          (setf (aref results idx) (list :error e))))))))
+      (is (wait-until (lambda () (every #'identity results)) 8))
+      (is (equal '((200 "ok") (200 "ok")) (coerce results 'list)))
+      (is (= 1 (length (getf (car state) :conns))))
+      (is (equal '(1 3) (sort (copy-list (getf (car state) :headers)) #'<)))
+      (is (equal '((:headers 1) (:respond 1) (:headers 3) (:respond 3))
+                 (reverse (getf (car state) :events)))
+          "stream 3 was not queued past max concurrent streams: ~S"
+          (reverse (getf (car state) :events))))))
+
+(test h2-shared-cancel-isolation
+  "Cancelling one request on a shared HTTP/2 connection resets only its stream;
+the other request finishes on the same connection."
+  (with-raw-loop
+    (let* ((state (list (list :conns nil :headers nil :data nil
+                              :resets nil :events nil :responses nil
+                              :cancelled nil)))
+           (port (h2-recording-scenario state :delay 0.35))
+           (url (format nil "https://127.0.0.1:~A/" port))
+           (handle1 nil)
+           (result2 nil)
+           (calls1 nil))
+      (cl-pnet:call-on-loop
+       (lambda ()
+         (setf handle1
+               (balkort:http-request
+                "GET" url :version :2 :verify nil :timeout 5
+                :follow-redirects nil
+                :on-response (lambda (&rest a)
+                               (declare (ignore a))
+                               (push :response calls1))
+                :on-error (lambda (e) (push (list :error e) calls1))))))
+      (cl-pnet:call-on-loop
+       (lambda ()
+         (balkort:http-request
+          "GET" url :version :2 :verify nil :timeout 5
+          :follow-redirects nil
+          :on-response (lambda (s h b &optional tr)
+                         (declare (ignore h tr))
+                         (setf result2 (list s b)))
+          :on-error (lambda (e) (setf result2 (list :error e))))))
+      (is (wait-until
+           (lambda ()
+             (= 2 (length (getf (car state) :headers))))
+           5))
+      (cl-pnet:call-on-loop (lambda () (balkort:cancel-request handle1)))
+      (is (wait-until (lambda () result2) 6))
+      (is (equal '(200 "ok") result2))
+      (is (null calls1) "cancelled callbacks ran: ~S" calls1)
+      (is (= 1 (length (getf (car state) :conns))))
+      (is (member '(1 8) (getf (car state) :resets) :test #'equal)
+          "resets ~S" (getf (car state) :resets)))))
+
+(test h2-shared-timeout-isolation
+  "A per-request HTTP/2 timeout on a shared connection resets only that
+request's stream; another request on the same connection completes."
+  (with-raw-loop
+    (let* ((state (list (list :conns nil :headers nil :data nil
+                              :resets nil :events nil :responses nil
+                              :cancelled nil)))
+           (port (h2-recording-scenario state :delay 0.8))
+           (url (format nil "https://127.0.0.1:~A/" port))
+           (result1 nil)
+           (result2 nil))
+      (cl-pnet:call-on-loop
+       (lambda ()
+         (balkort:http-request
+          "GET" url :version :2 :verify nil :timeout 0.4
+          :follow-redirects nil
+          :on-response (lambda (&rest a)
+                         (declare (ignore a))
+                         (setf result1 :response))
+          :on-error (lambda (e)
+                      (setf result1 (list :error (princ-to-string e)))))))
+      (cl-pnet:call-on-loop
+       (lambda ()
+         (balkort:http-request
+          "GET" url :version :2 :verify nil :timeout 3
+          :follow-redirects nil
+          :on-response (lambda (s h b &optional tr)
+                         (declare (ignore h tr))
+                         (setf result2 (list s b)))
+          :on-error (lambda (e) (setf result2 (list :error e))))))
+      (is (wait-until (lambda () (= 2 (length (getf (car state) :headers)))) 5))
+      (is (wait-until (lambda () (and result1 result2)) 6))
+      (is (consp result1))
+      (is (eq :error (first result1)))
+      (is (search "timeout" (string-downcase (second result1))))
+      (is (equal '(200 "ok") result2))
+      (is (= 1 (length (getf (car state) :conns))))
+      (is (member '(1 8) (getf (car state) :resets) :test #'equal)
+          "resets ~S" (getf (car state) :resets)))))
+
+(test h2-shared-goaway-fails-all-and-next-connection-works
+  "GOAWAY on a shared connection fails its in-flight streams and removes the
+connection from the pool so the next request opens a fresh one."
+  (with-raw-loop
+    (let* ((state (list (list :conns nil :headers nil :events nil
+                              :first-conn nil :goaway-sent nil)))
+           (accs (make-hash-table :test 'eq))
+           (on-frames
+             (lambda (srv conn frames)
+               (dolist (f frames)
+                 (when (= (getf f :type) balkort.h2:+frame-headers+)
+                   (let ((sid (getf f :stream-id)))
+                     (push sid (getf (car state) :headers))
+                     (cond
+                       ((and (eq conn (getf (car state) :first-conn))
+                             (not (getf (car state) :goaway-sent))
+                             (= 2 (length (getf (car state) :headers))))
+                        (setf (getf (car state) :goaway-sent) t)
+                        (send-h2-frame
+                         srv conn
+                         (balkort.h2:make-frame
+                          balkort.h2:+frame-goaway+ 0
+                          (balkort.h2:encode-goaway 0 0))))
+                       ((not (eq conn (getf (car state) :first-conn)))
+                        (send-h2-response srv conn sid "ok"))))))))
+           (port
+             (raw-h2-server
+              (lambda (srv conn plain)
+                (let ((acc (gethash conn accs)))
+                  (unless acc
+                    (setf acc (make-h2-accumulator on-frames)
+                          (gethash conn accs) acc)
+                    (when (null (getf (car state) :first-conn))
+                      (setf (getf (car state) :first-conn) conn))
+                    (push conn (getf (car state) :conns))
+                    (send-h2-frame
+                     srv conn
+                     (balkort.h2:make-frame
+                      balkort.h2:+frame-settings+ 0 #() 0)))
+                  (funcall acc srv conn plain)))))
+           (url (format nil "https://127.0.0.1:~A/" port))
+           (errors (make-array 2 :initial-element nil)))
+      (dotimes (i 2)
+        (let ((idx i))
+          (cl-pnet:call-on-loop
+           (lambda ()
+             (balkort:http-request
+              "GET" url :version :2 :verify nil :timeout 5
+              :follow-redirects nil
+              :on-response (lambda (&rest a)
+                             (declare (ignore a))
+                             (setf (aref errors idx) :response))
+              :on-error (lambda (e)
+                          (setf (aref errors idx) (princ-to-string e))))))))
+      (is (wait-until (lambda () (every #'identity errors)) 5))
+      (is (every (lambda (e) (search "GOAWAY" e))
+                 (coerce errors 'list))
+          "errors ~S" errors)
+      (is (= 1 (length (getf (car state) :conns)))
+          "conns before retry ~D" (length (getf (car state) :conns)))
+      (let ((body nil) (error nil))
+        (cl-pnet:call-on-loop
+         (lambda ()
+           (balkort:http-request
+            "GET" url :version :2 :verify nil :timeout 4
+            :follow-redirects nil
+            :on-response (lambda (s h b &optional tr)
+                           (declare (ignore s h tr))
+                           (setf body b))
+            :on-error (lambda (e) (setf error e)))))
+        (is (wait-until (lambda () (or body error)) 6))
+        (is (null error) "post-GOAWAY error ~A" error)
+        (is (equal "ok" body))
+        (is (= 2 (length (getf (car state) :conns)))
+            "conns after retry ~D" (length (getf (car state) :conns)))))))
+
+(test h2-shared-upload-flushing-is-fair
+  "Two large uploads sharing one HTTP/2 connection alternate DATA frames
+once both are attached, so neither upload can starve the other."
+  (with-raw-loop
+    (let* ((state (list (list :conns nil :headers nil :data nil
+                              :ended nil :responded nil)))
+           (port (h2-upload-scenario state))
+           (url (format nil "https://127.0.0.1:~A/upload" port))
+           (body (make-string 100000 :initial-element #\a))
+           (results (make-array 2 :initial-element nil)))
+      (dotimes (i 2)
+        (let ((idx i))
+          (cl-pnet:call-on-loop
+           (lambda ()
+             (balkort:http-request
+              "POST" url :version :2 :verify nil :timeout 5
+              :follow-redirects nil :body body
+              :on-response (lambda (s h b &optional tr)
+                             (declare (ignore h tr))
+                             (setf (aref results idx) (list s b)))
+              :on-error (lambda (e)
+                          (setf (aref results idx) (list :error e))))))))
+      (is (wait-until (lambda () (every #'identity results)) 8))
+      (is (equal '((200 "ok") (200 "ok")) (coerce results 'list)))
+      (is (= 1 (length (getf (car state) :conns))))
+      (let* ((frames (reverse (getf (car state) :data)))
+             (sids (mapcar #'first frames))
+             (sent (make-hash-table))
+             (done-at nil))
+        (is (>= (length frames) 10) "frames ~S" frames)
+        ;; The first request alone used the connection's initial send window
+        ;; before the second one attached. Afterwards neither upload may take
+        ;; two DATA frames while the other still has bytes to send.
+        (loop for (sid len) in frames
+              for i from 0
+              do (incf (gethash sid sent 0) len)
+              when (>= (gethash sid sent 0) (length body))
+                do (setf done-at i) (return))
+        (is (not (null done-at)) "no upload completed in ~S" frames)
+        (let* ((first1 (position 1 sids))
+               (first3 (position 3 sids)))
+          (is (not (null first1)))
+          (is (not (null first3)))
+          ;; Ignore the head start before both uploads shared the connection.
+          (let ((prefix (subseq sids (max first1 first3) (1+ done-at))))
+            (is (not (loop for (a b) on prefix while b thereis (= a b)))
+                "DATA frames were not shared fairly: ~S" prefix)))
+        (is (= (reduce #'+ (mapcar #'second frames) :initial-value 0)
+               (* 2 (length body))))
+        (is (= 2 (length (getf (car state) :ended))))))))

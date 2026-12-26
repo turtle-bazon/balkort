@@ -64,6 +64,9 @@
   (headers nil)
   (timeout nil)
   (verify t)
+  ;; True once this stream's HEADERS were written on its connection. A
+  ;; stream waiting for peer capacity on a shared connection is not sent yet.
+  (request-sent nil)
   (proxy nil)
   (tls nil)
   (url nil)
@@ -101,6 +104,9 @@
   (forward-proxy-url nil)
   (buf (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
   (streams (make-hash-table))
+  ;; Last stream that got a request-body DATA frame, so a round-robin flush
+  ;; resumes with the next stream across shared connections.
+  (body-last-stream-id 0)
   ;; Octets received on all streams but not yet credited back on stream 0.
   (recv-unacked 0 :type integer)
   (next-stream-id 1)
@@ -116,7 +122,17 @@
   ;; The caller thread whose pool owns this connection. The read callbacks
   ;; run on the connection's event loop, which is not necessarily the caller
   ;; thread, so the put must use the owner recorded at creation.
-  (pool-owner nil))
+  (pool-owner nil)
+  ;; Connection establishment state, shared by every stream attached while
+  ;; this connection is still connecting.
+  (connecting nil)
+  (preface-sent nil)
+  (pending-transport nil)
+  (pending-tls-p nil)
+  ;; Peer SETTINGS_MAX_CONCURRENT_STREAMS (NIL means no advertised limit) and
+  ;; whether the peer's initial SETTINGS have been seen.
+  (remote-max-streams nil)
+  (peer-settings-received nil))
 
 (defstruct h2-tunnel
   conn
@@ -134,10 +150,12 @@
 
 (defparameter *h2-pools*
   (cl-cht:make-cht :test 'eq :size 16 :mode :auto)
-  "Caller thread -> that thread's idle h2 connections.
+  "Caller thread -> that thread's live h2 connections, idle and active.
 
 A connection belongs to its event loop, so pooling across worker loops would
-reuse a connection on the wrong loop.")
+reuse a connection on the wrong loop.  Live connections stay in this table
+so concurrent requests to the same endpoint share them instead of each
+opening one.")
 
 (defun %current-thread ()
   (or balkort.http1::*pool-owner* (bt:current-thread)))
@@ -160,21 +178,15 @@ speaks for (TARGET-HOST:TARGET-PORT), and the TLS/trust settings."
           ca-certificates
           (or proxy-url "")))
 
-(defun %h2-pool-get (key owner)
-  (let* ((pool (%h2-pool-for owner))
-         (lst (gethash key pool)))
-    (when lst
-      (let ((conn (first lst)))
-        (setf (gethash key pool) (rest lst))
-        (unless (h2-conn-closed conn)
-          conn)))))
-
 (defun %h2-pool-put (conn)
+  "Keep live CONN in its owner's pool once, whether idle or active."
   (let ((key (h2-conn-pool-key conn))
         (owner (h2-conn-pool-owner conn)))
     (when (and key owner (not (h2-conn-closed conn)))
-      (let ((pool (%h2-pool-for owner)))
-        (push conn (gethash key pool))))))
+      (let* ((pool (%h2-pool-for owner))
+             (lst (gethash key pool)))
+        (unless (member conn lst :test #'eq)
+          (setf (gethash key pool) (cons conn lst)))))))
 
 (defun %h2-pool-remove (conn)
   (let ((key (h2-conn-pool-key conn))
@@ -183,6 +195,54 @@ speaks for (TARGET-HOST:TARGET-PORT), and the TLS/trust settings."
       (let ((pool (%h2-pool-for owner)))
         (setf (gethash key pool)
               (remove conn (gethash key pool) :test #'eq))))))
+
+(defun %h2-active-stream-count (conn)
+  "Number of streams on CONN whose request has actually been sent."
+  (let ((n 0))
+    (maphash (lambda (sid stream)
+               (declare (ignore sid))
+               (when (and (h2-stream-request-sent stream)
+                          (not (%h2-stream-stopped-p stream)))
+                 (incf n)))
+             (h2-conn-streams conn))
+    n))
+
+(defun %h2-connection-ready-p (conn)
+  (and (not (h2-conn-closed conn))
+       (h2-conn-preface-sent conn)
+       (h2-conn-tcp-conn conn)))
+
+(defun %h2-connection-capacity-p (conn)
+  "True when an established CONN can send another request now."
+  (and (%h2-connection-ready-p conn)
+       (cond
+         ;; Before the peer's first SETTINGS, send one stream and wait for
+         ;; SETTINGS before assuming there is room for more.
+         ((not (h2-conn-peer-settings-received conn))
+          (zerop (%h2-active-stream-count conn)))
+         ((null (h2-conn-remote-max-streams conn))
+          t)
+         (t
+          (< (%h2-active-stream-count conn)
+             (h2-conn-remote-max-streams conn))))))
+
+(defun %h2-select-connection (key owner)
+  "Pick a live connection for KEY: one with capacity, else one connecting,
+else one already full whose capacity the request waits for.  NIL means no
+live connection exists and the caller must create one."
+  (let* ((pool (%h2-pool-for owner))
+         (all (remove-if #'h2-conn-closed (gethash key pool))))
+    (or (find-if #'%h2-connection-capacity-p all)
+        (find-if (lambda (conn)
+                   (and (not (h2-conn-preface-sent conn))
+                        (h2-conn-pool-key conn)))
+                 all)
+        (let ((best nil) (best-count nil))
+          (dolist (conn all)
+            (let ((n (%h2-active-stream-count conn)))
+              (when (or (null best) (< n best-count))
+                (setf best conn best-count n))))
+          best))))
 
 (defun %alloc-stream-id (conn)
   (let ((id (h2-conn-next-stream-id conn)))
@@ -203,62 +263,88 @@ speaks for (TARGET-HOST:TARGET-PORT), and the TLS/trust settings."
 (defun %send-frame (conn frame)
   (%h2-send-bytes conn (balkort.h2:encode-frame frame)))
 
-(defun %h2-fail-connection (conn reason)
-  "Fail every in-flight stream on CONN and take it out of service."
-  (unless (h2-conn-closed conn)
-    (setf (h2-conn-closed conn) t)
-    (maphash (lambda (sid stream)
-               (declare (ignore sid))
-               (cond
-                 ;; A tunnel reports through its own callbacks; it must not
-                 ;; run %H2-ABANDON-CONNECTION from inside this maphash,
-                 ;; which walks the same table.
-                 ((h2-stream-tunnel stream)
-                  (%h2-tunnel-notify-error (h2-stream-tunnel stream) reason))
-                 ((not (%h2-stream-stopped-p stream))
-                  (setf (car (h2-stream-delivered stream)) t)
-                  (when (h2-stream-timer stream)
-                    (ignore-errors (cl-pnet:timer-stop (h2-stream-timer stream))))
-                  (let ((oe (h2-stream-on-error stream)))
-                    (when oe (funcall oe reason))))))
-             (h2-conn-streams conn))
-    (clrhash (h2-conn-streams conn))
-    (%h2-pool-remove conn)
-    (let ((target (h2-conn-tcp-conn conn)))
-      (when target
-        (if (h2-conn-use-tls conn)
-            (ignore-errors (cl-pnet-tls-client:tls-client-close target))
-            (ignore-errors (cl-pnet:close-connection target)))))))
+(defun %h2-set-pending (conn transport tls-p)
+  "Remember TRANSPORT while CONN is connecting so cancel/close can drop it."
+  (setf (h2-conn-pending-transport conn) transport
+        (h2-conn-pending-tls-p conn) tls-p))
 
-(defun %h2-abandon-connection (conn)
-  "Drop CONN without reporting errors, for a caller that will retry."
-  (setf (h2-conn-closed conn) t)
-  (maphash (lambda (sid stream)
-             (declare (ignore sid))
-             (unless (car (h2-stream-delivered stream))
-               (setf (car (h2-stream-delivered stream)) t)
-               (when (h2-stream-timer stream)
-                 (ignore-errors (cl-pnet:timer-stop (h2-stream-timer stream))))))
-           (h2-conn-streams conn))
-  (clrhash (h2-conn-streams conn))
-  (%h2-pool-remove conn)
-  (let ((target (h2-conn-tcp-conn conn)))
-    (when target
+(defun %h2-clear-pending (conn transport)
+  (when (eq (h2-conn-pending-transport conn) transport)
+    (setf (h2-conn-pending-transport conn) nil
+          (h2-conn-pending-tls-p conn) nil)))
+
+(defun %h2-close-transport (conn)
+  "Close CONN's established transport and any still-connecting one."
+  (let ((pending (h2-conn-pending-transport conn))
+        (pending-tls-p (h2-conn-pending-tls-p conn))
+        (target (h2-conn-tcp-conn conn)))
+    (setf (h2-conn-pending-transport conn) nil
+          (h2-conn-pending-tls-p conn) nil)
+    (when pending
+      (if pending-tls-p
+          (ignore-errors (cl-pnet-tls-client:tls-client-close pending))
+          (ignore-errors (cl-pnet:close-connection pending))))
+    (when (and target (not (eq target pending)))
       (if (h2-conn-use-tls conn)
           (ignore-errors (cl-pnet-tls-client:tls-client-close target))
           (ignore-errors (cl-pnet:close-connection target))))))
 
-(defun %h2-cancel-stream (conn stream)
+(defun %h2-fail-connection (conn reason)
+  "Fail every in-flight stream on CONN and take it out of service."
+  (unless (h2-conn-closed conn)
+    (setf (h2-conn-closed conn) t
+          (h2-conn-connecting conn) nil)
+    (%h2-pool-remove conn)
+    (let ((streams nil))
+      (maphash (lambda (sid stream)
+                 (declare (ignore sid))
+                 (push stream streams))
+               (h2-conn-streams conn))
+      (clrhash (h2-conn-streams conn))
+      (%h2-close-transport conn)
+      (dolist (stream streams)
+        (cond
+          ;; A tunnel reports through its own callbacks; it must not
+          ;; run %H2-ABANDON-CONNECTION from inside this walk.
+          ((h2-stream-tunnel stream)
+           (%h2-tunnel-notify-error (h2-stream-tunnel stream) reason))
+          ((not (%h2-stream-stopped-p stream))
+           (setf (car (h2-stream-delivered stream)) t)
+           (when (h2-stream-timer stream)
+             (ignore-errors (cl-pnet:timer-stop (h2-stream-timer stream))))
+           (let ((oe (h2-stream-on-error stream)))
+             (when oe (funcall oe reason)))))))))
+
+(defun %h2-abandon-connection (conn)
+  "Drop CONN without reporting errors, for a caller that will retry."
+  (unless (h2-conn-closed conn)
+    (setf (h2-conn-closed conn) t
+          (h2-conn-connecting conn) nil)
+    (maphash (lambda (sid stream)
+               (declare (ignore sid))
+               (unless (car (h2-stream-delivered stream))
+                 (setf (car (h2-stream-delivered stream)) t)
+                 (when (h2-stream-timer stream)
+                   (ignore-errors (cl-pnet:timer-stop (h2-stream-timer stream))))))
+             (h2-conn-streams conn))
+    (clrhash (h2-conn-streams conn))
+    (%h2-pool-remove conn)
+    (%h2-close-transport conn)))
+
+(defun %h2-cancel-stream (conn stream &key close-on-sole)
   "Stop STREAM for a cancelled request: no callback of it runs, and the
-server is told to stop with RST_STREAM (CANCEL), so it stops sending and,
-for a generated answer, stops generating. The connection stays for its
-other streams; one that has none and was never opened is dropped (its
-ON-OPEN then closes the transport instead of sending)."
+server is told to stop with RST_STREAM (CANCEL) when the stream was sent.
+The shared connection stays for its other streams and pending requests; one
+that has no streams and is still connecting is dropped (its ON-OPEN then
+closes the transport instead of sending). CLOSE-ON-SOLE also drops an
+established connection when STREAM was its only stream, for a caller whose
+request owned the connection (the :AUTO fresh-connection path)."
   (unless (car (h2-stream-delivered stream))
     (setf (car (h2-stream-delivered stream)) t)
     (when (h2-stream-timer stream)
       (ignore-errors (cl-pnet:timer-stop (h2-stream-timer stream))))
-    (let ((sid (h2-stream-stream-id stream)))
+    (let ((sid (h2-stream-stream-id stream))
+          (sent (h2-stream-request-sent stream)))
       (remhash sid (h2-conn-streams conn))
       (cond
         ((h2-conn-closed conn) nil)
@@ -266,14 +352,20 @@ ON-OPEN then closes the transport instead of sending)."
          (when (zerop (hash-table-count (h2-conn-streams conn)))
            (%h2-abandon-connection conn)))
         (t
-         (handler-case
-             (%send-frame conn (balkort.h2:make-frame
-                                balkort.h2:+frame-rst-stream+ sid
-                                (%u32-octets balkort.h2:+error-cancel+)))
-           (error () (%h2-abandon-connection conn)))
-         (when (and (not (h2-conn-closed conn))
-                    (zerop (hash-table-count (h2-conn-streams conn))))
-           (%h2-pool-put conn)))))))
+         (when sent
+           (handler-case
+               (%send-frame conn (balkort.h2:make-frame
+                                  balkort.h2:+frame-rst-stream+ sid
+                                  (%u32-octets balkort.h2:+error-cancel+)))
+             (error () (%h2-abandon-connection conn))))
+         (cond
+           ((h2-conn-closed conn) nil)
+           ((and close-on-sole
+                 (zerop (hash-table-count (h2-conn-streams conn))))
+            (%h2-abandon-connection conn))
+           (t
+            (%h2-pool-put conn)
+            (%h2-dispatch-pending conn))))))))
 
 (defun %h2-stream-stopped-p (stream)
   "True when STREAM may deliver no more callbacks: completed, reset, or the
@@ -536,14 +628,16 @@ because ADJUST-ARRAY does not preserve slots beyond the old fill pointer."
     out))
 
 (defun %h2-retire-stream (stream conn)
-  "Remove STREAM from CONN and return CONN to the pool when it is idle.
+  "Remove STREAM from CONN, keep CONN pooled, and let the next queued request
+use the freed stream slot.
 
 Done before any response callback: the callback may start another request
-on the same owner thread, and it should find this connection idle rather
-than open a second one."
+on the same owner thread, and it should find this connection available
+rather than open a second one."
   (remhash (h2-stream-stream-id stream) (h2-conn-streams conn))
-  (when (zerop (hash-table-count (h2-conn-streams conn)))
-    (%h2-pool-put conn)))
+  (unless (h2-conn-closed conn)
+    (%h2-pool-put conn)
+    (%h2-dispatch-pending conn)))
 
 (defun %stream-complete (stream conn)
   (let* ((status (car (h2-stream-status stream)))
@@ -736,6 +830,44 @@ scheme's default and IPv6 literals bracketed (RFC 9113 8.3.1)."
             (make-array 0 :element-type '(unsigned-byte 8))))
       payload))
 
+(defun %send-request-body-chunk (conn stream)
+  "Write one request-body DATA frame on STREAM when its windows allow it.
+Return true when a frame was sent."
+  (let ((body (h2-stream-request-body stream)))
+    (when (and body (not (%h2-stream-stopped-p stream)))
+      (let* ((conn-state (h2-conn-conn-state conn))
+             (stream-id (h2-stream-stream-id stream))
+             (total (length body))
+             (offset (h2-stream-request-body-offset stream))
+             (progress (h2-stream-on-upload-progress stream))
+             (allowance
+               (max 0 (min
+                       (balkort.h2stream:http2-connection-max-frame-size conn-state)
+                       (balkort.h2stream:http2-connection-remote-window-size conn-state)
+                       (h2-stream-send-window stream)))))
+        (when (and (plusp allowance) (< offset total))
+          (let* ((n (min allowance (- total offset)))
+                 (last (= (+ offset n) total)))
+            (%send-frame
+             conn
+             (balkort.h2:make-frame
+              balkort.h2:+frame-data+ stream-id
+              (subseq body offset (+ offset n))
+              ;; A tunnel has no request body to end: its DATA is the
+              ;; WebSocket and the stream stays open until CLOSE.
+              (if (and last (not (h2-stream-tunnel stream)))
+                  balkort.h2:+flag-end-stream+
+                  0)))
+            (decf (balkort.h2stream:http2-connection-remote-window-size conn-state) n)
+            (decf (h2-stream-send-window stream) n)
+            (incf offset n)
+            (setf (h2-stream-request-body-offset stream) offset)
+            (when progress
+              (funcall progress offset total))
+            (when (>= offset total)
+              (setf (h2-stream-request-body stream) nil))
+            t))))))
+
 (defun %flush-request-body (conn stream)
   "Write as much of STREAM's request body as the peer's windows allow.
 
@@ -743,45 +875,37 @@ Whatever does not fit stays on the stream; a WINDOW_UPDATE resumes it. The
 allowance is the smallest of the peer's max frame size, the connection send
 window and the stream send window. ON-UPLOAD-PROGRESS, when set, gets
 (SENT TOTAL) after each DATA frame queued."
-  (let ((body (h2-stream-request-body stream)))
-    (when body
-      (let ((conn-state (h2-conn-conn-state conn))
-            (stream-id (h2-stream-stream-id stream))
-            (total (length body))
-            (offset (h2-stream-request-body-offset stream))
-            (progress (h2-stream-on-upload-progress stream)))
-        (loop while (and (not (%h2-stream-stopped-p stream))
-                         (< offset total))
-              do (let ((allowance
-                         (max 0 (min
-                                 (balkort.h2stream:http2-connection-max-frame-size conn-state)
-                                 (balkort.h2stream:http2-connection-remote-window-size conn-state)
-                                 (h2-stream-send-window stream)))))
-                   (when (zerop allowance)
-                     (return))
-                   (let* ((n (min allowance (- total offset)))
-                          (last (= (+ offset n) total)))
-                     (%send-frame
-                      conn
-                      (balkort.h2:make-frame
-                       balkort.h2:+frame-data+ stream-id
-                       (subseq body offset (+ offset n))
-                       ;; A tunnel has no request body to end: its DATA is the
-                       ;; WebSocket and the stream stays open until CLOSE.
-                       (if (and last (not (h2-stream-tunnel stream)))
-                           balkort.h2:+flag-end-stream+
-                           0)))
-                     (decf (balkort.h2stream:http2-connection-remote-window-size conn-state) n)
-                     (decf (h2-stream-send-window stream) n)
-                     (incf offset n)
-                     (setf (h2-stream-request-body-offset stream) offset)
-                     (when progress
-                       (funcall progress offset total))
-                     (when (%h2-stream-stopped-p stream)
-                       (return)))))
-        (setf (h2-stream-request-body-offset stream) offset)
-        (when (= offset total)
-          (setf (h2-stream-request-body stream) nil))))))
+  (loop while (%send-request-body-chunk conn stream)))
+
+(defun %flush-request-bodies (conn)
+  "Resume pending request bodies fairly: one frame from each eligible stream
+per round, so one large upload cannot starve another sharing the connection
+window."
+  (let ((streams nil))
+    (maphash (lambda (sid stream)
+               (declare (ignore sid))
+               (when (and (h2-stream-request-body stream)
+                          (not (%h2-stream-stopped-p stream)))
+                 (push stream streams)))
+             (h2-conn-streams conn))
+    (setf streams (sort streams #'< :key #'h2-stream-stream-id))
+    (loop
+      (let ((sent nil))
+        (when streams
+          (let* ((last (h2-conn-body-last-stream-id conn))
+                 (start (or (position-if
+                             (lambda (s)
+                               (> (h2-stream-stream-id s) last))
+                             streams)
+                            0))
+                 (ordered (append (subseq streams start)
+                                  (subseq streams 0 start))))
+            (dolist (stream ordered)
+              (when (%send-request-body-chunk conn stream)
+                (setf sent t
+                      (h2-conn-body-last-stream-id conn)
+                      (h2-stream-stream-id stream))))))
+        (unless sent (return))))))
 
 (defun %apply-remote-settings (conn payload)
   "Apply the peer's SETTINGS payload to the send side."
@@ -789,7 +913,9 @@ window and the stream send window. ON-UPLOAD-PROGRESS, when set, gets
          (old-window (balkort.h2stream:peer-initial-window-size conn-state))
          (settings nil)
          (max-frame nil)
-         (new-window nil))
+         (new-window nil)
+         (max-concurrent nil)
+         (max-concurrent-p nil))
     (loop for pos from 0 below (length payload) by 6
           when (<= (+ pos 6) (length payload))
             do (let* ((id (+ (ash (aref payload pos) 8)
@@ -800,9 +926,14 @@ window and the stream send window. ON-UPLOAD-PROGRESS, when set, gets
                                 (aref payload (+ pos 5)))))
                  (push (list id value) settings)
                  (case id
+                   (3 (setf max-concurrent value
+                            max-concurrent-p t))
                    (4 (setf new-window value))
                    (5 (setf max-frame value)))))
-    (setf (balkort.h2stream:http2-connection-remote-settings conn-state) settings)
+    (setf (balkort.h2stream:http2-connection-remote-settings conn-state) settings
+          (h2-conn-peer-settings-received conn) t)
+    (when max-concurrent-p
+      (setf (h2-conn-remote-max-streams conn) max-concurrent))
     (when max-frame
       (setf (balkort.h2stream:http2-connection-max-frame-size conn-state) max-frame))
     (when new-window
@@ -812,10 +943,9 @@ window and the stream send window. ON-UPLOAD-PROGRESS, when set, gets
                    (incf (h2-stream-send-window stream) delta))
                  (h2-conn-streams conn))))
     ;; A larger window may let pending bodies move.
-    (maphash (lambda (stream-id stream)
-               (declare (ignore stream-id))
-               (%flush-request-body conn stream))
-             (h2-conn-streams conn))))
+    (%flush-request-bodies conn)
+    ;; A new SETTINGS_MAX_CONCURRENT_STREAMS may allow queued requests to go.
+    (%h2-dispatch-pending conn)))
 
 (defun %process-frames (conn)
   (let ((buf (h2-conn-buf conn)))
@@ -829,7 +959,14 @@ window and the stream send window. ON-UPLOAD-PROGRESS, when set, gets
                    (let ((payload (subseq buf (+ pos 9) frame-end))
                          (stream-id (getf hdr :stream-id))
                          (ftype (getf hdr :type))
-                         (flags (getf hdr :flags)))
+                         (flags (getf hdr :flags))
+                         (assumed-settings nil))
+                     (when (and (not (h2-conn-peer-settings-received conn))
+                                (/= ftype 4))
+                       ;; A server that skipped its opening SETTINGS still has
+                       ;; to make progress: treat the absence as no limit.
+                       (setf (h2-conn-peer-settings-received conn) t
+                             assumed-settings t))
                      (cond
                        ;; SETTINGS: apply the peer's send-side limits, then ACK.
                        ((= ftype 4)
@@ -874,11 +1011,7 @@ window and the stream send window. ON-UPLOAD-PROGRESS, when set, gets
                                             (%window-add
                                              (h2-stream-send-window stream)
                                              increment)))))
-                              (maphash
-                               (lambda (sid stream)
-                                 (declare (ignore sid))
-                                 (%flush-request-body conn stream))
-                               (h2-conn-streams conn))))))
+                              (%flush-request-bodies conn)))))
                        ;; GOAWAY: open streams will not finish.
                        ((= ftype 7)
                         (%h2-fail-connection
@@ -918,8 +1051,9 @@ window and the stream send window. ON-UPLOAD-PROGRESS, when set, gets
                                       (let ((oe (h2-stream-on-error stream)))
                                         (when oe (funcall oe reason))))
                                     (remhash stream-id (h2-conn-streams conn))
-                                    (when (zerop (hash-table-count (h2-conn-streams conn)))
-                                      (%h2-pool-put conn))))))))
+                                    (unless (h2-conn-closed conn)
+                                      (%h2-pool-put conn)
+                                      (%h2-dispatch-pending conn))))))))
                        ((= ftype 1)
                         (let ((stream (gethash stream-id (h2-conn-streams conn))))
                           ;; a stream this side reset still has its block
@@ -1007,6 +1141,8 @@ window and the stream send window. ON-UPLOAD-PROGRESS, when set, gets
                                      (cl-pnet:timer-stop (h2-stream-timer stream))))
                                  (%stream-complete stream conn)))))))
                        (t nil))
+                     (when (and assumed-settings (not (h2-conn-closed conn)))
+                       (%h2-dispatch-pending conn))
                      (incf pos (+ 9 flen))))))
       ;; Drop what was consumed, or the next read decodes HPACK blocks twice.
       ;; After the loop: inside it, the first frame's compaction moved the
@@ -1058,7 +1194,8 @@ sent \"Content-Type\" failed against Cloudflare-fronted providers."
                         (not (string-equal (string-trim " " value) "trailers"))))
           collect (list name value)))
 
-(defun %send-request (conn stream)
+(defun %send-request-head (conn stream)
+  "Queue STREAM's HEADERS and remember its body for flow-controlled sending."
   (let* ((conn-state (h2-conn-conn-state conn))
          (method (h2-stream-method stream))
          (path (h2-stream-path stream))
@@ -1095,8 +1232,51 @@ sent \"Content-Type\" failed against Cloudflare-fronted providers."
             balkort.h2:+flag-end-headers+))))
     (when has-body
       (setf (h2-stream-request-body stream) body-octets
-            (h2-stream-request-body-offset stream) 0)
-      (%flush-request-body conn stream))))
+            (h2-stream-request-body-offset stream) 0))
+    has-body))
+
+(defun %send-request (conn stream)
+  "Send STREAM's HEADERS and as much of its body as the peer allows."
+  (when (%send-request-head conn stream)
+    (%flush-request-body conn stream)))
+
+(defun %h2-dispatch-pending (conn)
+  "Send queued, not-yet-sent request streams on CONN as peer capacity allows.
+Streams are queued in stream-id order.  Before the peer's SETTINGS, only one
+stream is sent (the first request still goes out with the preface, so a
+server that waits for client bytes before sending SETTINGS cannot deadlock);
+the rest wait for SETTINGS or for the first server frame."
+  (when (and (%h2-connection-ready-p conn)
+             (not (h2-conn-closed conn)))
+    (let ((pending nil))
+      (maphash (lambda (sid stream)
+                 (declare (ignore sid))
+                 (when (and (not (h2-stream-request-sent stream))
+                            (not (%h2-stream-stopped-p stream)))
+                   (push stream pending)))
+               (h2-conn-streams conn))
+      (setf pending (sort pending #'< :key #'h2-stream-stream-id))
+      (let ((sent-any nil))
+        (dolist (stream pending)
+          (when (or (h2-conn-closed conn)
+                    (not (%h2-connection-capacity-p conn))
+                    (%h2-stream-stopped-p stream))
+            (return))
+          (setf (h2-stream-request-sent stream) t)
+          (handler-case
+              (progn
+                (%send-request-head conn stream)
+                (setf sent-any t))
+            (error (e)
+              (setf (h2-stream-request-sent stream) nil)
+              (%h2-fail-connection conn e)
+              (return))))
+        ;; Once every newly admitted head is out, share the connection's
+        ;; send window fairly among their bodies (one DATA frame each turn).
+        (when (and sent-any (not (h2-conn-closed conn)))
+          (handler-case
+              (%flush-request-bodies conn)
+            (error (e) (%h2-fail-connection conn e))))))))
 
 (defun %h2-send-preface (conn)
   "Send the client preface, our SETTINGS, and the connection window update.
@@ -1152,6 +1332,7 @@ latency path."
                                      (follow-redirects nil) (max-redirects 0)
                                      (retries 0) raw-response-body
                                      (handle balkort.http1:*request-handle*)
+                                     close-on-sole-cancel
                                      proxy-url conn-host conn-port)
   "Send METHOD PATH to HOST:PORT over the already-open TLS CLIENT whose ALPN
 negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
@@ -1208,7 +1389,8 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
              timeout 0
              (lambda ()
                (unless (%h2-stream-stopped-p stream)
-                 (%h2-abandon-connection conn)
+                 (%h2-cancel-stream conn stream
+                                    :close-on-sole close-on-sole-cancel)
                  (when on-error
                    (funcall on-error
                             (make-condition 'simple-error
@@ -1216,7 +1398,16 @@ negotiated h2, and return a handler (EVENT ARGUMENT) for :DATA, :ERROR and
     (handler-case
         (progn
           (%h2-send-preface conn)
-          (%send-request conn stream))
+          (setf (h2-conn-preface-sent conn) t
+                (h2-conn-connecting conn) nil)
+          (%h2-pool-put conn)
+          (when handle
+            (let ((balkort.http1:*request-handle* handle))
+              (balkort.http1:note-request-abort
+               (lambda ()
+                 (%h2-cancel-stream conn stream
+                                    :close-on-sole close-on-sole-cancel)))))
+          (%h2-dispatch-pending conn))
       (error (e)
         (%h2-abandon-connection conn)
         (when on-error (funcall on-error e))))
@@ -1317,24 +1508,32 @@ handshake, redirects, retries and the response."
                  (let* ((pool-key (%h2-pool-key conn-host conn-port host port
                                                  use-tls verify server-name
                                                  ca-certificates proxy-url))
-                        (conn (or (%h2-pool-get pool-key owner)
-                                  (make-h2-conn
-                                   :host conn-host :port conn-port
-                                   :use-tls use-tls
-                                   :pool-key pool-key
-                                   :pool-owner owner
-                                   :forward-proxy-url
-                                   (and proxy-url (not use-tls) proxy-url)
-                                   :conn-state
-                                   (balkort.h2stream:make-http2-connection))))
-                        (new-connection (null (h2-conn-tcp-conn conn)))
+                        (found (%h2-select-connection pool-key owner))
+                        (new-connection (null found))
+                        (conn (or found
+                                  (let ((c (make-h2-conn
+                                            :host conn-host :port conn-port
+                                            :use-tls use-tls
+                                            :pool-key pool-key
+                                            :pool-owner owner
+                                            :forward-proxy-url
+                                            (and proxy-url (not use-tls)
+                                                 proxy-url)
+                                            :conn-state
+                                            (balkort.h2stream:make-http2-connection))))
+                                    (setf (h2-conn-connecting c) t)
+                                    (%h2-pool-put c)
+                                    c)))
+                        (pooled-established-p
+                          (and found (%h2-connection-ready-p found)))
                         (stream nil)
-                        (active-transport nil)
-                        (active-tls-p nil)
                         (connected-p nil))
                    (setf stream
                          (make-h2-stream
                           :stream-id (%alloc-stream-id conn)
+                          :send-window
+                          (balkort.h2stream:peer-initial-window-size
+                           (h2-conn-conn-state conn))
                           :status (list nil)
                           :response-body
                           (make-array 0 :element-type '(unsigned-byte 8)
@@ -1362,20 +1561,18 @@ handshake, redirects, retries and the response."
                                 ;; before any response byte arrived is stale:
                                 ;; resend once on a fresh connection, as
                                 ;; HTTP/1.1 does.
-                                ((and (not new-connection)
+                                ((and pooled-established-p
                                       (h2-conn-closed conn))
                                  (cl-pnet:timer-start
                                   0 0
                                   (lambda ()
                                     (unless (cancelled)
-                                      (%h2-abandon-connection conn)
                                       (recall :retries retries)))))
                                 ((plusp retries)
                                  (cl-pnet:timer-start
                                   1 0
                                   (lambda ()
                                     (unless (cancelled)
-                                      (%h2-abandon-connection conn)
                                       (recall :retries (1- retries))))))
                                 (t
                                  (%h2-state-fail state reason)))))
@@ -1411,33 +1608,18 @@ handshake, redirects, retries and the response."
                          stream)
                    (labels
                        ((close-active ()
-                          (when active-transport
-                            (let ((transport active-transport)
-                                  (tls-p active-tls-p))
-                              (setf active-transport nil active-tls-p nil)
-                              (if tls-p
-                                  (ignore-errors
-                                    (cl-pnet-tls-client:tls-client-close
-                                     transport))
-                                  (ignore-errors
-                                    (cl-pnet:close-connection transport))))))
-                        (send-request ()
-                          (unless (cancelled)
+                          (%h2-close-transport conn))
+                        (begin-connection ()
+                          (unless (h2-conn-closed conn)
                             (handler-case
                                 (progn
                                   (%h2-send-preface conn)
-                                  (%send-request conn stream))
+                                  (setf (h2-conn-preface-sent conn) t
+                                        (h2-conn-connecting conn) nil)
+                                  (%h2-pool-put conn)
+                                  (%h2-dispatch-pending conn))
                               (error (e)
-                                (%h2-state-fail state e)
-                                (ignore-errors
-                                  (%h2-abandon-connection conn))))))
-                        (send-on-pooled ()
-                          (unless (cancelled)
-                            (handler-case (%send-request conn stream)
-                              (error (e)
-                                (%h2-state-fail state e)
-                                (ignore-errors
-                                  (%h2-abandon-connection conn))))))
+                                (%h2-fail-connection conn e)))))
                         (retry-next-address ()
                           (when (and connect-addresses (not (cancelled)))
                             (%h2-abandon-connection conn)
@@ -1450,46 +1632,41 @@ handshake, redirects, retries and the response."
                                   :connect-addresses (rest connect-addresses)
                                   :retries retries))))))
                         (retry-or-fail (reason)
-                          (setf active-transport nil active-tls-p nil)
-                          (cond
-                            ((and connect-addresses
-                                  (not connected-p)
-                                  (not (cancelled)))
-                             (retry-next-address))
-                            ((and (plusp retries)
-                                  (%retryable-method-p method)
-                                  (not (cancelled))
-                                  (not (car (h2-stream-status stream)))
-                                  (not (car (h2-stream-headers-delivered stream)))
-                                  (<= (hash-table-count
-                                       (h2-conn-streams conn))
-                                      1))
-                             (%h2-abandon-connection conn)
-                             (cl-pnet:timer-start
-                              1 0
-                              (lambda ()
-                                (unless (cancelled)
-                                  (recall :retries (1- retries))))))
-                            (t (%h2-fail-connection conn reason))))
+                          (unless (h2-conn-closed conn)
+                            (cond
+                              ((and connect-addresses
+                                    (not connected-p)
+                                    (not (cancelled))
+                                    (<= (hash-table-count
+                                         (h2-conn-streams conn))
+                                        1))
+                               (retry-next-address))
+                              ((and (plusp retries)
+                                    (%retryable-method-p method)
+                                    (not (cancelled))
+                                    (not (car (h2-stream-status stream)))
+                                    (not (car (h2-stream-headers-delivered
+                                               stream)))
+                                    (<= (hash-table-count
+                                         (h2-conn-streams conn))
+                                        1))
+                               (%h2-abandon-connection conn)
+                               (cl-pnet:timer-start
+                                1 0
+                                (lambda ()
+                                  (unless (cancelled)
+                                    (recall :retries (1- retries))))))
+                              (t (%h2-fail-connection conn reason)))))
                         (on-tls-open (c alpn)
-                          (setf (h2-conn-tcp-conn conn) c
-                                active-transport nil
-                                active-tls-p nil)
+                          (%h2-clear-pending conn c)
                           (cond
                             ((h2-conn-closed conn)
                              (ignore-errors
                                (cl-pnet-tls-client:tls-client-close c)))
                             ((equal alpn "h2")
-                             (setf connected-p t)
-                             (unless (cancelled)
-                               (handler-case
-                                   (progn
-                                     (%h2-send-preface conn)
-                                     (%send-request conn stream))
-                                 (error (e)
-                                   (%h2-state-fail state e)
-                                   (ignore-errors
-                                     (%h2-abandon-connection conn))))))
+                             (setf (h2-conn-tcp-conn conn) c
+                                   connected-p t)
+                             (begin-connection))
                             (t
                              (%h2-fail-connection
                               conn
@@ -1521,9 +1698,10 @@ handshake, redirects, retries and the response."
                              nil)
                            :on-error
                            (lambda (c e)
-                             (declare (ignore c))
+                             (%h2-clear-pending conn c)
                              (setf (h2-conn-tcp-conn conn) nil)
-                             (retry-or-fail e))
+                             (unless (h2-conn-closed conn)
+                               (retry-or-fail e)))
                            :on-close
                            (lambda (c r)
                              (declare (ignore c r))
@@ -1539,7 +1717,9 @@ handshake, redirects, retries and the response."
                                   (apply
                                    #'cl-pnet-tls-client:make-tls-client-on-connection
                                    tcp (tls-callbacks)))
-                            (setf active-transport tls active-tls-p t)
+                            (unless (or (h2-conn-closed conn)
+                                        (h2-conn-tcp-conn conn))
+                              (%h2-set-pending conn tls t))
                             tls))
                         (connect-direct-tls ()
                           (let ((tls nil))
@@ -1548,7 +1728,9 @@ handshake, redirects, retries and the response."
                                    #'cl-pnet-tls-client:make-tls-client
                                    (or connect-address host) port
                                    (tls-callbacks)))
-                            (setf active-transport tls active-tls-p t)
+                            (unless (or (h2-conn-closed conn)
+                                        (h2-conn-tcp-conn conn))
+                              (%h2-set-pending conn tls t))
                             tls))
                         (connect-tcp (host-to-connect port-to-connect
                                                        on-connect on-error)
@@ -1560,28 +1742,19 @@ handshake, redirects, retries and the response."
                                    :on-connect
                                    (lambda (c)
                                      (setf connecting nil)
-                                     (when (eql active-transport c)
-                                       (setf active-transport nil
-                                             active-tls-p nil))
+                                     (%h2-clear-pending conn pending)
                                      (funcall on-connect c))
                                    :on-error
                                    (lambda (e)
                                      (setf connecting nil)
-                                     (when (eql active-transport pending)
-                                       (setf active-transport nil
-                                             active-tls-p nil))
+                                     (%h2-clear-pending conn pending)
                                      (funcall on-error e))))
                             (when connecting
-                              (cond
-                                ((cancelled)
-                                 (setf active-transport nil
-                                       active-tls-p nil)
-                                 (when pending
-                                   (ignore-errors
-                                     (cl-pnet:close-connection pending))))
-                                (t
-                                 (setf active-transport pending
-                                       active-tls-p nil))))))
+                              (if (h2-conn-closed conn)
+                                  (when pending
+                                    (ignore-errors
+                                      (cl-pnet:close-connection pending)))
+                                  (%h2-set-pending conn pending nil)))))
                         ;; The CONNECT-TCP calls below are deliberately not
                         ;; in tail position.  SBCL 2.6.9's assignment
                         ;; conversion otherwise removes the surrounding
@@ -1593,27 +1766,17 @@ handshake, redirects, retries and the response."
                             (connect-tcp
                              host-to-connect port-to-connect
                              (lambda (c)
-                               (if (or (h2-conn-closed conn) (cancelled))
+                               (if (h2-conn-closed conn)
                                    (ignore-errors
                                      (cl-pnet:close-connection c))
                                    (progn
                                      (setf (h2-conn-tcp-conn conn) c
-                                           active-transport nil
-                                           active-tls-p nil
                                            connected-p t)
-                                     (unless (cancelled)
-                                       (handler-case
-                                           (progn
-                                             (%h2-send-preface conn)
-                                             (%send-request conn stream))
-                                         (error (e)
-                                           (%h2-state-fail state e)
-                                           (ignore-errors
-                                             (%h2-abandon-connection conn)))))
                                      (cl-pnet:tcp-read
                                       c
                                       (lambda (data)
-                                        (%conn-read-data conn data))))))
+                                        (%conn-read-data conn data)))
+                                     (begin-connection))))
                              (lambda (e) (retry-or-fail e)))
                             nil))
                         (connect-proxy-tls ()
@@ -1621,30 +1784,26 @@ handshake, redirects, retries and the response."
                             (connect-tcp
                              (or connect-address conn-host) conn-port
                              (lambda (c)
-                               (if (or (h2-conn-closed conn) (cancelled))
+                               (if (h2-conn-closed conn)
                                    (ignore-errors
                                      (cl-pnet:close-connection c))
                                    (progn
-                                     (setf active-transport c
-                                           active-tls-p nil)
+                                     (%h2-set-pending conn c nil)
                                      (balkort.http1::proxy-connect-on-connection
                                       c proxy-url host port
                                       (lambda (connection)
                                         (declare (ignore connection))
-                                        (if (or (h2-conn-closed conn)
-                                                (cancelled))
+                                        (if (h2-conn-closed conn)
                                             (close-active)
                                             (handler-case
                                                 (connect-tls-over c)
                                               (error (e)
-                                                (setf active-transport nil
-                                                      active-tls-p nil)
+                                                (%h2-clear-pending conn c)
                                                 (ignore-errors
                                                   (cl-pnet:close-connection c))
                                                 (retry-or-fail e)))))
                                       (lambda (reason)
-                                        (setf active-transport nil
-                                              active-tls-p nil)
+                                        (%h2-clear-pending conn c)
                                         (retry-or-fail reason))))))
                              (lambda (e) (retry-or-fail e)))
                             nil)))
@@ -1652,23 +1811,22 @@ handshake, redirects, retries and the response."
                            (lambda ()
                              (setf (h2-request-state-settled state) t)
                              (%h2-state-stop-timer state)
-                             (%h2-cancel-stream conn stream)
-                             (close-active))
+                             (%h2-cancel-stream conn stream))
                            (h2-request-state-abandon state)
                            (lambda ()
-                             (close-active)
-                             (%h2-abandon-connection conn)))
+                             (%h2-cancel-stream conn stream)))
                      (when handle
                        (let ((balkort.http1:*request-handle* handle))
                          (balkort.http1:note-request-abort
                           (lambda ()
                             (setf (h2-request-state-settled state) t)
                             (%h2-state-stop-timer state)
-                            (%h2-cancel-stream conn stream)
-                            (close-active)))))
+                            (%h2-cancel-stream conn stream)))))
                      (cond
                        ((car (h2-stream-delivered stream)) nil)
-                       ((not new-connection) (send-on-pooled))
+                       ((not new-connection)
+                        (when (%h2-connection-ready-p conn)
+                          (%h2-dispatch-pending conn)))
                        ((and proxy-url use-tls)
                         (connect-proxy-tls))
                        (proxy-url

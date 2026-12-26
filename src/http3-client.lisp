@@ -21,7 +21,7 @@ connection-specific fields (see BALKORT.HTTP2::REQUEST-FIELDS)."
                                  ca-certificates connect-address resolver
                                  (handle balkort.http1:*request-handle*)
                                  (follow-redirects t) (max-redirects 5)
-                                 raw-response-body)
+                                 handshake-timeout raw-response-body)
   "Send an HTTP/3 request asynchronously.
 
 ON-RESPONSE is called as (STATUS HEADERS BODY TRAILERS); BODY is a latin-1
@@ -35,7 +35,8 @@ connection failure before that point did not deliver the request anywhere.
 ON-ERROR gets a reason. Returns T when the request was started, NIL when the
 request could not be started (including a cancelled HANDLE). The QUIC
 handshake is polled on a short repeating timer, so the event loop must be
-running.
+running. HANDSHAKE-TIMEOUT, when given, bounds the QUIC handshake alone and
+reports :HANDSHAKE-TIMEOUT before the request is sent if it is incomplete.
 
 FOLLOW-REDIRECTS (default T) follows 301/302/303/307/308 responses up to
 MAX-REDIRECTS hops, using the shared redirect policy of BALKORT.URL. A
@@ -94,6 +95,7 @@ the response."
                            (h3-state nil)
                            (stream-id nil)
                            (poll-timer nil)
+                           (handshake-timer nil)
                            (redirect-response-p nil)
                            (token (list :exchange)))
                        (labels ((current-p ()
@@ -103,11 +105,18 @@ the response."
                                   (and handle
                                        (balkort.http1:request-handle-cancelled
                                         handle)))
+                                (stop-handshake-timer ()
+                                  (when handshake-timer
+                                    (let ((timer handshake-timer))
+                                      (setf handshake-timer nil)
+                                      (ignore-errors
+                                        (cl-pnet:timer-stop timer)))))
                                 (close-exchange ()
                                   (when poll-timer
                                     (ignore-errors
                                       (cl-pnet:timer-stop poll-timer))
                                     (setf poll-timer nil))
+                                  (stop-handshake-timer)
                                   (when connection
                                     (let ((conn connection))
                                       (setf connection nil)
@@ -139,6 +148,7 @@ the response."
                                     (error (e) (finish on-error e))))
                                 (send ()
                                   (unless (or finished (not (current-p)))
+                                    (stop-handshake-timer)
                                     (when poll-timer
                                       (ignore-errors
                                         (cl-pnet:timer-stop poll-timer))
@@ -318,6 +328,22 @@ the response."
                                               (setf poll-timer
                                                     (cl-pnet:timer-start
                                                      0.01 0.01 #'poll))
+                                              (when (and handshake-timeout
+                                                         (plusp handshake-timeout))
+                                                (setf handshake-timer
+                                                      (cl-pnet:timer-start
+                                                       handshake-timeout 0
+                                                       (lambda ()
+                                                         (when (and handshake-timer
+                                                                    (current-p)
+                                                                    (not finished))
+                                                           (setf handshake-timer nil)
+                                                           (unless (member
+                                                                    (cl-pnet-quic:quic-connection-state
+                                                                     connection)
+                                                                    '(:1rtt :confirmed))
+                                                             (finish on-error
+                                                                     :handshake-timeout)))))))
                                               t)))))))))
                          (setf current-token token
                                abort-exchange
