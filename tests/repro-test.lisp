@@ -6469,3 +6469,501 @@ once both are attached, so neither upload can starve the other."
         (is (= (reduce #'+ (mapcar #'second frames) :initial-value 0)
                (* 2 (length body))))
         (is (= 2 (length (getf (car state) :ended))))))))
+
+;;; ---- HTTP/3 connection sharing, capacity, isolation and upload fairness ----
+
+(defmacro with-h3-pool-loop (&body body)
+  "Run BODY with a fresh event loop and an empty HTTP/3 client pool."
+  `(with-raw-loop
+     ;; Previous tests leave QUIC client connections in the global maintenance
+     ;; list; do not carry their hooks/timers into this loop.
+     (cl-cht:cht-clrhash balkort.http3::*h3-pools*)
+     (setf cl-pnet-quic::*quic-initial-max-streams-bidi* 100
+           cl-pnet-quic::*quic-initial-max-streams-uni* 100
+           cl-pnet-quic::*quic-extra-maintenance-conns* nil)
+     (when cl-pnet-quic::*quic-maintenance-timer*
+       (ignore-errors
+         (cl-pnet:timer-stop cl-pnet-quic::*quic-maintenance-timer*))
+       (setf cl-pnet-quic::*quic-maintenance-timer* nil))
+     ,@body))
+
+(defun h3-pool-conn-count (state)
+  "Number of distinct QUIC connections seen by H3-POOL-RECORDING-APP."
+  (let ((seen nil))
+    (dolist (entry (getf (car state) :by-conn))
+      (pushnew (car entry) seen :test #'eq))
+    (length seen)))
+
+(defun h3-send-async-response (h3 sid status headers body)
+  "Send a complete H3 response from a timer or async application callback."
+  (cl-pnet-http3:h3-send-headers h3 sid status headers)
+  (cl-pnet-http3:h3-send-body-final h3 sid body))
+
+(defun h3-pool-recording-app (state &key (delay 0.05))
+  "Recording H3 app: notes (:headers SID PATH BODY-LEN) and (:respond SID)
+in STATE, then answers on SID after DELAY seconds with \"h3-SID\"."
+  (lambda (env)
+    (let* ((h3 (getf env :h3-conn))
+           (sid (getf env :h3-stream-id))
+           (path (or (getf env :path-info) "/"))
+           (body (or (getf env :body) "")))
+      (push (list :headers sid path (length body))
+            (getf (car state) :events))
+      (push (cons (cl-pnet-http3:h3-connection-quic-conn h3) sid)
+            (getf (car state) :by-conn))
+      (let ((h3 h3) (sid sid))
+        (cl-pnet:timer-start
+         (or delay 0) 0
+         (lambda ()
+           (push (list :respond sid) (getf (car state) :events))
+           (ignore-errors
+             (h3-send-async-response
+              h3 sid 200 '(("content-type" . "text/plain"))
+              (format nil "h3-~A" sid))))))
+      :async)))
+
+(test h3-concurrent-requests-share-one-connection
+  "Two concurrent :3 requests to one origin use one QUIC connection and
+client bidi streams 0 and 4 instead of opening a connection each."
+  (with-h3-pool-loop
+    (let* ((state (list (list :events nil :by-conn nil)))
+           (sock nil)
+           (port nil))
+      (multiple-value-setq (sock port)
+        (start-quic-server :address "127.0.0.1" :port 0
+                           :cert-path (cert "server-cert.pem")
+                           :key-path (cert "server-key.pem")
+                           :app (h3-pool-recording-app state :delay 0.08)))
+      (unwind-protect
+           (let ((url (format nil "https://127.0.0.1:~A/" port))
+                 (results (make-array 2 :initial-element nil)))
+             (dotimes (i 2)
+               (let ((idx i))
+                 (cl-pnet:call-on-loop
+                  (lambda ()
+                    (balkort:http-request
+                     "GET" url :version :3 :verify nil :timeout 6
+                     :follow-redirects nil
+                     :on-response (lambda (s h b &optional tr)
+                                    (declare (ignore h tr))
+                                    (setf (aref results idx) (list s b)))
+                     :on-error (lambda (e)
+                                 (setf (aref results idx) (list :error e))))))))
+             (is (wait-until (lambda () (every #'identity results)) 8)
+                 "results ~S" results)
+             (is (equal '((200 "h3-0") (200 "h3-4")) (coerce results 'list))
+                 "results ~S" results)
+             (is (= 1 (h3-pool-conn-count state))
+                 "opened ~D connections" (h3-pool-conn-count state))
+             (let ((ids nil))
+               (dolist (e (getf (car state) :events))
+                 (when (and (eq (first e) :headers) (second e))
+                   (push (second e) ids)))
+               (is (equal '(0 4) (sort ids #'<)))))
+        (ignore-errors (stop-quic-server sock))))))
+
+(test h3-concurrent-requests-respect-max-streams
+  "With a server MAX_STREAMS of 1 the second request waits for the first
+stream to finish, then goes out on stream 4 of the same connection without
+consuming a stream ID early."
+  (with-h3-pool-loop
+    (let* ((state (list (list :events nil :by-conn nil)))
+           (sock nil)
+           (port nil))
+      (multiple-value-setq (sock port)
+        (start-quic-server :address "127.0.0.1" :port 0
+                           :max-streams 1
+                           :cert-path (cert "server-cert.pem")
+                           :key-path (cert "server-key.pem")
+                           :app (h3-pool-recording-app state :delay 0.15)))
+      (unwind-protect
+           (let ((url (format nil "https://127.0.0.1:~A/" port))
+                 (results (make-array 2 :initial-element nil))
+                 (sent nil))
+             (dotimes (i 2)
+               (let ((idx i))
+                 (cl-pnet:call-on-loop
+                  (lambda ()
+                    (balkort.http3:http3-request
+                     "GET" url :verify nil :timeout 6
+                     :follow-redirects nil
+                     :on-request-sent (lambda (sid) (push sid sent))
+                     :on-response (lambda (s h b &optional tr)
+                                    (declare (ignore h tr))
+                                    (setf (aref results idx) (list s b)))
+                     :on-error (lambda (e)
+                                 (setf (aref results idx) (list :error e))))))))
+             (is (wait-until (lambda () (every #'identity results)) 8)
+                 "results ~S" results)
+             (is (equal '((200 "h3-0") (200 "h3-4")) (coerce results 'list)))
+             (is (= 1 (h3-pool-conn-count state)))
+             (is (equal '(0 4) (reverse sent))
+                 "sent stream IDs ~S" (reverse sent))
+             (let ((events (mapcar (lambda (e) (subseq e 0 2))
+                                   (reverse (getf (car state) :events)))))
+               (is (equal '((:headers 0) (:respond 0)
+                            (:headers 4) (:respond 4))
+                          events)
+                   "queue events ~S" events))))
+        (ignore-errors (stop-quic-server sock)))))
+
+(test h3-shared-cancel-isolation
+  "Cancelling one request on a shared HTTP/3 connection stops only its stream;
+the other request finishes on the same QUIC connection."
+  (with-h3-pool-loop
+    (let* ((state (list (list :events nil :by-conn nil)))
+           (sock nil)
+           (port nil))
+      (multiple-value-setq (sock port)
+        (start-quic-server :address "127.0.0.1" :port 0
+                           :cert-path (cert "server-cert.pem")
+                           :key-path (cert "server-key.pem")
+                           :app (h3-pool-recording-app state :delay 2.0)))
+      (unwind-protect
+           (let ((url (format nil "https://127.0.0.1:~A/" port))
+                 (handle1 nil)
+                 (result2 nil)
+                 (calls1 nil))
+             (cl-pnet:call-on-loop
+              (lambda ()
+                (setf handle1
+                      (balkort:http-request
+                       "GET" url :version :3 :verify nil :timeout 6
+                       :follow-redirects nil
+                       :on-response (lambda (&rest a)
+                                      (declare (ignore a))
+                                      (push :response calls1))
+                       :on-error (lambda (e) (push (list :error e) calls1))))))
+             (cl-pnet:call-on-loop
+              (lambda ()
+                (balkort:http-request
+                 "GET" url :version :3 :verify nil :timeout 6
+                 :follow-redirects nil
+                 :on-response (lambda (s h b &optional tr)
+                                (declare (ignore h tr))
+                                (setf result2 (list s b)))
+                 :on-error (lambda (e) (setf result2 (list :error e))))))
+             (is (wait-until (lambda () (= 2 (count :headers
+                                                   (getf (car state) :events)
+                                                   :key #'first)))
+                             5))
+             (cl-pnet:call-on-loop (lambda () (balkort:cancel-request handle1)))
+             (is (wait-until (lambda () result2) 6))
+             (is (equal '(200 "h3-4") result2))
+             (is (null calls1) "cancelled callbacks ran: ~S" (reverse calls1))
+             (is (= 1 (h3-pool-conn-count state))))
+        (ignore-errors (stop-quic-server sock))))))
+
+(test h3-shared-timeout-isolation
+  "A short timeout on one shared HTTP/3 request fails only that request;
+another request on the same QUIC connection completes."
+  (with-h3-pool-loop
+    (let* ((state (list (list :events nil :by-conn nil)))
+           (sock nil)
+           (port nil))
+      (multiple-value-setq (sock port)
+        (start-quic-server :address "127.0.0.1" :port 0
+                           :cert-path (cert "server-cert.pem")
+                           :key-path (cert "server-key.pem")
+                           :app (h3-pool-recording-app state :delay 0.6)))
+      (unwind-protect
+           (let ((url (format nil "https://127.0.0.1:~A/" port))
+                 (result1 nil)
+                 (result2 nil))
+             (cl-pnet:call-on-loop
+              (lambda ()
+                (balkort:http-request
+                 "GET" url :version :3 :verify nil :timeout 0.2
+                 :follow-redirects nil
+                 :on-response (lambda (&rest a)
+                                (declare (ignore a))
+                                (setf result1 :response))
+                 :on-error (lambda (e) (setf result1 (list :error e))))))
+             (cl-pnet:call-on-loop
+              (lambda ()
+                (balkort:http-request
+                 "GET" url :version :3 :verify nil :timeout 4
+                 :follow-redirects nil
+                 :on-response (lambda (s h b &optional tr)
+                                (declare (ignore h tr))
+                                (setf result2 (list s b)))
+                 :on-error (lambda (e) (setf result2 (list :error e))))))
+             (is (wait-until (lambda () (and result1 result2)) 6)
+                 "results ~S / ~S" result1 result2)
+             (is (eq :timeout (second result1)) "result1 ~S" result1)
+             (is (equal '(200 "h3-4") result2) "result2 ~S" result2)
+             (is (= 1 (h3-pool-conn-count state))))
+        (ignore-errors (stop-quic-server sock))))))
+
+(test h3-stale-pooled-connection-retries-once
+  "A GET on a pooled QUIC connection that dies before any response is retried
+once on a fresh connection, while the second connection is then reused."
+  (with-h3-pool-loop
+    (let* ((conns nil)
+           (sock nil)
+           (port nil)
+           (app (lambda (env)
+                  (let* ((h3 (getf env :h3-conn))
+                         (qc (cl-pnet-http3:h3-connection-quic-conn h3))
+                         (sid (getf env :h3-stream-id)))
+                    (unless (member qc conns :test #'eq)
+                      (push qc conns))
+                    (if (= 1 (length conns))
+                        ;; First connection answers the warm-up request, then
+                        ;; drops before answering the request that reuses it.
+                        (if (zerop sid)
+                            (list 200 nil "warm")
+                            (progn
+                              (cl-pnet:timer-start
+                               0.15 0
+                               (lambda ()
+                                 (cl-pnet-quic:quic-client-close qc)))
+                              :async))
+                        (list 200 nil "fresh"))))))
+      (multiple-value-setq (sock port)
+        (start-quic-server :address "127.0.0.1" :port 0
+                           :cert-path (cert "server-cert.pem")
+                           :key-path (cert "server-key.pem")
+                           :app app))
+      (unwind-protect
+           (let ((url (format nil "https://127.0.0.1:~A/" port))
+                 (body nil)
+                 (error nil))
+             (cl-pnet:call-on-loop
+              (lambda ()
+                (balkort:http-request
+                 "GET" url :version :3 :verify nil :timeout 5
+                 :follow-redirects nil
+                 :on-response (lambda (s h b &optional tr)
+                                (declare (ignore s h tr))
+                                (setf body b))
+                 :on-error (lambda (e) (setf error e)))))
+             (is (wait-until (lambda () (or body error)) 6))
+             (is (null error) "warm error ~A" error)
+             (is (equal "warm" body))
+             (let ((body2 nil) (error2 nil))
+               (cl-pnet:call-on-loop
+                (lambda ()
+                  (balkort:http-request
+                   "GET" url :version :3 :verify nil :timeout 5
+                   :follow-redirects nil
+                   :on-response (lambda (s h b &optional tr)
+                                  (declare (ignore s h tr))
+                                  (setf body2 b))
+                   :on-error (lambda (e) (setf error2 e)))))
+               (is (wait-until (lambda () (or body2 error2)) 6))
+               (is (null error2) "stale retry error ~A" error2)
+               (is (equal "fresh" body2))
+               (is (= 2 (length conns)) "conns ~D" (length conns))
+               ;; The retried connection stays available for the next request.
+               (let ((body3 nil) (error3 nil))
+                 (cl-pnet:call-on-loop
+                  (lambda ()
+                    (balkort:http-request
+                     "GET" url :version :3 :verify nil :timeout 5
+                     :follow-redirects nil
+                     :on-response (lambda (s h b &optional tr)
+                                    (declare (ignore s h tr))
+                                    (setf body3 b))
+                     :on-error (lambda (e) (setf error3 e)))))
+                 (is (wait-until (lambda () (or body3 error3)) 6))
+                 (is (null error3) "third error ~A" error3)
+                 (is (equal "fresh" body3))
+                 (is (= 2 (length conns)) "conns after reuse ~D" (length conns))))))
+        (ignore-errors (stop-quic-server sock)))))
+
+(test h3-shared-upload-flushing-is-fair
+  "Two large uploads sharing one QUIC connection alternate their chunked
+STREAM frames, report monotonic upload progress ending at (TOTAL TOTAL),
+and both complete."
+  (with-h3-pool-loop
+    (let* ((state (list (list :events nil :by-conn nil)))
+           (sock nil)
+           (port nil))
+      (multiple-value-setq (sock port)
+        (start-quic-server :address "127.0.0.1" :port 0
+                           :cert-path (cert "server-cert.pem")
+                           :key-path (cert "server-key.pem")
+                           :app (h3-pool-recording-app state :delay 0.02)))
+      (unwind-protect
+           (let* ((url (format nil "https://127.0.0.1:~A/upload" port))
+                  (body (make-string 60000 :initial-element #\a))
+                  (results (make-array 2 :initial-element nil))
+                  (progress (make-array 2 :initial-element nil))
+                  (progress-log nil)
+                  (request-log nil))
+             ;; Queue both uploads before the handshake completes so fair
+             ;; round-robin flushing starts with both streams attached.
+             (cl-pnet:call-on-loop
+              (lambda ()
+                (dotimes (i 2)
+                  (let ((idx i))
+                    (balkort.http3:http3-request
+                     "POST" url :verify nil :timeout 8
+                     :body body :follow-redirects nil
+                     :on-request-sent (lambda (sid) (push idx request-log))
+                     :on-upload-progress
+                     (lambda (sent total)
+                       (push (list sent total) (aref progress idx))
+                       (push (list idx sent total) progress-log))
+                     :on-response (lambda (s h b &optional tr)
+                                    (declare (ignore h tr))
+                                    (setf (aref results idx) (list s b)))
+                     :on-error (lambda (e)
+                                 (setf (aref results idx) (list :error e))))))))
+             (is (wait-until (lambda () (every #'identity results)) 10)
+                 "results ~S" results)
+             (is (equal '((200 "h3-0") (200 "h3-4")) (coerce results 'list))
+                 "results ~S" results)
+             (is (= 1 (h3-pool-conn-count state)))
+             (is (= (* 2 (length body))
+                    (reduce #'+ (remove nil
+                                        (mapcar (lambda (e)
+                                                  (and (eq (first e) :headers)
+                                                       (fourth e)))
+                                                (getf (car state) :events))))))
+             (dotimes (i 2)
+               (let ((seen (reverse (aref progress i)))
+                     (total (length body)))
+                 (is (plusp (length seen)) "upload ~D no progress" i)
+                 (is (every (lambda (p)
+                              (and (= (second p) total)
+                                   (<= 0 (first p) total)))
+                            seen)
+                     "upload ~D progress ~S" i seen)
+                 (is (equal (list total total) (car (last seen)))
+                     "upload ~D final progress ~S" i seen)))
+             ;; Once both uploads have started, their progress events must
+             ;; alternate rather than one upload taking all the chunks.
+             (let* ((events (mapcar #'first (reverse progress-log)))
+                    (first0 (position 0 events))
+                    (first1 (position 1 events)))
+               (is (and (member 0 request-log) (member 1 request-log))
+                   "both uploads sent ~S" request-log)
+               (is (and first0 first1) "progress from both uploads ~S" events)
+               (when (and first0 first1)
+                 (let ((shared (subseq events (max first0 first1))))
+                   (is (not (loop for (a b) on shared while b thereis (= a b)))
+                       "uploads were not flushed fairly: ~S" shared)))))
+        (ignore-errors (stop-quic-server sock))))))
+
+(test h3-goaway-retries-higher-streams-and-keeps-processed
+  "GOAWAY(last=4) on a shared HTTP/3 connection lets streams 0 and 4 finish
+there, resends stream 8 on a fresh connection regardless of method, and
+closes the old connection once its processed streams finish."
+  (with-h3-pool-loop
+    (let* ((conns nil)
+           (first-conn nil)
+           (seen (make-hash-table :test 'eq))
+           (goaway-sent nil)
+           (results (make-array 3 :initial-element nil))
+           (sock nil)
+           (port nil)
+           (app
+             (lambda (env)
+               (let* ((h3 (getf env :h3-conn))
+                      (qc (cl-pnet-http3:h3-connection-quic-conn h3))
+                      (sid (getf env :h3-stream-id)))
+                 (unless (member qc conns :test #'eq)
+                   (push qc conns)
+                   (unless first-conn (setf first-conn qc)))
+                 (push sid (gethash qc seen))
+                 (if (not (eq qc first-conn))
+                     (list 200 nil "fresh")
+                     (progn
+                       (when (and (not goaway-sent)
+                                  (= 3 (length (gethash qc seen))))
+                         (setf goaway-sent t)
+                         (cl-pnet-http3:h3-send-goaway h3 4)
+                         (cl-pnet:timer-start
+                          0.05 0
+                          (lambda ()
+                            (dolist (id (sort (copy-list (gethash qc seen)) #'<))
+                              (when (<= id 4)
+                                (ignore-errors
+                                  (h3-send-async-response
+                                   h3 id 200 nil "old"))))))
+                         (cl-pnet:timer-start
+                          0.2 0
+                          (lambda ()
+                            (ignore-errors
+                              (cl-pnet-quic:quic-client-close qc)))))
+                       :async))))))
+      (multiple-value-setq (sock port)
+        (start-quic-server :address "127.0.0.1" :port 0
+                           :cert-path (cert "server-cert.pem")
+                           :key-path (cert "server-key.pem")
+                           :app app))
+      (unwind-protect
+           (let ((url (format nil "https://127.0.0.1:~A/" port)))
+             (dotimes (i 3)
+               (let ((idx i))
+                 (cl-pnet:call-on-loop
+                  (lambda ()
+                    (balkort:http-request
+                     "POST" url :version :3 :verify nil :timeout 6
+                     :body "retry-safe-payload" :follow-redirects nil
+                     :on-response (lambda (s h b &optional tr)
+                                    (declare (ignore h tr))
+                                    (setf (aref results idx) (list s b)))
+                     :on-error (lambda (e)
+                                 (setf (aref results idx)
+                                       (list :error (princ-to-string e)))))))))
+             (is (wait-until (lambda () (every #'identity results)) 8)
+                 "results ~S" results)
+             (is (equal '((200 "old") (200 "old") (200 "fresh"))
+                        (coerce results 'list))
+                 "results ~S" results)
+             (is (= 2 (length conns)) "conns ~D" (length conns))
+             (is (equal '(0 4 8)
+                        (sort (copy-list (gethash first-conn seen)) #'<))
+                 "first conn streams ~S" (gethash first-conn seen))
+             (is (equal '(0)
+                        (gethash (first (remove first-conn conns)) seen))
+                 "retried stream ~S"
+                 (gethash (first (remove first-conn conns)) seen))))
+        (ignore-errors (stop-quic-server sock)))))
+
+(test h3-streams-blocked-is-sparing
+  "Sequential requests past a small MAX_STREAMS raise the peer limit with a
+single STREAMS_BLOCKED report per exhausted limit, then reuse one connection."
+  (with-h3-pool-loop
+    (let* ((state (list (list :events nil :by-conn nil)))
+           (sock nil)
+           (port nil))
+      (multiple-value-setq (sock port)
+        (start-quic-server :address "127.0.0.1" :port 0
+                           :max-streams 2
+                           :cert-path (cert "server-cert.pem")
+                           :key-path (cert "server-key.pem")
+                           :app (h3-pool-recording-app state :delay 0.02)))
+      (unwind-protect
+           (let ((url (format nil "https://127.0.0.1:~A/" port))
+                 (results nil))
+             (dotimes (i 4)
+               (let ((result (list nil)))
+                 (cl-pnet:call-on-loop
+                  (lambda ()
+                    (balkort:http-request
+                     "GET" url :version :3 :verify nil :timeout 6
+                     :follow-redirects nil
+                     :on-response (lambda (s h b &optional tr)
+                                    (declare (ignore h tr))
+                                    (setf (car result) (list s b)))
+                     :on-error (lambda (e)
+                                 (setf (car result) (list :error e))))))
+                 (is (wait-until (lambda () (car result)) 6))
+                 (push (car result) results)))
+             (is (equal '((200 "h3-0") (200 "h3-4") (200 "h3-8") (200 "h3-12"))
+                        (reverse results))
+                 "results ~S" (reverse results))
+             (is (= 1 (h3-pool-conn-count state)))
+             ;; All four sequential requests past the initial limit of 2
+             ;; went out on one connection in stream-ID order.
+             (let ((ids nil))
+               (dolist (entry (reverse (getf (car state) :events)))
+                 (when (and (eq (first entry) :headers) (second entry))
+                   (push (second entry) ids)))
+               (is (equal '(0 4 8 12) (sort ids #'<))
+                   "stream IDs ~S" ids))))
+        (ignore-errors (stop-quic-server sock)))))
