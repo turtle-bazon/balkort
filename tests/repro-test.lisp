@@ -6691,7 +6691,16 @@ another request on the same QUIC connection completes."
              (is (wait-until (lambda () (and result1 result2)) 6)
                  "results ~S / ~S" result1 result2)
              (is (eq :timeout (second result1)) "result1 ~S" result1)
-             (is (equal '(200 "h3-4") result2) "result2 ~S" result2)
+             ;; The short timeout may fire before the first request reaches a
+             ;; stream on a slow Lisp, so the surviving request's stream ID
+             ;; depends on scheduling.  What matters is that it gets a valid
+             ;; response on the one shared connection.
+             (is (and (consp result2)
+                      (= 200 (first result2))
+                      (typep (second result2) 'string)
+                      (loop for digit across (subseq (second result2) 3)
+                            always (digit-char-p digit)))
+                 "result2 ~S (h3-pool-recording-app answers \"h3-SID\")" result2)
              (is (= 1 (h3-pool-conn-count state))))
         (ignore-errors (stop-quic-server sock))))))
 
