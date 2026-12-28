@@ -29,6 +29,7 @@ connection-specific fields (see BALKORT.HTTP2::REQUEST-FIELDS)."
   deadline
   timer
   owner
+  current-stream
   (settled nil)
   on-response
   on-error
@@ -189,6 +190,11 @@ queued request waits for.  NIL means the caller must open a new one."
   (let ((handle (h3-request-state-handle state)))
     (when handle
       (setf (balkort.http1::request-handle-abort handle) nil))))
+
+(defun %h3-state-current-stream (state)
+  "Return the one-cell current-stream slot shared by all attempts of STATE."
+  (or (h3-request-state-current-stream state)
+      (setf (h3-request-state-current-stream state) (list nil))))
 
 (defun %h3-state-settle (state)
   "The request is over: stop its deadline and release its abort once."
@@ -484,6 +490,23 @@ so a large upload cannot starve another sharing the connection."
         (unless sent (return)))))
   nil)
 
+(defun %h3-pool-register-prepared-stream (conn stream sid framed
+                                          body-total header-length)
+  "Attach a prepared stream to CONN, or cancel it if it settled meanwhile."
+  (if (%h3-stream-stopped-p stream)
+      (ignore-errors
+        (cl-pnet-http3:h3-cancel-request (h3-pool-conn-h3 conn) sid 0))
+      (progn
+        (setf (h3-pool-stream-stream-id stream) sid
+              (h3-pool-stream-h3 stream) (h3-pool-conn-h3 conn)
+              (h3-pool-stream-framed stream) framed
+              (h3-pool-stream-header-length stream) header-length
+              (h3-pool-stream-body-total stream) body-total
+              (h3-pool-stream-send-offset stream) 0
+              (h3-pool-stream-upload-reported stream) 0)
+        (setf (gethash sid (h3-pool-conn-streams conn)) stream)
+        t)))
+
 (defun %h3-pool-dispatch (conn)
   "Prepare and send queued requests on CONN as peer capacity allows.
 No stream ID is consumed before the QUIC handshake is complete and
@@ -519,15 +542,9 @@ H3-CLIENT-CAPACITY-P grants room."
                     (let ((cb (h3-pool-stream-on-error-fn stream)))
                       (when cb (funcall cb :stream-limit))))
                    (t
-                    (setf (h3-pool-stream-stream-id stream) sid
-                          (h3-pool-stream-h3 stream) h3
-                          (h3-pool-stream-framed stream) framed
-                          (h3-pool-stream-header-length stream) header-length
-                          (h3-pool-stream-body-total stream) body-total
-                          (h3-pool-stream-send-offset stream) 0
-                          (h3-pool-stream-upload-reported stream) 0)
-                    (setf (gethash sid (h3-pool-conn-streams conn)) stream)
-                    (setf sent-any t))))))
+                    (when (%h3-pool-register-prepared-stream
+                           conn stream sid framed body-total header-length)
+                      (setf sent-any t)))))))
     (when (and sent-any (not (h3-pool-conn-closed conn)))
       (%h3-pool-flush-uploads conn))
     ;; A peer that stopped granting stream IDs has to hear STREAMS_BLOCKED
@@ -783,7 +800,7 @@ CONNECT-ADDRESSES carry a resolved address across those hops."
                      :on-upload-progress on-upload-progress
                      :handle handle :owner (%current-thread))))
          (owner (or (h3-request-state-owner state) (%current-thread)))
-         (current-stream (list nil)))
+         (current-stream (%h3-state-current-stream state)))
     (labels ((cancelled ()
                (or (h3-request-state-settled state)
                    (%h3-state-cancelled-p state)

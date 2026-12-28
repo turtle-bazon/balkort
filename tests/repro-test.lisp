@@ -6967,3 +6967,34 @@ single STREAMS_BLOCKED report per exhausted limit, then reuse one connection."
                (is (equal '(0 4 8 12) (sort ids #'<))
                    "stream IDs ~S" ids))))
         (ignore-errors (stop-quic-server sock)))))
+
+(test h3-pool-dispatch-drops-a-stream-that-settled-while-preparing
+  "A request that settles between stream-ID allocation and registration must
+not send its bytes or occupy a stream slot."
+  (with-h3-pool-loop
+    (let* ((qc (cl-pnet-quic:make-quic-connection :role :client))
+           (h3 (cl-pnet-http3::h3-client-ensure-conn qc))
+           (conn (balkort.http3::make-h3-pool-conn
+                  :quic-conn qc :h3 h3
+                  :ready t :connecting nil :closed nil))
+           (delivered (list nil))
+           (stream (balkort.http3::make-h3-pool-stream
+                    :method "GET" :path "/" :authority "localhost"
+                    :framed #(0 0) :delivered delivered)))
+      (setf (balkort.http3::h3-pool-conn-pending conn) (list stream)
+            (cl-pnet-http3::h3-connection-next-bidi h3) 0
+            (cl-pnet-quic::quic-connection-local-max-streams-bidi qc) 100
+            (cl-pnet-quic::quic-connection-state qc) :1rtt)
+      (let ((orig (fdefinition 'cl-pnet-http3:h3-client-prepare-request)))
+        (setf (fdefinition 'cl-pnet-http3:h3-client-prepare-request)
+              (lambda (&rest args)
+                (declare (ignore args))
+                ;; The request's deadline fires while the ID is being allocated.
+                (setf (car delivered) t)
+                (values 0 #(0 0) 0 0)))
+        (unwind-protect
+             (balkort.http3::%h3-pool-dispatch conn)
+          (setf (fdefinition 'cl-pnet-http3:h3-client-prepare-request) orig)))
+      (is (not (gethash 0 (balkort.http3::h3-pool-conn-streams conn))))
+      (is (null (balkort.http3::h3-pool-conn-pending conn)))
+      (is (= 0 (cl-pnet-http3::h3-connection-next-bidi h3))))))
