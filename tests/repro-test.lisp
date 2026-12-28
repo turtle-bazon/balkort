@@ -1247,6 +1247,22 @@ split into legal DATA frames and resumed by WINDOW_UPDATE."
                  (is (eql 200 s2)))))
         (ignore-errors (stop-server listener))))))
 
+(test h1-pool-first-use-is-atomic
+  "Concurrent first-time callers on one owner share one idle-connection table."
+  (let* ((owner (list :pool-owner))
+         (tables nil)
+         (lock (bt:make-lock))
+         (threads nil))
+    (setf threads
+          (loop repeat 8
+                collect (bt:make-thread
+                         (lambda ()
+                           (let ((table (balkort.http1::%pool-for owner)))
+                             (bt:with-lock-held (lock) (push table tables)))))))
+    (mapc #'bt:join-thread threads)
+    (is (= 8 (length tables)))
+    (is (every (lambda (table) (eq table (first tables))) tables))))
+
 (test h1-chunked-trailers
   "Trailers after the final chunk are consumed, not folded into the body."
   (with-raw-loop

@@ -45,10 +45,17 @@ the pool it started in.")
 (defun %current-thread ()
   (or *pool-owner* (bt:current-thread)))
 
+(defparameter *pool-init-lock* (bordeaux-threads:make-lock "balkort-pool-init"))
+
+(defun %pool-table-for (table owner)
+  "Return OWNER's idle-connection table, creating it at most once."
+  (bordeaux-threads:with-lock-held (*pool-init-lock*)
+    (or (cl-cht:cht-gethash owner table)
+        (setf (cl-cht:cht-gethash owner table)
+              (make-hash-table :test 'equal)))))
+
 (defun %pool-for (owner)
-  (or (cl-cht:cht-gethash owner *http1-pools*)
-      (setf (cl-cht:cht-gethash owner *http1-pools*)
-            (make-hash-table :test 'equal))))
+  (%pool-table-for *http1-pools* owner))
 
 (defun %pool-key (host port)
   (format nil "~A:~A" host port))
@@ -838,9 +845,7 @@ any response octet arrives and the method is safe to retry."
   "Caller thread -> HTTPS/1.1 idle TLS connection entries.")
 
 (defun %tls-pool-for (owner)
-  (or (cl-cht:cht-gethash owner *http1-tls-pools*)
-      (setf (cl-cht:cht-gethash owner *http1-tls-pools*)
-            (make-hash-table :test 'equal))))
+  (%pool-table-for *http1-tls-pools* owner))
 
 (defun %https-pool-key (server-name target-host target-port verify
                         ca-certificates proxy-url)
