@@ -818,6 +818,10 @@ given), offer h2 and http/1.1 through ALPN and start the request."
                                    proxy-host proxy-port)))))))
       (error (e) (%auto-fail state e)))))
 
+(defun loop-of (&optional (loop (cl-pnet:current-loop)))
+  "The cl-pnet event loop this thread belongs to, for callee-loop binding."
+  loop)
+
 (defun %auto-start (method url &key headers body on-response on-error
                                  on-headers on-upload-progress (collect-body t)
                                  (body-limit cl-http1-codec:+default-body-limit+)
@@ -828,7 +832,7 @@ given), offer h2 and http/1.1 through ALPN and start the request."
                                  raw-response-body)
   (let* ((handle (or *request-handle* (balkort.http1::make-request-handle)))
          (state (make-%auto-state
-                 :owner (or balkort.http1::*pool-owner* (bt:current-thread))
+                 :owner (or balkort.http1::*pool-owner* (loop-of))
                  :handle handle
                  :timeout timeout
                  :on-response on-response

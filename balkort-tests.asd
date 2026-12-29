@@ -11,5 +11,6 @@
                 :serial t
                 :components ((:file "packages")
                              (:file "servers")
+                             (:file "loop-helpers")
                              (:file "balkort-test")
                              (:file "repro-test")))))

@@ -1247,6 +1247,22 @@ split into legal DATA frames and resumed by WINDOW_UPDATE."
                  (is (eql 200 s2)))))
         (ignore-errors (stop-server listener))))))
 
+(test balkort-uses-callee-event-loop
+  "Balkort automatically binds to the calling thread's cl-pnet event loop."
+  (let* ((loop-symbol (find-symbol "CURRENT-LOOP" "CL-PNET"))
+         (loop-of (find-symbol "LOOP-OF" "BALKORT")))
+    (is (and loop-symbol (fboundp loop-symbol))
+        "CL-PNET:CURRENT-LOOP is available")
+    (is (and loop-of (fboundp loop-of))
+        "BALKORT:LOOP-OF is available")
+    (when (and loop-symbol loop-of (fboundp loop-symbol) (fboundp loop-of))
+      (let ((pairs (observed-loop-bindings loop-symbol loop-of 2)))
+        (is (= 2 (length pairs)))
+        (is (every (lambda (pair) (equal (first pair) (second pair))) pairs)
+            "LOOP-OF matches CL-PNET:CURRENT-LOOP: ~S" pairs)
+        (is (not (equal (first (first pairs)) (first (second pairs))))
+            "distinct callee loops: ~S" pairs)))))
+
 (test h1-pool-first-use-is-atomic
   "Concurrent first-time callers on one owner share one idle-connection table."
   (let* ((owner (list :pool-owner))

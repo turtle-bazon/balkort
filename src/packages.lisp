@@ -199,6 +199,7 @@
                 #:websocket-send-ping #:websocket-close
                 #:websocket-cancel #:websocket-buffered-amount)
   (:export #:http-request
+           #:loop-of
            #:cancel-request
            #:request-handle
            #:request-handle-p
