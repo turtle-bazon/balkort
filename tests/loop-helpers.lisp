@@ -48,10 +48,10 @@
          (let ((threads (loop repeat count collect (start-callee-loop state))))
            (dolist (thread threads)
              (observe-loop-on state thread loop-symbol loop-of))
-           (bt:with-lock-held ((first state))
-             (dolist (thread threads)
-               (call-on-running-loop
-                state thread (lambda () (cl-pnet:event-loop-stop)))))
+           ;; Not under STATE's lock: CALL-ON-RUNNING-LOOP takes it to report.
+           (dolist (thread threads)
+             (call-on-running-loop
+              state thread (lambda () (cl-pnet:event-loop-stop))))
            (dolist (thread threads)
              (bt:join-thread thread))
            (bt:with-lock-held ((first state))
