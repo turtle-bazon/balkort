@@ -968,6 +968,24 @@ CONNECT-ADDRESSES carry a resolved address across those hops."
         (error (e)
           (%h3-state-fail state e))))))
 
+(defun %h3-call-on-loop (thunk)
+  "Run THUNK on this thread's event loop, keeping the caller's request handle
+and pool owner.
+
+A pooled connection belongs to the loop: QUIC's receive and maintenance passes
+dispatch and flush its requests there.  A caller on another thread doing the
+same work races them, and both can send one request's bytes, which the server
+answers with FLOW_CONTROL_ERROR for data past the stream's final size.  When
+no loop runs yet there is nothing to race, so THUNK runs here."
+  (let* ((handle balkort.http1:*request-handle*)
+         (owner (%current-thread))
+         (task (lambda ()
+                 (let ((balkort.http1:*request-handle* handle)
+                       (balkort.http1::*pool-owner* owner))
+                   (funcall thunk)))))
+    (unless (cl-pnet:call-on-loop task)
+      (funcall task))))
+
 (defun http3-request (method url &key headers body on-response on-error
                                  on-headers on-upload-progress on-data
                                  on-request-sent
@@ -1014,19 +1032,21 @@ and the response."
         (return-from http3-request nil)))
     (when (and handle (balkort.http1:request-handle-cancelled handle))
       (return-from http3-request nil))
-    (%h3-request
-     method url
-     :headers headers :body body
-     :on-response on-response :on-error on-error
-     :on-headers on-headers :on-data on-data
-     :on-upload-progress on-upload-progress
-     :on-request-sent on-request-sent
-     :collect-body collect-body :body-limit body-limit
-     :timeout timeout :verify verify
-     :server-name server-name :ca-certificates ca-certificates
-     :connect-address connect-address :resolver resolver
-     :handle handle :follow-redirects follow-redirects
-     :max-redirects max-redirects
-     :handshake-timeout handshake-timeout
-     :raw-response-body raw-response-body)
+    (%h3-call-on-loop
+     (lambda ()
+       (%h3-request
+        method url
+        :headers headers :body body
+        :on-response on-response :on-error on-error
+        :on-headers on-headers :on-data on-data
+        :on-upload-progress on-upload-progress
+        :on-request-sent on-request-sent
+        :collect-body collect-body :body-limit body-limit
+        :timeout timeout :verify verify
+        :server-name server-name :ca-certificates ca-certificates
+        :connect-address connect-address :resolver resolver
+        :handle handle :follow-redirects follow-redirects
+        :max-redirects max-redirects
+        :handshake-timeout handshake-timeout
+        :raw-response-body raw-response-body)))
     t))

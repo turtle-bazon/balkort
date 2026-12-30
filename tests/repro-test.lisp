@@ -2764,7 +2764,8 @@ during DNS or a pending QUIC handshake stops without callbacks."
                               (declare (ignore args))
                               (incf responses))
                :on-error (lambda (e) (push e errors)))))
-        (is (not (null resolver-called)))
+        ;; The request starts on the loop's thread, so the resolver runs there.
+        (is (wait-until (lambda () resolver-called) 2))
         (balkort:cancel-request handle)
         (sleep 0.2)
         (when saved-ok (ignore-errors (funcall saved-ok "127.0.0.1")))
@@ -7041,3 +7042,44 @@ not send its bytes or occupy a stream slot."
       (is (not (gethash 0 (balkort.http3::h3-pool-conn-streams conn))))
       (is (null (balkort.http3::h3-pool-conn-pending conn)))
       (is (= 0 (cl-pnet-http3::h3-connection-next-bidi h3))))))
+
+(test h3-request-from-another-thread-sends-on-the-loop
+  "HTTP-REQUEST called off the loop's thread hands the request to the loop.
+Sending from the caller raced the loop's own flush of the same connection:
+the request went out twice and the server closed the connection with
+FLOW_CONTROL_ERROR."
+  (with-h3-pool-loop
+    (let* ((state (list (list :events nil :by-conn nil)))
+           (senders nil)
+           (caller (bt:current-thread))
+           (orig (fdefinition 'cl-pnet-http3:h3-client-send-request-chunk)))
+      (multiple-value-bind (sock port)
+          (start-quic-server :address "127.0.0.1" :port 0
+                             :cert-path (cert "server-cert.pem")
+                             :key-path (cert "server-key.pem")
+                             :app (h3-pool-recording-app state :delay 0.02))
+        (setf (fdefinition 'cl-pnet-http3:h3-client-send-request-chunk)
+              (lambda (&rest args)
+                (push (bt:current-thread) senders)
+                ;; Hold the gap between handing the bytes to QUIC and
+                ;; recording them open for several maintenance passes.
+                (prog1 (apply orig args) (sleep 0.1))))
+        (unwind-protect
+             (dotimes (n 2)
+               (let ((result nil))
+                 (balkort:http-request
+                  "GET" (format nil "https://127.0.0.1:~A/" port)
+                  :version :3 :verify nil :timeout 6
+                  :on-response (lambda (s h b &optional tr)
+                                 (declare (ignore h b tr))
+                                 (setf result s))
+                  :on-error (lambda (e) (setf result (list :error e))))
+                 (is (wait-until (lambda () result) 8)
+                     "request ~D timed out" n)
+                 (is (eql 200 result) "request ~D result ~A" n result)))
+          (setf (fdefinition 'cl-pnet-http3:h3-client-send-request-chunk) orig)
+          (ignore-errors (stop-quic-server sock)))
+        (is (= 2 (length senders)) "~D sends for 2 requests" (length senders))
+        (is (not (member caller senders))
+            "a request was sent from the calling thread")
+        (is (= 1 (h3-pool-conn-count state)))))))
